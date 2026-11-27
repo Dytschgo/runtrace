@@ -220,6 +220,8 @@ mod tests {
     #[test]
     fn actual_server_samples_despite_import_failure_and_honors_notifications_off() {
         let (_temp, mut config, store) = setup();
+        // Exercise a real source failure regardless of the test host's load.
+        config.source.background.enabled = false;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         config.server.port = listener.local_addr().unwrap().port();
         drop(listener);

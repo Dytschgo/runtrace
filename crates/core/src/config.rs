@@ -101,7 +101,31 @@ pub struct Source {
     #[serde(default = "default_true")]
     pub collect_on_serve: bool,
     #[serde(default)]
+    pub background: BackgroundSync,
+    #[serde(default)]
     pub justrunit_sqlite_path: Option<String>,
+}
+
+/// Windows resource checks for scheduled thread collection.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct BackgroundSync {
+    pub enabled: bool,
+    pub idle_seconds: u32,
+    pub max_cpu_percent: u8,
+    /// An explicit floor in MiB. Otherwise use 15% of installed RAM, with a 2 GiB minimum.
+    pub min_available_memory_mb: Option<u32>,
+}
+
+impl Default for BackgroundSync {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            idle_seconds: 60,
+            max_cpu_percent: 35,
+            min_available_memory_mb: None,
+        }
+    }
 }
 /// Empty means the dashboard built into the program. A folder is used only by a build without one, such as a development build.
 fn default_assets() -> String {
@@ -184,6 +208,14 @@ sqlite_path = ""
 poll_seconds = 60
 collect_on_serve = true
 
+[source.background]
+# Windows scheduled collection waits for inactivity and capacity.
+enabled = true
+idle_seconds = 60
+max_cpu_percent = 35
+# By default, wait for 15% of RAM to be available, with a floor of 2 GiB.
+# min_available_memory_mb = 2048
+
 [update]
 # Look for a new version about once a day. Nothing installs until you choose to update.
 check = true
@@ -247,6 +279,14 @@ impl Config {
         ensure!(
             c.source.poll_seconds >= 5,
             "poll_seconds must be at least 5"
+        );
+        ensure!(
+            (1..=100).contains(&c.source.background.max_cpu_percent),
+            "source.background.max_cpu_percent must be between 1 and 100"
+        );
+        ensure!(
+            c.source.background.idle_seconds <= 3600,
+            "source.background.idle_seconds must be at most 3600"
         );
         ensure!(
             c.storage.content_retention_days >= 0 && c.storage.hot_retention_days > 0,

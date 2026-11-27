@@ -4,6 +4,7 @@ import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { tokensByKey, type ThreadTokens, type ToolCoverage, type ToolStat, type ToolSummary } from './analytics';
 import { getEntities, getJson, scanHourly, scanPages } from './api';
+import type { CollectorHealth } from './collection';
 import { toAgent, toThread, toTool, toTurn, type TurnRow } from './entities';
 import { apiParams, resolveFilters, type Filters, DEFAULT_RANGE } from './filters';
 import { fromQueries, type Load, type LoadState } from './load';
@@ -360,7 +361,7 @@ export function useCollectorReadiness() {
     queryFn: async ({ signal }) => {
       const response = await fetch('/health/ready', { signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return await response.json() as { poll_seconds?: number; collector?: { state?: string; last_successful_sync_at?: string } };
+      return await response.json() as { poll_seconds?: number; collector?: CollectorHealth };
     },
   });
 }

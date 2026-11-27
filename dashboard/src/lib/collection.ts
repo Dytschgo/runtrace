@@ -1,4 +1,4 @@
-export interface CollectorHealth { state?: string; last_successful_sync_at?: string }
+export interface CollectorHealth { state?: string; last_successful_sync_at?: string; defer_reason?: string }
 export interface CollectionNotice { state: string; title: string; detail: string; lastSync?: string }
 
 /** Process liveness and source freshness are separate observations. */
@@ -10,6 +10,14 @@ export function collectionNotice(collector: CollectorHealth | undefined, pollSec
   switch (collector.state) {
     case 'disabled': return { ...base, title: 'Automatic collection is off.', detail: 'Showing stored history.' };
     case 'paused': return { ...base, title: 'Collection is paused.', detail: 'No new source data is being read.' };
+    case 'deferred': {
+      const reason = collector.defer_reason;
+      const detail = reason === 'user_active' ? 'Collection will resume when the PC is idle and has capacity.'
+        : reason === 'memory_pressure' ? 'Collection will resume when more RAM is available.'
+        : reason === 'cpu_busy' ? 'Collection will resume when CPU usage drops.'
+        : 'Runtrace will check the PC again at the next scheduled sync.';
+      return { ...base, title: 'Background sync is waiting.', detail };
+    }
     case 'starting': return { ...base, title: 'Collection is starting.', detail: 'The first complete sync has not finished.' };
     case 'partial': return { ...base, title: 'Collection is partial.', detail: 'Some source projects could not be read.' };
     case 'retrying': return { ...base, title: 'Collection is retrying.', detail: 'The last attempt failed; stored history remains available.' };

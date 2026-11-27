@@ -1772,6 +1772,42 @@ fn bounded_original_verification_detects_content_change_and_missing_ids() {
 }
 
 #[test]
+fn deferring_between_projects_preserves_commits_and_catches_up() {
+    let (_tmp, c) = fixture();
+    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    source.execute("INSERT INTO projection_projects VALUES ('z','Later','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z',NULL)",[]).unwrap();
+    let s = Store::open(&c).unwrap();
+    let mut checks = 0;
+    let deferred = importer::import_while(&c, &s, &Options::default(), || {
+        checks += 1;
+        checks <= 2 // Admit source discovery and the first project.
+    })
+    .unwrap();
+    assert_eq!(deferred["deferred"], true);
+    assert_eq!(deferred["projects_synced"], 1);
+    let first_count = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM project_sync_checkpoints WHERE project_id='p'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap();
+    assert_eq!(first_count, 1);
+    let global_count = s
+        .conn
+        .query_row("SELECT count(*) FROM checkpoints", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap();
+    assert_eq!(global_count, 0);
+    let resumed = importer::import(&c, &s, &Options::default()).unwrap();
+    assert_eq!(resumed["partial_sync"], false);
+    assert_eq!(resumed["projects_synced"], 2);
+    assert_eq!(resumed["changed"], 1, "only the second project is new");
+}
+
+#[test]
 fn one_failed_project_does_not_block_other_project_discovery() {
     let (_tmp, c) = fixture();
     let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();

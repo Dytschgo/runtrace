@@ -1034,11 +1034,25 @@ fn effective_policy(application: &str, project: &str) -> String {
 /// Commit independently per authoritative project so initial imports are resumable
 /// and readers can see completed projects before a machine-wide catch-up ends.
 pub fn import(c: &Config, s: &Store, o: &Options) -> Result<Value> {
-    if o.project.is_some() || o.thread_limit.is_some() {
-        return import_project(c, s, o);
-    }
+    import_while(c, s, o, || true)
+}
+
+/// Ask for admission before opening the source and at each project boundary.
+/// A deferred pass keeps every committed batch and skips the global checkpoint.
+pub fn import_while(
+    c: &Config,
+    s: &Store,
+    o: &Options,
+    mut ready: impl FnMut() -> bool,
+) -> Result<Value> {
     if pause_path(c).exists() || c.capture.default_policy == "disabled" {
         return Ok(json!({"paused":true}));
+    }
+    if !ready() {
+        return Ok(json!({"deferred":true}));
+    }
+    if o.project.is_some() || o.thread_limit.is_some() {
+        return import_project(c, s, o);
     }
     if o.archive_batches && !o.dry_run {
         resume_instance_spills(c, s)?;
@@ -1058,6 +1072,20 @@ pub fn import(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     let mut project_errors = vec![];
     let mut synced = 0usize;
     for (project_index, project) in projects.iter().enumerate() {
+        if pause_path(c).exists() {
+            return Ok(
+                json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
+            );
+        }
+        if !ready() {
+            if !o.dry_run {
+                s.set(
+                    &format!("collector_progress:{}", c.source.instance_id),
+                    &json!({"state":"deferred","projects_discovered":projects.len(),"projects_completed_this_pass":synced}).to_string(),
+                )?;
+            }
+            return Ok(json!({"deferred":true,"changed":changed,"projects_synced":synced}));
+        }
         let retry_key = format!("source_retry:{}:{project}", c.source.instance_id);
         let retry = s
             .setting(&retry_key)

@@ -17,6 +17,19 @@ Updates: the service asks GitHub for the latest release about 20 s after startin
 
 `serve` collects through a dedicated DuckDB connection while readers use a separate connection. Collection backs off on source errors and catches up from retained projections. Every project and every 1,000 changed entities form commit boundaries. Final checkpoints advance after successful scope completion. Existing history may be visible in stages during the first backfill; capture quality remains partial.
 
+On Windows, scheduled thread collection waits for 60 seconds of keyboard and mouse inactivity in Runtrace's session, CPU usage of 35% or less, and 15% of RAM available with a minimum of 2 GiB. It checks at startup and on the normal `source.poll_seconds` schedule. During a pass it checks input activity and available RAM again between projects and before cold storage maintenance. The dashboard shows when a sync is deferred and the last successful sync time. A project or maintenance operation already in progress can finish.
+
+The defaults apply to existing settings files. To tune them, add the following section and restart Runtrace. Set `idle_seconds = 0` to allow collection during light work, or `enabled = false` to bypass the resource checks. The standalone `import` and `collect` commands run on demand.
+
+```toml
+[source.background]
+enabled = true
+idle_seconds = 60
+max_cpu_percent = 35
+# Optional fixed RAM floor in MiB.
+# min_available_memory_mb = 2048
+```
+
 Pause uses a small cross-process file next to the database. It does not wait for a database writer lock. The importer checks it between entities and rolls back the current uncommitted batch. Legacy database pause settings migrate to that file on startup. Resume does not change provider execution.
 
 Stop the service before standalone import, purge, retention, archive or compression benchmark commands. MCP can query the running service through HTTP. Automatic Windows logon/service registration is not installed; start.ps1 is the explicit launcher.

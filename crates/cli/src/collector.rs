@@ -3,14 +3,45 @@
 //!
 //! ```text
 //! disabled                       (collect_on_serve = false; never changes)
-//! starting ──sync ok──▶ synced | partial | paused
+//! starting ──round ok──▶ synced | partial | paused | deferred
 //!    │                    ▲  │
 //!    └──sync failed──▶ retrying ◀─┘ (sync failed, or the import task crashed: backoff doubles up to an hour)
 //!                         │
 //!                         └──no connection left to retry with──▶ failed (final)
 //! ```
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
+use t3ui_core::{cold, config::Config, importer, storage::Store};
+
+use crate::host_load::DeferReason;
+
+pub enum Round {
+    Finished(Value),
+    Deferred(DeferReason),
+}
+
+pub fn run_round(
+    config: &Config,
+    writer: &Store,
+    mut busy: impl FnMut(bool) -> Option<DeferReason>,
+) -> anyhow::Result<Round> {
+    let mut sample_cpu = true;
+    let mut reason = None;
+    let report = importer::import_while(config, writer, &importer::Options::default(), || {
+        reason = busy(std::mem::take(&mut sample_cpu));
+        reason.is_none()
+    });
+    if let Some(reason) = reason {
+        return report.map(|_| Round::Deferred(reason));
+    }
+    let maintenance = match busy(sample_cpu) {
+        Some(reason) => Ok(json!({"state":"deferred","defer_reason":reason})),
+        None => cold::maintain_due(config, writer),
+    };
+    let mut report = report?;
+    report["storage_maintenance"] = maintenance?;
+    Ok(Round::Finished(report))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -22,6 +53,8 @@ pub enum CollectorState {
     Partial,
     /// Capture is paused by the user; nothing new is read.
     Paused,
+    /// A scheduled pass waited for the PC to have room for collection.
+    Deferred,
     Retrying,
     /// The collector cannot continue until the service restarts.
     Failed,
@@ -42,6 +75,8 @@ pub struct CollectorStatus {
     pub error_category: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub defer_reason: Option<DeferReason>,
 }
 
 /// What happened in one round of the collector loop.
@@ -52,6 +87,10 @@ pub enum Event {
         at: String,
     },
     SyncFailed {
+        retry_seconds: u64,
+    },
+    Deferred {
+        reason: DeferReason,
         retry_seconds: u64,
     },
     TaskCrashed {
@@ -73,10 +112,11 @@ impl CollectorStatus {
             report: None,
             error_category: None,
             retry_seconds: None,
+            defer_reason: None,
         }
     }
 
-    /// The state after an event. Only the last sync time and the latest report carry over.
+    /// The state after an event. The last sync time survives incomplete rounds.
     pub fn after(&self, event: Event) -> Self {
         let carried = Self {
             last_successful_sync_at: self.last_successful_sync_at.clone(),
@@ -112,6 +152,15 @@ impl CollectorStatus {
             Event::SyncFailed { retry_seconds } => Self {
                 state: CollectorState::Retrying,
                 error_category: Some("source_sync_failed"),
+                retry_seconds: Some(retry_seconds),
+                ..carried
+            },
+            Event::Deferred {
+                reason,
+                retry_seconds,
+            } => Self {
+                state: CollectorState::Deferred,
+                defer_reason: Some(reason),
                 retry_seconds: Some(retry_seconds),
                 ..carried
             },
@@ -193,6 +242,31 @@ mod tests {
         );
         let s = s.after(Event::CannotContinue);
         assert_eq!(s.state, CollectorState::Failed);
+    }
+
+    #[test]
+    fn a_busy_pc_keeps_the_last_sync_time_and_uses_the_normal_retry() {
+        let last = "2026-11-08T10:00:00Z";
+        let status = CollectorStatus::initial(true)
+            .after(synced(json!({"changed": 3}), last))
+            .after(Event::Deferred {
+                reason: DeferReason::MemoryPressure,
+                retry_seconds: 60,
+            });
+        assert_eq!(
+            status.to_json(),
+            json!({
+                "state": "deferred",
+                "last_successful_sync_at": last,
+                "retry_seconds": 60,
+                "defer_reason": "memory_pressure",
+            })
+        );
+        let next = "2026-11-08T10:02:00Z";
+        let resumed = status.after(synced(json!({"changed": 1}), next));
+        assert_eq!(resumed.state, CollectorState::Synced);
+        assert_eq!(resumed.last_successful_sync_at.as_deref(), Some(next));
+        assert!(resumed.defer_reason.is_none());
     }
 
     #[test]

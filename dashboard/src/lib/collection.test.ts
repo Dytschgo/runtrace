@@ -16,4 +16,10 @@ describe('collector freshness independent of HTTP liveness', () => {
     expect(collectionNotice({ state: 'synced' }, 60, now)?.title).toContain('unknown');
     expect(collectionNotice({ state: 'synced', last_successful_sync_at: new Date(now + 10 * 60_000).toISOString() }, 60, now)?.title).toContain('clock');
   });
+  it('explains scheduled deferrals and preserves the last sync time', () => {
+    const lastSync = new Date(now - 10 * 60_000).toISOString();
+    const notice = collectionNotice({ state: 'deferred', defer_reason: 'memory_pressure', last_successful_sync_at: lastSync }, 60, now);
+    expect(notice).toMatchObject({ state: 'deferred', lastSync });
+    expect(notice?.detail).toContain('RAM');
+  });
 });

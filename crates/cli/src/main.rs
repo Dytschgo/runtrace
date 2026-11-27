@@ -1,6 +1,7 @@
 mod assets;
 mod collector;
 mod control;
+mod host_load;
 mod hosts;
 mod mcp;
 mod power_history;
@@ -550,15 +551,9 @@ where
                 let config = collect_config.clone();
                 let started = std::time::Instant::now();
                 let result = tokio::task::spawn_blocking(move || {
-                    let report = importer::import(&config, &writer, &Options::default());
-                    let maintenance = t3ui_core::cold::maintain_due(&config, &writer);
-                    let report = match (report, maintenance) {
-                        (Ok(mut report), Ok(maintenance)) => {
-                            report["storage_maintenance"] = maintenance;
-                            Ok(report)
-                        }
-                        (Err(error), _) | (_, Err(error)) => Err(error),
-                    };
+                    let report = collector::run_round(&config, &writer, |sample_cpu| {
+                        host_load::busy(&config.source.background, sample_cpu)
+                    });
                     (writer, report)
                 })
                 .await;
@@ -566,12 +561,19 @@ where
                     Ok((returned, report)) => {
                         writer = returned;
                         match report {
-                            Ok(report) => {
+                            Ok(collector::Round::Finished(report)) => {
                                 delay = poll;
                                 Event::Synced {
                                     report,
                                     duration_ms: started.elapsed().as_millis(),
                                     at: t3ui_core::storage::now(),
+                                }
+                            }
+                            Ok(collector::Round::Deferred(reason)) => {
+                                delay = poll;
+                                Event::Deferred {
+                                    reason,
+                                    retry_seconds: delay,
                                 }
                             }
                             // The wait is lengthened first, so the reported retry time is the one that follows.
