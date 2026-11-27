@@ -31,6 +31,10 @@ Prefer to do it by hand? Download the file for your system from the [latest rele
 | macOS (Intel) | `runtrace-x86_64-apple-darwin` |
 | Linux (x64, glibc 2.35+) | `runtrace-x86_64-unknown-linux-gnu` |
 
+### Nightly
+
+To try work that has not been released yet, install the [nightly build](https://github.com/Dytschgo/runtrace/releases/tag/nightly), rebuilt every night the code changes. Its page has the install commands. It moves to the next stable release through the normal update.
+
 ## Use
 
 ```sh
@@ -93,7 +97,7 @@ Tests: `cargo test --workspace`, and in `dashboard/`: `npm test` (unit) and `npx
 
 ### Publishing a release
 
-Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.3.0 && git push origin v0.3.0`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read.
+Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.3.0 && git push origin v0.3.0`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
 
 ## What the numbers mean
 

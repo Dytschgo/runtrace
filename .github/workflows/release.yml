@@ -1,17 +1,44 @@
 name: Release
 # Tag a version (git tag v0.3.0 && git push origin v0.3.0) and this builds every platform, writes SHA256SUMS and
 # publishes the GitHub release that installs and `runtrace update` read.
+# Every night, and on demand (Actions > Release > Run workflow), the same build of the default branch replaces the
+# `nightly` pre-release. A pre-release is never "latest", so installers and `runtrace update` keep reading the stable
+# release, and a nightly build updates to the next stable version once it is newer than the one it carries.
 on:
   push:
     tags: ['v*']
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
 permissions:
   contents: write
+concurrency:
+  group: release-${{ github.ref }}
 jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A scheduled night with no new commits keeps the current nightly instead of rebuilding it.
+        run: |
+          build=true
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            current=$(gh api "repos/${{ github.repository }}/git/ref/tags/nightly" -q .object.sha 2>/dev/null || true)
+            [ "$current" = "$GITHUB_SHA" ] && build=false
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
   dashboard:
+    needs: changed
+    if: needs.changed.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: The tag matches the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version"; exit 1; }
@@ -89,6 +116,35 @@ jobs:
           cp install.ps1 install.sh out/
           cd out && sha256sum runtrace-* > SHA256SUMS && cat SHA256SUMS
       - name: Publish the release
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$GITHUB_REF_NAME" out/* --title "Runtrace ${GITHUB_REF_NAME#v}" --generate-notes
+      - name: Replace the nightly pre-release
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete nightly --yes --cleanup-tag 2>/dev/null || true
+          short=$(git rev-parse --short HEAD)
+          base="https://github.com/${{ github.repository }}/releases/download/nightly"
+          cat > notes.md <<'EOF'
+          The newest work from the default branch, built every night it changes. It passed the same build checks as a
+          release but has not been released yet, so expect rough edges.
+
+          **Windows** (PowerShell):
+          ```powershell
+          $env:RUNTRACE_RELEASE_BASE='@BASE@'; irm @BASE@/install.ps1 | iex
+          ```
+
+          **macOS and Linux**:
+          ```sh
+          curl -fsSL @BASE@/install.sh | RUNTRACE_RELEASE_BASE=@BASE@ sh
+          ```
+
+          A nightly build reports the version of the last stable release and moves to the next stable release through
+          the normal Update button.
+          EOF
+          sed -i "s|@BASE@|$base|g; s|^          ||" notes.md
+          echo "Built $(date -u +%Y-%m-%d) from \`$short\`." >> notes.md
+          gh release create nightly out/* --target "$GITHUB_SHA" --prerelease --latest=false --title "Runtrace nightly ($short)" --notes-file notes.md
