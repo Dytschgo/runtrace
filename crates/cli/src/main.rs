@@ -62,15 +62,14 @@ enum Command {
         restart: bool,
     },
     /// Start Runtrace when you log in (on), or stop doing so (off).
-    Autostart {
-        action: String,
-    },
+    Autostart { action: String },
+    /// Create the archive folder and, for encrypted capture, the keychain key.
     Init,
+    /// Check the database, the T3 source, the keychain and the built-in dashboard.
     Doctor,
-    /// Bring the database up to date, with progress, before the service starts. start.ps1 runs this first.
+    /// Bring the database up to date, with progress. `start` does this by itself.
     Migrate,
-    /// One-time import of T3's previous database, for the history from before it moved.
-    /// One-time import of token usage that exists only in the agents' session logs, from before T3's current database.
+    /// One-time import of token usage that exists only in T3's previous database and the agents' session logs.
     ImportSessionLogs {
         #[arg(long)]
         cache: String,
@@ -83,20 +82,25 @@ enum Command {
     QuotaCollect,
     /// Send due native quota warnings from the latest stored readings.
     QuotaNotify,
+    /// One-time import from a Runtrace 1.x database.
     ImportLegacy {
         #[arg(long)]
         source: String,
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check that the T3 database can be read, without importing anything.
     ValidateSource {
         #[arg(long)]
         project: Option<String>,
     },
     #[command(hide = true)]
     Supervise,
+    /// Run the dashboard and collector in this terminal (what `start` runs in the background).
     Serve,
+    /// Run only the collector in this terminal, without the dashboard.
     Collect,
+    /// Import T3 history once. Stop the service first.
     Import {
         #[arg(long)]
         all: bool,
@@ -121,38 +125,37 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=16))]
         threads: u16,
     },
-    Mcp {
-        action: String,
-    },
+    /// Serve the read-only MCP tools over stdio: runtrace mcp serve.
+    Mcp { action: String },
+    /// Database size and compression (stats), or compare with a stopped backup (verify --against).
     Storage {
         action: String,
         #[arg(long)]
         against: Option<String>,
     },
-    Capture {
-        action: String,
-    },
+    /// Pause or resume reading new T3 history: capture pause, capture resume.
+    Capture { action: String },
+    /// Set what one project keeps: project privacy <id> full_encrypted|redacted_only|metadata_only|disabled.
     Project {
         action: String,
         project_id: String,
         policy: String,
     },
-    Purge {
-        scope: String,
-        id: String,
-    },
+    /// Delete stored history: purge thread <id>, purge project <id>, or purge before <date>.
+    Purge { scope: String, id: String },
+    /// Write up to 500 redacted records to a JSON file.
     Export {
         #[arg(long, default_value = "data/export.json")]
         output: String,
     },
+    /// Snapshots of the database: archive run, archive verify, archive restore --path <dir>, archive compact.
     Archive {
         action: String,
         #[arg(long)]
         path: Option<String>,
     },
-    Retention {
-        action: String,
-    },
+    /// Remove conversation text older than storage.content_retention_days now: retention run.
+    Retention { action: String },
     /// Fills an empty database with the synthetic history the browser tests read, placed relative to --now. Not for real use.
     #[command(hide = true)]
     Fixture {

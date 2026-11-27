@@ -1829,7 +1829,7 @@ dependencies = [
 
 [[package]]
 name = "runtrace"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2267,7 +2267,7 @@ dependencies = [
 
 [[package]]
 name = "t3ui-core"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",

@@ -1,12 +1,14 @@
 # Runtrace
 
-See where your coding agents' work goes. Runtrace reads your [T3 Code](https://github.com/pingdotgg/t3code) history on your own computer and shows tokens over time by model, provider and project, provider turns, tool calls, sub-agent trees, quota and what each number can and cannot support. Nothing leaves your computer.
+**See where your coding agents' work goes.** Runtrace reads your [T3 Code](https://github.com/pingdotgg/t3code) history on your own computer and turns it into a dashboard: tokens over time by model, provider and project, every turn and tool call, sub-agent trees, and how much quota each agent has left before it resets. Nothing leaves your computer.
 
-![Runtrace dashboard: tokens over time by provider](docs/screenshots/overview.png)
+![Runtrace overview: tokens per day by model over the last 30 days](docs/screenshots/overview.png)
 
-## Install
+<sub>Screenshots are from a real installation with about 40 projects and 6,000 threads. Project names and thread titles are replaced with neutral labels.</sub>
 
-You need T3 Code installed and used on the same computer. Runtrace finds its history by itself.
+## Install in one line
+
+You need T3 Code installed and used on the same computer. Runtrace finds its history by itself; there is nothing to configure.
 
 **Windows** (PowerShell):
 
@@ -20,59 +22,105 @@ irm https://github.com/Dytschgo/runtrace/releases/latest/download/install.ps1 | 
 curl -fsSL https://github.com/Dytschgo/runtrace/releases/latest/download/install.sh | sh
 ```
 
-The installer downloads the program for your system, checks it against the release's published checksums, starts Runtrace and opens the dashboard at **http://127.0.0.1:4310**. The first start reads your whole T3 history, which can take a few minutes; the dashboard fills in as it goes.
+That's it. The installer:
 
-Prefer to do it by hand? Download the file for your system from the [latest release](https://github.com/Dytschgo/runtrace/releases/latest), check it against `SHA256SUMS`, and run `runtrace start --open`.
+1. downloads the program for your system and checks it against the release's published checksums (nothing installs if they differ),
+2. starts Runtrace in the background,
+3. opens the dashboard at **http://127.0.0.1:4310**.
+
+The first start reads your whole T3 history. With a large history this takes a few minutes and keeps the CPU busy; the dashboard fills in project by project while it works. After that, Runtrace picks up new activity every minute.
+
+To start Runtrace automatically when you log in, run `runtrace autostart on`.
+
+<details>
+<summary>Install by hand instead</summary>
+
+Download the file for your system from the [latest release](https://github.com/Dytschgo/runtrace/releases/latest), check it against `SHA256SUMS`, put it somewhere on your `PATH` as `runtrace` (`runtrace.exe` on Windows), and run `runtrace start --open`.
 
 | System | File |
 |---|---|
 | Windows (x64) | `runtrace-x86_64-pc-windows-msvc.exe` |
 | macOS (Apple silicon) | `runtrace-aarch64-apple-darwin` |
 | macOS (Intel) | `runtrace-x86_64-apple-darwin` |
-| Linux (x64, glibc 2.35+) | `runtrace-x86_64-unknown-linux-gnu` |
+| Linux (x64, glibc 2.35+, e.g. Ubuntu 22.04 or newer) | `runtrace-x86_64-unknown-linux-gnu` |
 
-### Nightly
+</details>
 
-To try work that has not been released yet, install the [nightly build](https://github.com/Dytschgo/runtrace/releases/tag/nightly), rebuilt every night the code changes. Its page has the install commands. It moves to the next stable release through the normal update.
+## What you get
 
-## Use
+| | |
+|---|---|
+| ![Models: share of tokens and a ledger per model](docs/screenshots/models.png) | ![Projects: tokens, threads, prompts and tool calls per project](docs/screenshots/projects.png) |
+| **Models**: which models did the work, how much of their input was cached, and how long a turn takes. | **Projects**: where the tokens went, with a daily trend per project. |
+| ![Agent Trees: threads that delegated work to sub-agents](docs/screenshots/agent-trees.png) | ![Quota and Resets: remaining quota per agent and when it resets](docs/screenshots/quota.png) |
+| **Agent Trees**: which threads handed work to sub-agents, how wide and deep, and what each tree cost. | **Quota and Resets**: what is left of each agent's 5-hour and weekly quota, when it resets and whether you'll run out first. |
+
+![Activity: weekly rhythm heatmap and prompts per day](docs/screenshots/activity.png)
+
+There are also pages for harnesses, threads, tool calls, storage and data quality, plus search across everything Runtrace kept.
+
+**Runtrace never shows a guess as a fact.** A value that wasn't recorded is drawn hatched instead of as zero. A total that is missing some turns is marked as a lower bound (≥). See [what the numbers mean](docs/metrics.md).
+
+## Everyday use
 
 ```sh
-runtrace start           # start in the background; add --open to open the dashboard
-runtrace open            # open the dashboard (starting it if needed)
+runtrace open            # open the dashboard (starts Runtrace if needed)
 runtrace status          # running or not, version, and where settings, data and logs are
-runtrace stop
+runtrace stop            # stop the background service
+runtrace start           # start it again; add --open to open the dashboard too
 runtrace autostart on    # start when you log in (off to undo)
+runtrace --help          # every command
 ```
 
-## Updates
+## Updating
 
-Runtrace looks for a new release about once a day. When one exists, an **Update** button appears in the dashboard's top bar. One click backs up your database, installs the new version and restarts; the page reloads by itself. Nothing installs without you asking.
+Runtrace looks for a new release about once a day. When one exists, an **Update** button appears in the dashboard's top bar. Nothing installs until you click it. Then Runtrace:
 
-From a terminal: `runtrace update --check` reports, `runtrace update` installs. To turn the daily check off, set `check = false` under `[update]` in the settings file.
+1. downloads the new version and checks it against the release checksums,
+2. stops the service and **backs up your database** (in the `backups` folder next to it),
+3. replaces the program, starts the new version and updates the database for it,
+4. reloads the page.
+
+If the backup fails, the old version keeps running and nothing changes.
+
+From a terminal: `runtrace update --check` tells you whether there is a newer version, and `runtrace update` installs it. Running the install command again also updates. To turn the daily check off, set `check = false` under `[update]` in the settings file.
+
+### Nightly builds
+
+To try new work before it is released, install the [nightly build](https://github.com/Dytschgo/runtrace/releases/tag/nightly). It is rebuilt every night the code changes, and its page lists the install commands. A nightly install moves to the next stable release through the normal Update button.
 
 ## Where things live
 
 | | Windows | macOS | Linux |
 |---|---|---|---|
-| Settings, data, logs | `%LOCALAPPDATA%\Runtrace` | `~/Library/Application Support/Runtrace` | `~/.local/share/runtrace` |
+| Settings, data, logs, backups | `%LOCALAPPDATA%\Runtrace` | `~/Library/Application Support/Runtrace` | `~/.local/share/runtrace` |
 | Program | `%LOCALAPPDATA%\Runtrace\bin` | `~/.local/bin` | `~/.local/bin` |
 
-`runtrace status` prints the exact paths. Settings are in `config.toml` there, with comments; restart after a change.
+`runtrace status` prints the exact paths. Settings are in `config.toml` there, with comments; restart Runtrace after you change it.
 
 ## Privacy
 
-- Runtrace opens T3's database read-only and never changes it. It never reads T3 credentials.
-- The dashboard listens on 127.0.0.1 only, so other computers cannot reach it.
-- Conversation text is stored with secrets removed (`redacted_only`). Set `default_policy = "metadata_only"` to keep no text at all, or `full_encrypted` to keep it encrypted with a key in your system's keychain.
-- The only network request Runtrace makes is the daily release check to GitHub, which sends nothing about you or your data. Turn it off as above.
-- Pause capture at any time with `runtrace capture pause`; purge a thread or project with `runtrace purge thread <id>` / `runtrace purge project <id>`.
+- Runtrace opens T3's database **read-only** and never changes it. It never reads T3's credentials.
+- The dashboard listens on **127.0.0.1 only**, so other computers cannot reach it.
+- Conversation text is stored **with secrets removed** (`redacted_only`, the default). Set `default_policy = "metadata_only"` to keep no text at all, or `full_encrypted` to keep it encrypted with a key in your system's keychain. You can set a different policy per project with `runtrace project privacy <id> <policy>` while Runtrace is stopped.
+- The **only network request** Runtrace makes is the daily release check to GitHub. It sends nothing about you or your data, and you can turn it off as above.
+- Pause collection with `runtrace capture pause`. To delete what was stored, stop Runtrace and run `runtrace purge thread <id>`, `runtrace purge project <id>` or `runtrace purge before <date>`.
 
 Details: [security](docs/security.md), [threat model](docs/threat-model.md).
 
-## Uninstall
+## Troubleshooting
 
-Run `runtrace autostart off` and `runtrace stop`, then delete the program and the folder `runtrace status` names. Your T3 history is not affected.
+| Problem | What to do |
+|---|---|
+| The dashboard doesn't open | Run `runtrace status`. It says whether Runtrace is running and where its log is. |
+| `status` says the port is in use | Another program is on port 4310. Set `port` under `[server]` in `config.toml`, then `runtrace start`. |
+| The dashboard is empty | T3 Code must have been used on this computer by the same user. Check the log that `runtrace status` names for a source error. |
+| The first import is slow | That's expected for a large history. The dashboard shows each project as soon as it's in. |
+| Something else | Run `runtrace stop`, then `runtrace doctor` for a health report. Open an [issue](https://github.com/Dytschgo/runtrace/issues) with it and the log from `runtrace status`. |
+
+## Several computers
+
+Each Runtrace install tracks the T3 history of the computer it runs on, and the dashboard's machine filter is built for several. A computer can join another's database today through an offline snapshot ([remote machines](docs/remote-machines.md)). Live tracking across computers, where one Runtrace collects from the others over your network, is in progress for the next release.
 
 ## Ask your agents about it (MCP)
 
@@ -84,6 +132,15 @@ Runtrace includes a read-only MCP server with twenty tools and eight analysis pr
 
 Full conversation content is never available through MCP. See [MCP details](docs/mcp.md).
 
+## Uninstall
+
+```sh
+runtrace autostart off
+runtrace stop
+```
+
+Then delete the program and the folder `runtrace status` names. Your T3 history is not affected.
+
 ## Build from source
 
 You need Rust (stable) and Node.js 24.
@@ -93,15 +150,15 @@ cd dashboard && npm ci && npm run build && cd ..   # the program embeds the buil
 cargo build --release                              # target/release/runtrace
 ```
 
-Tests: `cargo test --workspace`, and in `dashboard/`: `npm test` (unit) and `npx playwright test` (browser, against a synthetic database with a pinned clock). See [development](docs/development.md).
+Tests: `cargo test --workspace`, and in `dashboard/`: `npm test` (unit) and `npx playwright test` (browser, against a synthetic database with a pinned clock). See [development](docs/development.md) and [architecture](docs/architecture.md).
 
 ### Publishing a release
 
 Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.3.0 && git push origin v0.3.0`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
 
-## What the numbers mean
+## More
 
-Runtrace never shows a guess as a fact. Unknown values are hatched, not zero; sums that are missing some turns are marked as lower bounds (≥); token usage from agents' session logs counts toward tokens but never as turns. See [metrics](docs/metrics.md), [data model](docs/data-model.md) and [known limitations](docs/known-limitations.md).
+[Metrics](docs/metrics.md) · [Data model](docs/data-model.md) · [Quota tracking](docs/quota-tracking.md) · [Operations](docs/operations.md) · [Known limitations](docs/known-limitations.md) · [Roadmap](docs/roadmap.md)
 
 ## License
 
