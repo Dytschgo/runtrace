@@ -120,7 +120,7 @@ Details: [security](docs/security.md), [threat model](docs/threat-model.md).
 
 ## Several computers
 
-Each Runtrace install tracks the T3 history of the computer it runs on, and the dashboard's machine filter is built for several. A computer can join another's database today through an offline snapshot ([remote machines](docs/remote-machines.md)). Live tracking across computers, where one Runtrace collects from the others over your network, is in progress for the next release.
+One Runtrace can show the history of all your computers. On each other computer, run `runtrace sync share`; it prints a `runtrace sync add …` command to run on the computer whose dashboard should show them all. Each computer keeps collecting on its own, and the dashboard's machine filter lists every one. It works best over [Tailscale](https://tailscale.com) or a network you trust. See [several computers](docs/remote-machines.md).
 
 ## Ask your agents about it (MCP)
 

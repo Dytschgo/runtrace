@@ -13,4 +13,5 @@ pub mod quota_checks;
 pub mod quota_sources;
 pub mod session_logs;
 pub mod storage;
+pub mod sync;
 mod time_sql;

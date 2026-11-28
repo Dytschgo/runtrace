@@ -180,40 +180,9 @@ impl Store {
         version: &str,
         mut data: Value,
     ) -> Result<bool> {
-        if ["prompt", "answer", "tool", "agent"].contains(&kind)
-            && parse_time(date)
-                .is_some_and(|t| t < clock() - chrono::Duration::days(self.content_retention_days))
-            && let Some(object) = data.as_object_mut()
-        {
-            object.remove("content_redacted");
-            object.remove("content_ciphertext");
-        }
+        self.strip_expired(kind, date, &mut data);
         let key = id(instance, kind, source);
-        let digest = {
-            let mut canonical = data.clone();
-            if let Some(o) = canonical.as_object_mut() {
-                o.insert(
-                "_source_attribution".into(),
-                json!({"project_id":project,"thread_id":thread,"run_id":run,"occurred_at":date}),
-            );
-                o.remove("content_ciphertext");
-                o.remove("repository_path_encrypted");
-                o.insert(
-                    "_encrypted_repository_path_present".into(),
-                    json!(
-                        data.get("repository_path_encrypted")
-                            .is_some_and(|v| !v.is_null())
-                    ),
-                );
-                o.insert(
-                    "_encrypted_content_present".into(),
-                    json!(data.get("content_ciphertext").is_some_and(|v| !v.is_null())),
-                );
-            }
-            let mut digest = sha2::Sha256::new();
-            serde_json::to_writer(&mut digest, &canonical)?;
-            hex::encode(digest.finalize())
-        };
+        let digest = content_digest(&data, project, thread, run, date)?;
         let old: Option<(String, String)> = self
             .conn
             .prepare_cached("SELECT payload_hash,source_updated_at FROM records WHERE id=? UNION ALL SELECT payload_hash,source_updated_at FROM cold_record_keys WHERE id=? AND NOT EXISTS(SELECT 1 FROM records WHERE id=?)")?
@@ -239,7 +208,7 @@ impl Store {
         // Hashing no longer overlaps the payload string or native write buffers.
         let payload = data.to_string();
         let captured = now();
-        self.conn.prepare_cached("INSERT INTO records (id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_text,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,lower(json_extract_string(?,'$.content_redacted')),?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,captured_at=excluded.captured_at,capture_quality=excluded.capture_quality,source_version=excluded.source_version,project_id=excluded.project_id,thread_id=excluded.thread_id,run_id=excluded.run_id,occurred_at=excluded.occurred_at,model=excluded.model,status=excluded.status,tool_name=excluded.tool_name,tool_category=excluded.tool_category,duration_ms=excluded.duration_ms,input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,total_tokens=excluded.total_tokens,usage_status=excluded.usage_status,redacted_characters=excluded.redacted_characters,json_characters=excluded.json_characters,facts_version=excluded.facts_version,search_text=excluded.search_text,search_version=excluded.search_version,cache_write_tokens=excluded.cache_write_tokens,exit_code=excluded.exit_code,agent_provider=excluded.agent_provider,resolved_model=excluded.resolved_model,usage_scope=excluded.usage_scope,usage_source=excluded.usage_source,has_subagents=excluded.has_subagents,elapsed_ms=excluded.elapsed_ms,preview_doc=excluded.preview_doc")?.execute(params![key,kind,instance,source,project,thread,run,date,updated,quality,self.capture_source.get(),version,captured,digest,payload,data.get("model").and_then(Value::as_str).or_else(||data.get("requested_model").and_then(Value::as_str)),data.get("status").and_then(Value::as_str),data.get("tool_name").and_then(Value::as_str),data.get("tool_category").and_then(Value::as_str),data.get("duration_ms").and_then(Value::as_i64),data.get("input_tokens").and_then(Value::as_i64),data.get("cached_input_tokens").and_then(Value::as_i64),data.get("output_tokens").and_then(Value::as_i64),data.get("reasoning_tokens").and_then(Value::as_i64),data.get("total_tokens").and_then(Value::as_i64),data.get("usage_status").and_then(Value::as_str),data.get("content_redacted").and_then(Value::as_str).map(|s|s.chars().count() as i64),payload.chars().count() as i64,FACTS_CURRENT,payload,SEARCH_CURRENT,data.get("cache_write_tokens").and_then(Value::as_i64),data.get("exit_code").and_then(Value::as_i64),data.get("provider").and_then(Value::as_str).filter(|s|!s.is_empty()).or_else(||data.get("provider_thread_id").and_then(Value::as_str).and_then(provider_in_id)),data.get("resolved_model").and_then(Value::as_str).filter(|s|!s.is_empty()),data.get("usage_scope").and_then(Value::as_str),data.get("usage_source").and_then(Value::as_str),data.get("has_subagents").and_then(Value::as_bool),elapsed_ms(&data),preview_doc(&data)])?;
+        self.conn.prepare_cached(&format!("INSERT INTO records (id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_text,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,lower(json_extract_string(?,'$.content_redacted')),?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET {RECORD_UPDATE}"))?.execute(params![key,kind,instance,source,project,thread,run,date,updated,quality,self.capture_source.get(),version,captured,digest,payload,data.get("model").and_then(Value::as_str).or_else(||data.get("requested_model").and_then(Value::as_str)),data.get("status").and_then(Value::as_str),data.get("tool_name").and_then(Value::as_str),data.get("tool_category").and_then(Value::as_str),data.get("duration_ms").and_then(Value::as_i64),data.get("input_tokens").and_then(Value::as_i64),data.get("cached_input_tokens").and_then(Value::as_i64),data.get("output_tokens").and_then(Value::as_i64),data.get("reasoning_tokens").and_then(Value::as_i64),data.get("total_tokens").and_then(Value::as_i64),data.get("usage_status").and_then(Value::as_str),data.get("content_redacted").and_then(Value::as_str).map(|s|s.chars().count() as i64),payload.chars().count() as i64,FACTS_CURRENT,payload,SEARCH_CURRENT,data.get("cache_write_tokens").and_then(Value::as_i64),data.get("exit_code").and_then(Value::as_i64),data.get("provider").and_then(Value::as_str).filter(|s|!s.is_empty()).or_else(||data.get("provider_thread_id").and_then(Value::as_str).and_then(provider_in_id)),data.get("resolved_model").and_then(Value::as_str).filter(|s|!s.is_empty()),data.get("usage_scope").and_then(Value::as_str),data.get("usage_source").and_then(Value::as_str),data.get("has_subagents").and_then(Value::as_bool),elapsed_ms(&data),preview_doc(&data)])?;
         let event_id = hash(&format!("{key}:{digest}"));
         self.conn
             .prepare_cached(
@@ -262,6 +231,182 @@ impl Store {
                 event_id
             ])?;
         Ok(true)
+    }
+
+    /// Content older than the retention window is not kept, whichever path writes it.
+    fn strip_expired(&self, kind: &str, date: &str, data: &mut Value) {
+        if ["prompt", "answer", "tool", "agent"].contains(&kind)
+            && parse_time(date)
+                .is_some_and(|t| t < clock() - chrono::Duration::days(self.content_retention_days))
+            && let Some(object) = data.as_object_mut()
+        {
+            object.remove("content_redacted");
+            object.remove("content_ciphertext");
+        }
+    }
+
+    /// Writes many records at once with the same rules as `put`: unchanged records are skipped (only fresher source
+    /// metadata is kept), changed ones are upserted with an observation event. Rows go through one staging table and
+    /// set-based statements instead of a round trip each, which is what makes reading another computer fast.
+    /// The caller owns the transaction. Returns how many records changed.
+    pub fn put_many(&self, instance: &str, incoming: Vec<Incoming>) -> Result<usize> {
+        struct Ready {
+            key: String,
+            digest: String,
+            row: Incoming,
+        }
+        let mut ready: Vec<Ready> = Vec::with_capacity(incoming.len());
+        let mut position = std::collections::HashMap::new();
+        for mut row in incoming {
+            self.strip_expired(&row.kind, &row.date, &mut row.data);
+            let key = id(instance, &row.kind, &row.source);
+            let digest = content_digest(&row.data, &row.project, &row.thread, &row.run, &row.date)?;
+            // The last copy of a record in one batch wins, as it would with one write each.
+            match position.get(&key) {
+                Some(&i) => ready[i] = Ready { key, digest, row },
+                None => {
+                    position.insert(key.clone(), ready.len());
+                    ready.push(Ready { key, digest, row });
+                }
+            }
+        }
+        if ready.is_empty() {
+            return Ok(0);
+        }
+        // Keys are hex digests, so they can be listed literally.
+        anyhow::ensure!(
+            ready
+                .iter()
+                .all(|r| r.key.bytes().all(|b| b.is_ascii_hexdigit())),
+            "Record ids must be hex digests"
+        );
+        let keys = ready
+            .iter()
+            .map(|r| format!("('{}')", r.key))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut old = std::collections::HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(&format!(
+                "WITH k(id) AS (VALUES {keys}) SELECT r.id,r.payload_hash,r.source_updated_at FROM records r JOIN k USING(id) UNION ALL SELECT c.id,c.payload_hash,c.source_updated_at FROM cold_record_keys c JOIN k USING(id) WHERE NOT EXISTS(SELECT 1 FROM records h WHERE h.id=c.id)"
+            ))?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                ))
+            })? {
+                let (k, v) = row?;
+                old.insert(k, v);
+            }
+        }
+        let mut changed = Vec::new();
+        for r in ready {
+            match old.get(&r.key) {
+                Some((old_hash, old_updated)) if old_hash == &r.digest => {
+                    // Fresh source metadata must not regress just because content is equal.
+                    if parse_time(old_updated)
+                        .zip(parse_time(&r.row.updated))
+                        .is_some_and(|(old, new)| new > old)
+                    {
+                        self.conn
+                            .prepare_cached("UPDATE records SET source_updated_at=?,source_version=? WHERE id=?")?
+                            .execute(params![r.row.updated, r.row.version, r.key])?;
+                        self.conn.prepare_cached("UPDATE cold_record_keys SET source_updated_at=?,source_version=? WHERE id=? AND payload_hash=?")?.execute(params![r.row.updated, r.row.version, r.key, r.digest])?;
+                    }
+                }
+                _ => changed.push(r),
+            }
+        }
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS put_many_stage AS SELECT id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,CAST(data AS VARCHAR) AS data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc FROM records LIMIT 0; DELETE FROM put_many_stage")?;
+        let captured = now();
+        {
+            let mut appender = self.conn.appender("put_many_stage")?;
+            for r in &changed {
+                let data = &r.row.data;
+                let payload = data.to_string();
+                appender.append_row(params![
+                    r.key,
+                    r.row.kind,
+                    instance,
+                    r.row.source,
+                    r.row.project,
+                    r.row.thread,
+                    r.row.run,
+                    r.row.date,
+                    r.row.updated,
+                    r.row.quality,
+                    r.row.capture_source,
+                    r.row.version,
+                    captured,
+                    r.digest,
+                    payload,
+                    data.get("model")
+                        .and_then(Value::as_str)
+                        .or_else(|| data.get("requested_model").and_then(Value::as_str)),
+                    data.get("status").and_then(Value::as_str),
+                    data.get("tool_name").and_then(Value::as_str),
+                    data.get("tool_category").and_then(Value::as_str),
+                    data.get("duration_ms").and_then(Value::as_i64),
+                    data.get("input_tokens").and_then(Value::as_i64),
+                    data.get("cached_input_tokens").and_then(Value::as_i64),
+                    data.get("output_tokens").and_then(Value::as_i64),
+                    data.get("reasoning_tokens").and_then(Value::as_i64),
+                    data.get("total_tokens").and_then(Value::as_i64),
+                    data.get("usage_status").and_then(Value::as_str),
+                    data.get("content_redacted")
+                        .and_then(Value::as_str)
+                        .map(|s| s.chars().count() as i64),
+                    payload.chars().count() as i64,
+                    FACTS_CURRENT,
+                    SEARCH_CURRENT,
+                    data.get("cache_write_tokens").and_then(Value::as_i64),
+                    data.get("exit_code").and_then(Value::as_i64),
+                    data.get("provider")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| data
+                            .get("provider_thread_id")
+                            .and_then(Value::as_str)
+                            .and_then(provider_in_id)),
+                    data.get("resolved_model")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    data.get("usage_scope").and_then(Value::as_str),
+                    data.get("usage_source").and_then(Value::as_str),
+                    data.get("has_subagents").and_then(Value::as_bool),
+                    elapsed_ms(data),
+                    preview_doc(data),
+                ])?;
+            }
+            appender.flush()?;
+        }
+        let columns = "id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_text,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc";
+        let selected = columns.replace(",data,", ",CAST(data AS JSON),").replace(
+            ",search_text,",
+            ",lower(json_extract_string(data,'$.content_redacted')),",
+        );
+        self.conn.execute_batch(&format!(
+            "INSERT INTO records ({columns}) SELECT {selected} FROM put_many_stage ON CONFLICT(id) DO UPDATE SET {RECORD_UPDATE}"
+        ))?;
+        // The same event identity `put` gives: a hash of the record id and its digest.
+        let events: Vec<(String, String)> = changed
+            .iter()
+            .map(|r| (hash(&format!("{}:{}", r.key, r.digest)), r.key.clone()))
+            .collect();
+        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS put_many_events(event_id VARCHAR, id VARCHAR); DELETE FROM put_many_events")?;
+        {
+            let mut appender = self.conn.appender("put_many_events")?;
+            for (event_id, key) in &events {
+                appender.append_row(params![event_id, key])?;
+            }
+            appender.flush()?;
+        }
+        self.conn.execute_batch("INSERT INTO events SELECT e.event_id,s.id,s.kind||'.observed',s.occurred_at,s.captured_at,s.payload_hash,s.instance_id,s.project_id,s.thread_id,s.capture_quality,s.capture_source,s.source_version,s.source_updated_at FROM put_many_stage s JOIN put_many_events e USING(id) WHERE NOT EXISTS(SELECT 1 FROM cold_event_keys c WHERE c.event_id=e.event_id) ON CONFLICT DO NOTHING; DELETE FROM put_many_stage; DELETE FROM put_many_events")?;
+        Ok(changed.len())
     }
     pub fn rows(&self, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
         let mut stmt = self.conn.prepare(sql)?;
@@ -478,6 +623,58 @@ pub const FACTS_NONE: i32 = 0;
 pub const FACTS_BASE: i32 = 1;
 /// The second step of builds before the list view existed. Kept so their databases still move forward.
 pub const FACTS_OLD_SECOND: i32 = 2;
+/// What an upsert of a record replaces when the record already exists. Shared by `put` and `put_many`.
+const RECORD_UPDATE: &str = "data=excluded.data,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,captured_at=excluded.captured_at,capture_quality=excluded.capture_quality,source_version=excluded.source_version,project_id=excluded.project_id,thread_id=excluded.thread_id,run_id=excluded.run_id,occurred_at=excluded.occurred_at,model=excluded.model,status=excluded.status,tool_name=excluded.tool_name,tool_category=excluded.tool_category,duration_ms=excluded.duration_ms,input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,total_tokens=excluded.total_tokens,usage_status=excluded.usage_status,redacted_characters=excluded.redacted_characters,json_characters=excluded.json_characters,facts_version=excluded.facts_version,search_text=excluded.search_text,search_version=excluded.search_version,cache_write_tokens=excluded.cache_write_tokens,exit_code=excluded.exit_code,agent_provider=excluded.agent_provider,resolved_model=excluded.resolved_model,usage_scope=excluded.usage_scope,usage_source=excluded.usage_source,has_subagents=excluded.has_subagents,elapsed_ms=excluded.elapsed_ms,preview_doc=excluded.preview_doc";
+
+/// One record for `Store::put_many`, with the provenance `put` takes as arguments.
+pub struct Incoming {
+    pub kind: String,
+    pub source: String,
+    pub project: String,
+    pub thread: String,
+    pub run: String,
+    pub date: String,
+    pub updated: String,
+    pub quality: String,
+    pub version: String,
+    pub capture_source: &'static str,
+    pub data: Value,
+}
+
+/// The fingerprint that decides whether a record changed: its data with its attribution, without encrypted bytes
+/// (only whether they are present), so re-encryption alone is not a change.
+fn content_digest(
+    data: &Value,
+    project: &str,
+    thread: &str,
+    run: &str,
+    date: &str,
+) -> Result<String> {
+    let mut canonical = data.clone();
+    if let Some(o) = canonical.as_object_mut() {
+        o.insert(
+            "_source_attribution".into(),
+            json!({"project_id":project,"thread_id":thread,"run_id":run,"occurred_at":date}),
+        );
+        o.remove("content_ciphertext");
+        o.remove("repository_path_encrypted");
+        o.insert(
+            "_encrypted_repository_path_present".into(),
+            json!(
+                data.get("repository_path_encrypted")
+                    .is_some_and(|v| !v.is_null())
+            ),
+        );
+        o.insert(
+            "_encrypted_content_present".into(),
+            json!(data.get("content_ciphertext").is_some_and(|v| !v.is_null())),
+        );
+    }
+    let mut digest = sha2::Sha256::new();
+    serde_json::to_writer(&mut digest, &canonical)?;
+    Ok(hex::encode(digest.finalize()))
+}
+
 pub const FACTS_CURRENT: i32 = 3;
 pub const SEARCH_CURRENT: i32 = 2;
 

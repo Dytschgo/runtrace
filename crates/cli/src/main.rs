@@ -4,6 +4,7 @@ mod control;
 mod host_load;
 mod hosts;
 mod mcp;
+mod peers;
 mod power_history;
 mod quota_notify;
 mod quota_sampler;
@@ -63,6 +64,11 @@ enum Command {
     },
     /// Start Runtrace when you log in (on), or stop doing so (off).
     Autostart { action: String },
+    /// Show several computers in one dashboard: share this one, or add others to pull from.
+    Sync {
+        #[command(subcommand)]
+        action: SyncAction,
+    },
     /// Create the archive folder and, for encrypted capture, the keychain key.
     Init,
     /// Check the database, the T3 source, the keychain and the built-in dashboard.
@@ -163,6 +169,27 @@ enum Command {
         now: String,
     },
 }
+#[derive(clap::Subcommand)]
+enum SyncAction {
+    /// Let another computer's Runtrace (the hub) read this computer's history, and print the command to run there.
+    Share {
+        /// Address and port to accept the hub on (default 0.0.0.0:4311). A Tailscale address keeps it on your tailnet.
+        #[arg(long)]
+        listen: Option<String>,
+    },
+    /// Stop sharing this computer's history.
+    Unshare,
+    /// Pull another computer's history into this dashboard: sync add <name> <url> <token>, as `sync share` printed it.
+    Add {
+        name: String,
+        url: String,
+        token: String,
+    },
+    /// Stop pulling from a computer. What was already pulled stays.
+    Remove { name: String },
+    /// Show whether this computer shares, and how each added computer's pulls are going.
+    Status,
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -209,6 +236,19 @@ async fn main() -> Result<()> {
                 control::start(&c, &config_path, false)?;
             }
             return control::open(&c);
+        }
+        Command::Sync { action } => {
+            return match action {
+                SyncAction::Share { listen } => {
+                    peers::share_command(&c, &config_path, listen.clone())
+                }
+                SyncAction::Unshare => peers::unshare_command(&c, &config_path),
+                SyncAction::Add { name, url, token } => {
+                    peers::add_command(&c, &config_path, name, url, token)
+                }
+                SyncAction::Remove { name } => peers::remove_command(&c, &config_path, name),
+                SyncAction::Status => peers::status_command(&c),
+            };
         }
         Command::Autostart { action } => {
             anyhow::ensure!(
@@ -324,6 +364,7 @@ async fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Open
         | Command::Update { .. }
+        | Command::Sync { .. }
         | Command::Autostart { .. } => unreachable!("handled above"),
         Command::Migrate => println!(
             "Database is up to date ({:.1} s)",
@@ -539,6 +580,22 @@ where
     let collector_poll_seconds = c.source.poll_seconds;
     let storage_identity = c.storage_identity()?;
     let (quota_status, _quota_task) = quota_sampler::spawn(c.clone(), s.try_clone()?, refresh);
+    // Other computers: pulls from added peers, and the listener a hub reads this computer from.
+    let peer_status = peers::spawn_pulls(&c, s.try_clone()?);
+    let sync_health = {
+        let peer_status = peer_status.clone();
+        let sharing = c.sync.share.then(|| c.sync.listen.clone());
+        move || json!({"sharing": sharing, "peers": &*peer_status.lock().unwrap()})
+    };
+    if c.sync.share {
+        let share_config = c.clone();
+        let share_store = s.try_clone()?;
+        tokio::spawn(async move {
+            if let Err(error) = peers::share(&share_config, share_store).await {
+                tracing::error!(operation = "sync_share", error = %error);
+            }
+        });
+    }
     if c.source.collect_on_serve {
         // A spare connection, so a crashed import round can be retried with a fresh writer instead of ending collection.
         let spare = s.try_clone()?;
@@ -692,8 +749,9 @@ where
                 let status = ready_status.clone();
                 let identity = storage_identity.clone();
                 let quota_status = quota_status.clone();
+                let sync = sync_health();
                 async move {
-                    axum::Json(json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap()}))
+                    axum::Json(json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"sync":sync}))
                 }
             }),
         )

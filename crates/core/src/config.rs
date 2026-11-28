@@ -12,6 +12,46 @@ pub struct Config {
     pub update: Update,
     #[serde(default)]
     pub quota: Quota,
+    #[serde(default)]
+    pub sync: Sync,
+}
+/// Several computers in one dashboard. A computer that shares lets one other Runtrace (the hub) read its history over the
+/// network with a token; the hub lists the computers it reads from as peers. See docs/remote-machines.md.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Sync {
+    /// Let a hub read this computer's history.
+    pub share: bool,
+    /// Where the sharing listener accepts the hub. It serves only the sync routes, never the dashboard.
+    pub listen: String,
+    /// The token a hub must send. `runtrace sync share` creates it.
+    pub token: String,
+    pub peers: Vec<Peer>,
+}
+impl Default for Sync {
+    fn default() -> Self {
+        Self {
+            share: false,
+            listen: "0.0.0.0:4311".into(),
+            token: String::new(),
+            peers: vec![],
+        }
+    }
+}
+/// A computer this hub reads from. Its name becomes the machine in the dashboard.
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Peer {
+    pub name: String,
+    pub url: String,
+    pub token: String,
+}
+/// A machine name: lowercase letters, digits and dashes, so it reads well in the dashboard and URLs.
+pub fn valid_peer_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with('-')
 }
 /// Quota collection. With `checks` on, Runtrace asks harnesses T3 does not check (Antigravity, Muse) for their limits
 /// itself, every few minutes, by running their own programs.
@@ -296,6 +336,38 @@ impl Config {
             (64..=8192).contains(&c.storage.memory_limit_mb),
             "storage.memory_limit_mb must be between 64 and 8192"
         );
+        if c.sync.share {
+            ensure!(
+                c.sync.token.len() >= 32,
+                "sync.token must be at least 32 characters; run `runtrace sync share` to create one"
+            );
+            c.sync.listen.parse::<std::net::SocketAddr>().map_err(|_| {
+                anyhow::anyhow!("sync.listen must be an address and port, such as 0.0.0.0:4311")
+            })?;
+        }
+        let mut names = std::collections::HashSet::new();
+        for peer in &c.sync.peers {
+            ensure!(
+                valid_peer_name(&peer.name),
+                "Peer name {:?} must be 1-32 lowercase letters, digits or dashes",
+                peer.name
+            );
+            ensure!(
+                peer.name != c.source.instance_id,
+                "Peer name {:?} is this computer's own name (source.instance_id)",
+                peer.name
+            );
+            ensure!(
+                names.insert(&peer.name),
+                "Peer name {:?} is used twice",
+                peer.name
+            );
+            ensure!(
+                peer.url.starts_with("http://") || peer.url.starts_with("https://"),
+                "Peer {:?} needs a URL starting with http:// or https://",
+                peer.name
+            );
+        }
         Ok(c)
     }
 }
