@@ -14,7 +14,7 @@ pub fn collect_request_usage(c: &crate::config::Config, s: &Store) -> Result<usi
     if crate::importer::pause_path(c).exists() || c.capture.default_policy == "disabled" {
         return Ok(0);
     }
-    let root = crate::config::env("REQUEST_USAGE_ROOT")
+    let root = crate::config::fixture_env("REQUEST_USAGE_ROOT")
         .map(std::path::PathBuf::from)
         .or_else(dirs::home_dir)
         .context("No user home for agent session logs")?;

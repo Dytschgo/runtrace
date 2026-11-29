@@ -182,7 +182,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True)
     template = (Path(__file__).resolve().parents[2] / "config/default.toml").read_text()
-    env = dict(os.environ, RUST_LOG="off", RUNTRACE_NOW="2026-11-29T12:00:00Z",
+    env = dict(os.environ, RUST_LOG="off", RUNTRACE_TEST_FIXTURES="1", RUNTRACE_NOW="2026-11-29T12:00:00Z",
                RUNTRACE_REQUEST_USAGE_ROOT=str(out / "empty-agent-logs"))
     for override in ("RUNTRACE_DB", "RUNTRACE_SOURCE", "T3UI_DB", "T3UI_SOURCE"):
         env.pop(override, None)

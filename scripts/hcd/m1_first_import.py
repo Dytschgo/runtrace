@@ -78,11 +78,14 @@ for i in range(a.runs):
     config = config.replace('sqlite_path = ""', 'sqlite_path = ' + json.dumps(a.source))
     config = config.replace('notifications = true', 'notifications = false').replace('checks = true', 'checks = false')
     (run / 'config.toml').write_text(config)
-    env = dict(os.environ, T3UI_CONFIG=str(run / 'config.toml'),
-               RUNTRACE_REQUEST_USAGE_ROOT=str(run / 'empty-agent-logs'),
+    profile = run / 'empty-profile'
+    profile.mkdir()
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(('RUNTRACE_', 'T3UI_'))}
+    env.update(HOME=str(profile), USERPROFILE=str(profile),
+               RUNTRACE_TEST_FIXTURES='1',
+               RUNTRACE_REQUEST_USAGE_ROOT=str(profile),
                RUST_LOG='runtrace_import_profile=trace' if a.profile else 'off')
-    for k in ('RUNTRACE_DB', 'RUNTRACE_SOURCE', 'T3UI_DB', 'T3UI_SOURCE'):
-        env.pop(k, None)
     cmd = [a.exe, '--config', str(run / 'config.toml'), 'import', '--all', *a.extra]
     cache = cache_probe(a.source)
     start = time.perf_counter()

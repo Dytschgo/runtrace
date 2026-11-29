@@ -57,7 +57,7 @@ export async function startFixture({ exe, port, dir }) {
     '[capture]', 'default_policy = "redacted_only"', 'store_stream_chunks = false',
     '[source]', 'instance_id = "local"', 'display_name = "Fixture"', `sqlite_path = "${toml(path.join(dir, 'no-source.sqlite'))}"`, 'poll_seconds = 60', 'collect_on_serve = false', '',
   ].join('\n'));
-  const env = { ...process.env, RUNTRACE_CONFIG: config, RUNTRACE_NOW: FIXTURE_NOW, RUNTRACE_NO_UPDATE_CHECK: '1' };
+  const env = { ...process.env, RUNTRACE_CONFIG: config, RUNTRACE_TEST_FIXTURES: '1', RUNTRACE_NOW: FIXTURE_NOW, RUNTRACE_NO_UPDATE_CHECK: '1' };
   for (const k of ['T3UI_DB', 'T3UI_SOURCE', 'T3UI_CONFIG', 'T3UI_NOW', 'RUNTRACE_DB', 'RUNTRACE_SOURCE', 'RUNTRACE_HOME', 'RUNTRACE_BASE_URL']) delete env[k];
 
   fs.writeFileSync(path.join(dir, 'fixture-report.json'), execFileSync(exe, ['fixture', '--now', FIXTURE_NOW], { env, cwd: dir, encoding: 'utf8' }));

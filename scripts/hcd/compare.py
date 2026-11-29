@@ -9,7 +9,7 @@ import random
 import time
 from urllib.parse import urlencode
 
-from common import config, executable, isolated_env, read_json, scratch, stage, store_path, write_json
+from common import RUN_PORTS, config, executable, isolated_env, read_json, scratch, stage, store_path, write_json
 from run import copy_fixture, get_http, health, process, stop_process
 from workload import DASHBOARD, filters
 
@@ -72,7 +72,7 @@ def main():
     parser.add_argument("--before", type=Path, required=True)
     parser.add_argument("--after", type=Path, required=True)
     parser.add_argument("--label", required=True)
-    parser.add_argument("--port", type=int, required=True, choices=range(4411, 4420))
+    parser.add_argument("--port", type=int, required=True, choices=RUN_PORTS[1:])
     parser.add_argument("--threads", type=int, default=214, choices=range(1, 1001), metavar="1-1000")
     args = parser.parse_args()
     root = scratch()

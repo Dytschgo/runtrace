@@ -64,6 +64,8 @@ fn main() {
         usage()
     };
     // Settings overrides from the environment would steer the loader away from the generated text.
+    // SAFETY: no other thread exists yet.
+    unsafe { std::env::remove_var("RUNTRACE_TEST_FIXTURES") };
     for name in ["DB", "SOURCE", "CONFIG", "NO_UPDATE_CHECK", "HOME", "NOW"] {
         for prefix in ["RUNTRACE_", "T3UI_"] {
             // SAFETY: no other thread exists yet.
@@ -81,6 +83,15 @@ fn main() {
     };
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).expect("create the work folder");
+    if component == "importer" {
+        let logs = work.join("agent-logs");
+        std::fs::create_dir_all(&logs).expect("create the empty agent log folder");
+        // SAFETY: set the fixture environment before the importer or watchdog starts any threads.
+        unsafe {
+            std::env::set_var("RUNTRACE_TEST_FIXTURES", "1");
+            std::env::set_var("RUNTRACE_REQUEST_USAGE_ROOT", logs);
+        };
+    }
     let mut target: Box<dyn harness::Component> = match component.as_str() {
         "importer" => Box::new(importer::Importer::new(&work)),
         "api" => match api::Api::new(&work) {

@@ -254,7 +254,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let server = tokio::spawn(crate::serve_with_quota_refresh(
+            let server = tokio::spawn(crate::serve::serve_with_quota_refresh(
                 config,
                 writer,
                 std::path::PathBuf::from("unused-test-config.toml"),

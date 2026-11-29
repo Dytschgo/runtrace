@@ -4,7 +4,6 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime as dt
-import datetime as dt
 import hashlib
 import http.client
 import json
@@ -17,7 +16,7 @@ import threading
 import time
 from urllib.parse import urlencode
 
-from common import (SOURCE, config, executable, inside, iso, isolated_env, read_json, scratch, stage,
+from common import (RUN_PORTS, SOURCE, config, executable, inside, iso, isolated_env, read_json, scratch, stage,
                     store_path, utcnow, write_json)
 from generate import DATABASE, connect
 import live_source
@@ -389,7 +388,7 @@ def run(args, root, source, directory, fixture):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--label", required=True)
-    parser.add_argument("--port", type=int, default=4410, choices=range(4410, 4420))
+    parser.add_argument("--port", type=int, default=4410, choices=RUN_PORTS)
     parser.add_argument("--seed", type=int, default=20261129)
     parser.add_argument("--phases", type=int, default=20)
     parser.add_argument("--minutes", type=float, default=45)
