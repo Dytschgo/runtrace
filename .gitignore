@@ -9,3 +9,4 @@
 /vendor/
 *.log
 __pycache__/
+/scripts/hcd/ui/node_modules/
