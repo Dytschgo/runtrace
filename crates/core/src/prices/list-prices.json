@@ -1,5 +1,5 @@
 {
-  "version": "2026-11-29.1",
+  "version": "2026-11-29.2",
   "currency": "USD",
   "billing": {
     "scope": "Global standard API text token rates",
@@ -434,26 +434,27 @@
     {
       "model": "muse-spark-1.3",
       "provider": "meta",
-      "effective_from": "2026-01-01",
-      "source": "https://www.meta.ai/",
+      "effective_from": "2026-09-02",
+      "source": "https://dev.meta.ai/docs/pricing-rate-limits#muse-spark",
       "retrieved_at": "2026-11-29",
-      "reason": "No public token rate for this exact Muse ID."
+      "usd_per_million": {"input": 1.25, "cache_read": 0.15, "cache_write": null, "output": 4.25}
     },
     {
       "model": "muse-wonder-1.0",
       "provider": "meta",
-      "effective_from": "2026-01-01",
-      "source": "https://www.meta.ai/",
+      "effective_from": "2026-10-12",
+      "source": "https://dev.meta.ai/docs/pricing-rate-limits#muse-wonder",
       "retrieved_at": "2026-11-29",
-      "reason": "No public token rate for this exact Muse ID."
+      "usd_per_million": {"input": 4, "cache_read": 0.2, "cache_write": null, "output": 20},
+      "source_basis": "https://dev.meta.ai/resources/blog/build-with-muse-wonder"
     },
     {
       "model": "muse-spark-1.3-contributor",
       "provider": "meta",
-      "effective_from": "2026-01-01",
-      "source": "https://www.meta.ai/",
+      "effective_from": "2026-09-02",
+      "source": "https://dev.meta.ai/docs/pricing-rate-limits#muse-spark",
       "retrieved_at": "2026-11-29",
-      "reason": "No public token rate for this exact Muse ID."
+      "usd_per_million": {"input": 0.1, "cache_read": 0.002, "cache_write": null, "output": 0.2}
     },
     {
       "model": "qwen3-coder:30b",
