@@ -354,6 +354,223 @@ enum Selection<'a> {
     Batch(&'a [String]),
 }
 
+struct ColdSlice {
+    spec: Table,
+    predicate: String,
+    first: i64,
+    end: i64,
+}
+
+fn compact_slices(
+    c: &Config,
+    s: &Store,
+    directory: &std::path::Path,
+    slices: &[ColdSlice],
+    hook: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<i64> {
+    let conn = &s.conn;
+    let intent = conn.unchecked_transaction()?;
+    let publications = slices
+        .iter()
+        .map(|slice| Publication::reserve(&intent, directory, segment_name(slice.spec)))
+        .collect::<Result<Vec<_>>>()?;
+    intent.commit()?;
+    let result = (|| {
+        hook("after_intent")?;
+        let txn = conn.unchecked_transaction()?;
+        txn.execute_batch("SET preserve_insertion_order=true")?;
+        let mut moved = 0;
+        for (slice, publication) in slices.iter().zip(&publications) {
+            let ColdSlice {
+                spec,
+                predicate,
+                first,
+                end,
+            } = slice;
+            let (first, end) = (*first, *end);
+            let file = manifest_path(&publication.temporary);
+            // Membership filters can change scan order. Sort this bounded
+            // slice to match the exact verifier's physical-row sequence.
+            s.conn.execute_batch(&format!("COPY (SELECT * FROM main.{} WHERE {predicate} ORDER BY rowid) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {}, ROW_GROUP_SIZE 2048)",ident(spec.name),literal(&file),c.storage.zstd_level))?;
+            ensure!(
+                crate::archive::verify_selected_table(
+                    &s.conn,
+                    spec.name,
+                    &file.replace('\'', "''"),
+                    predicate,
+                    first,
+                    end
+                )? == 0,
+                "Cold copy differs from hot rows"
+            );
+            hook("after_copy")?;
+            let count = s.conn.execute(
+                &format!("DELETE FROM main.{} WHERE {predicate}", ident(spec.name)),
+                [],
+            )? as i64;
+            hook("after_delete")?;
+            // Restore into native column types after deletion, before commit.
+            s.conn.execute_batch(&format!("CREATE TEMP TABLE cold_restore_probe AS SELECT * FROM main.{} LIMIT 0; INSERT INTO cold_restore_probe BY NAME SELECT * FROM read_parquet({})",ident(spec.name),literal(&file)))?;
+            ensure!(
+                crate::archive::verify_streamed_table(
+                    &s.conn,
+                    "cold_restore_probe",
+                    &file.replace('\'', "''")
+                )? == 0,
+                "Cold restore differs from Parquet"
+            );
+            s.conn.execute_batch("DROP TABLE cold_restore_probe")?;
+            publication.publish()?;
+            hook("after_rename")?;
+            register_segment(&txn, *spec, publication, count, None, hook)?;
+            moved += count;
+        }
+        hook("before_commit")?;
+        txn.commit()?;
+        hook("after_commit")?;
+        Ok(moved)
+    })();
+    result.map_err(|error| publications[0].rollback(c, s, directory, error))
+}
+
+fn segment_name(spec: Table) -> String {
+    format!("cold-{}-{}.parquet", spec.name, uuid::Uuid::now_v7())
+}
+
+fn register_segment(
+    conn: &Connection,
+    spec: Table,
+    publication: &Publication,
+    count: i64,
+    staged_source: Option<&str>,
+    hook: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let path = &publication.path;
+    let digest = crate::compression::checksum(&publication.final_path)?;
+    let generation: i64 = conn.query_row(
+        "SELECT coalesce(max(generation),0)+1 FROM cold_segments",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "INSERT INTO cold_segments VALUES (?,?,?,?,?,?)",
+        params![generation, spec.name, path, count, digest, now()],
+    )?;
+    hook("after_manifest_insert")?;
+    let parquet;
+    let source = match staged_source {
+        Some(source) => source,
+        None => {
+            parquet = format!("read_parquet({})", literal(path));
+            &parquet
+        }
+    };
+    if spec.name == "records" {
+        let conflict = if staged_source.is_none() {
+            " ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,kind=excluded.kind,source_id=excluded.source_id,project_id=excluded.project_id,thread_id=excluded.thread_id,occurred_at=excluded.occurred_at,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,source_version=excluded.source_version"
+        } else {
+            ""
+        };
+        conn.execute_batch(&format!("INSERT INTO cold_record_keys SELECT id,{generation},instance_id,kind,source_id,project_id,thread_id,occurred_at,payload_hash,source_updated_at,source_version FROM {source}{conflict}"))?;
+    } else {
+        let keys = spec
+            .keys
+            .iter()
+            .map(|k| ident(k))
+            .collect::<Vec<_>>()
+            .join(",");
+        let conflict = if staged_source.is_none() {
+            format!(" ON CONFLICT({keys}) DO UPDATE SET generation=excluded.generation")
+        } else {
+            String::new()
+        };
+        conn.execute_batch(&format!(
+            "INSERT INTO {} SELECT {keys},{generation} FROM {source}{conflict}",
+            index(spec)
+        ))?;
+    }
+    publication.complete(conn)?;
+    Ok(())
+}
+
+/// Commit an initial import's durable files and metadata together. The stage
+/// contains unique new identities and lives only on this writer connection.
+pub(crate) fn publish_import(
+    c: &Config,
+    s: &Store,
+    stage: &crate::storage::StagedRecords,
+    cutoff: i64,
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let older = format!("runtrace_time_us(occurred_at)<{cutoff}");
+    let hot = format!("NOT coalesce({older},false)");
+    let count: i64 = if stage.ids.is_empty() {
+        0
+    } else {
+        s.conn.query_row(
+            &format!("SELECT count(*) FROM put_many_stage WHERE {older}"),
+            [],
+            |row| row.get(0),
+        )?
+    };
+    if count == 0 {
+        let txn = s.conn.unchecked_transaction()?;
+        s.write_staged_records(stage, None)?;
+        finish()?;
+        txn.commit()?;
+        return Ok(());
+    }
+    let _writer = s.archive_files.write()?;
+    let directory = archive_directory(c, true)?.context("Archive directory missing")?;
+    let conn = &s.conn;
+    let intent = conn.unchecked_transaction()?;
+    let records = Publication::reserve(&intent, &directory, segment_name(TABLES[0]))?;
+    let events = Publication::reserve(&intent, &directory, segment_name(TABLES[1]))?;
+    intent.commit()?;
+    let result = (|| {
+        let txn = conn.unchecked_transaction()?;
+        fn no_hook(_: &str) -> Result<()> {
+            Ok(())
+        }
+        for (spec, file, select) in [
+            (
+                TABLES[0],
+                &records,
+                crate::storage::staged_records(Some(&older)),
+            ),
+            (
+                TABLES[1],
+                &events,
+                crate::storage::staged_events(Some(&older)),
+            ),
+        ] {
+            let temporary = manifest_path(&file.temporary);
+            let copied: i64 = txn.query_row(
+                &format!("COPY ({select}) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {}, ROW_GROUP_SIZE 2048)", literal(&temporary), c.storage.zstd_level),
+                [], |row| row.get(0),
+            )?;
+            ensure!(
+                copied == count,
+                "Initial import cold copy row count mismatch"
+            );
+            file.publish()?;
+            register_segment(
+                &txn,
+                spec,
+                file,
+                count,
+                Some(&format!("({select})")),
+                &mut no_hook,
+            )?;
+        }
+        s.write_staged_records(stage, Some(&hot))?;
+        finish()?;
+        txn.commit()?;
+        Ok(())
+    })();
+    result.map_err(|error| records.rollback(c, s, &directory, error))
+}
+
 /// Spill only this offline import's committed records, including recent large outputs.
 /// Existing unrelated hot history and quota state keep their normal age policy.
 pub(crate) fn spill_committed(c: &Config, s: &Store, ids: &[String]) -> Result<Value> {
@@ -376,8 +593,7 @@ fn compact_selected(
     };
     let budget = (c.storage.memory_limit_mb as usize * 1024 * 1024 / 16)
         .clamp(1024 * 1024, 64 * 1024 * 1024);
-    let mut moved = 0i64;
-    let mut segments = 0;
+    let mut slices = Vec::new();
     for spec in TABLES {
         // Read only positions and bounded size metadata, never full documents.
         let estimate = if spec.name == "records" {
@@ -426,86 +642,28 @@ fn compact_selected(
             let first = rows[start].0;
             let end = rows[at - 1].0 + 1;
             let predicate = format!("rowid>={first} AND rowid<{end} AND {eligible}");
-            let publication = Publication::begin(
-                &s.conn,
-                &archive_directory,
-                format!("cold-{}-{}.parquet", spec.name, uuid::Uuid::now_v7()),
-            )?;
-            let file = manifest_path(&publication.temporary);
-            let result = (|| {
-                hook("after_intent")?;
-                s.conn
-                    .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
-                // Membership filters can change scan order. Sort this bounded
-                // slice to match the exact verifier's physical-row sequence.
-                s.conn.execute_batch(&format!("COPY (SELECT * FROM main.{} WHERE {predicate} ORDER BY rowid) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {}, ROW_GROUP_SIZE 2048)",ident(spec.name),literal(&file),c.storage.zstd_level))?;
-                ensure!(
-                    crate::archive::verify_selected_table(
-                        &s.conn,
-                        spec.name,
-                        &file.replace('\'', "''"),
-                        &predicate,
-                        first,
-                        end
-                    )? == 0,
-                    "Cold copy differs from hot rows"
-                );
-                hook("after_copy")?;
-                let count = s.conn.execute(
-                    &format!("DELETE FROM main.{} WHERE {predicate}", ident(spec.name)),
-                    [],
-                )? as i64;
-                hook("after_delete")?;
-                // Restore into native column types after deletion, before commit.
-                s.conn.execute_batch(&format!("CREATE TEMP TABLE cold_restore_probe AS SELECT * FROM main.{} LIMIT 0; INSERT INTO cold_restore_probe BY NAME SELECT * FROM read_parquet({})",ident(spec.name),literal(&file)))?;
-                ensure!(
-                    crate::archive::verify_streamed_table(
-                        &s.conn,
-                        "cold_restore_probe",
-                        &file.replace('\'', "''")
-                    )? == 0,
-                    "Cold restore differs from Parquet"
-                );
-                s.conn.execute_batch("DROP TABLE cold_restore_probe")?;
-                publication.publish()?;
-                hook("after_rename")?;
-                let path = publication.path.clone();
-                let digest = crate::compression::checksum(&publication.final_path)?;
-                s.conn.execute("INSERT INTO cold_segments SELECT coalesce(max(generation),0)+1,?,?,?,?,? FROM cold_segments",params![spec.name,path,count,digest,now()])?;
-                hook("after_manifest_insert")?;
-                let generation: i64 =
-                    s.conn
-                        .query_row("SELECT max(generation) FROM cold_segments", [], |r| {
-                            r.get(0)
-                        })?;
-                if spec.name == "records" {
-                    s.conn.execute_batch(&format!("INSERT INTO cold_record_keys SELECT id,{generation},instance_id,kind,source_id,project_id,thread_id,occurred_at,payload_hash,source_updated_at,source_version FROM read_parquet({}) ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,kind=excluded.kind,source_id=excluded.source_id,project_id=excluded.project_id,thread_id=excluded.thread_id,occurred_at=excluded.occurred_at,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,source_version=excluded.source_version",literal(&path)))?;
-                } else {
-                    let keys = spec
-                        .keys
-                        .iter()
-                        .map(|k| ident(k))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    s.conn.execute_batch(&format!("INSERT INTO {} SELECT {keys},{generation} FROM read_parquet({}) ON CONFLICT({keys}) DO UPDATE SET generation=excluded.generation",index(spec),literal(&path)))?;
-                }
-                publication.complete(&s.conn)?;
-                hook("before_commit")?;
-                Ok::<_, anyhow::Error>(count)
-            })();
-            let result = result.and_then(|count| {
-                s.conn.execute_batch("COMMIT")?;
-                hook("after_commit")?;
-                Ok(count)
+            slices.push(ColdSlice {
+                spec,
+                predicate,
+                first,
+                end,
             });
-            match result {
-                Ok(count) => {
-                    moved += count;
-                    segments += 1;
-                }
-                Err(error) => return Err(publication.rollback(c, s, &archive_directory, error)),
-            }
         }
+    }
+    let mut moved = 0;
+    let segments = slices.len();
+    if cutoff.is_some() {
+        for slice in &slices {
+            moved += compact_slices(
+                c,
+                s,
+                &archive_directory,
+                std::slice::from_ref(slice),
+                &mut hook,
+            )?;
+        }
+    } else if !slices.is_empty() {
+        moved = compact_slices(c, s, &archive_directory, &slices, &mut hook)?;
     }
     if let Selection::Age(_) = selection {
         files::retire_superseded(c, s, &archive_directory, &mut hook)?;

@@ -244,14 +244,7 @@ impl Store {
 
     /// Content older than the retention window is not kept, whichever path writes it.
     fn strip_expired(&self, kind: &str, date: &str, data: &mut Value) {
-        if ["prompt", "answer", "tool", "agent"].contains(&kind)
-            && parse_time(date)
-                .is_some_and(|t| t < clock() - chrono::Duration::days(self.content_retention_days))
-            && let Some(object) = data.as_object_mut()
-        {
-            object.remove("content_redacted");
-            object.remove("content_ciphertext");
-        }
+        strip_expired_content(self.content_retention_days, kind, date, data);
     }
 
     /// Writes many records at once with the same rules as `put`: unchanged records are skipped (only fresher source
@@ -259,6 +252,25 @@ impl Store {
     /// set-based statements instead of a round trip each, which is what makes reading another computer fast.
     /// The caller owns the transaction. Returns how many records changed.
     pub fn put_many(&self, instance: &str, incoming: Vec<Incoming>) -> Result<usize> {
+        Ok(self.put_many_changed(instance, incoming)?.len())
+    }
+
+    pub(crate) fn put_many_changed(
+        &self,
+        instance: &str,
+        incoming: Vec<Incoming>,
+    ) -> Result<Vec<String>> {
+        let stage = self.stage_records(instance, incoming, true)?;
+        self.write_staged_records(&stage, None)?;
+        Ok(stage.ids)
+    }
+
+    pub(crate) fn stage_records(
+        &self,
+        instance: &str,
+        incoming: Vec<Incoming>,
+        check_existing: bool,
+    ) -> Result<StagedRecords> {
         struct Ready {
             key: String,
             digest: String,
@@ -280,34 +292,36 @@ impl Store {
             }
         }
         if ready.is_empty() {
-            return Ok(0);
+            return Ok(StagedRecords::default());
         }
-        // Keys are hex digests, so they can be listed literally.
-        anyhow::ensure!(
-            ready
-                .iter()
-                .all(|r| r.key.bytes().all(|b| b.is_ascii_hexdigit())),
-            "Record ids must be hex digests"
-        );
-        let keys = ready
-            .iter()
-            .map(|r| format!("('{}')", r.key))
-            .collect::<Vec<_>>()
-            .join(",");
         let mut old = std::collections::HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(&format!(
-                "WITH k(id) AS (VALUES {keys}) SELECT r.id,r.payload_hash,r.source_updated_at FROM records r JOIN k USING(id) UNION ALL SELECT c.id,c.payload_hash,c.source_updated_at FROM cold_record_keys c JOIN k USING(id) WHERE NOT EXISTS(SELECT 1 FROM records h WHERE h.id=c.id)"
-            ))?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
-                ))
-            })? {
-                let (k, v) = row?;
-                old.insert(k, v);
+        if check_existing {
+            self.conn
+                .execute_batch("CREATE OR REPLACE TEMP TABLE put_many_keys(id VARCHAR)")?;
+            {
+                let mut keys = self.conn.appender("put_many_keys")?;
+                for row in &ready {
+                    keys.append_row(params![row.key])?;
+                }
+                keys.flush()?;
             }
+            {
+                let mut stmt = self.conn.prepare(
+                "SELECT r.id,r.payload_hash,r.source_updated_at FROM records r JOIN put_many_keys USING(id)
+                 UNION ALL SELECT c.id,c.payload_hash,c.source_updated_at FROM cold_record_keys c JOIN put_many_keys USING(id)
+                 WHERE NOT EXISTS(SELECT 1 FROM records h WHERE h.id=c.id)"
+            )?;
+                for row in stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+                    ))
+                })? {
+                    let (k, v) = row?;
+                    old.insert(k, v);
+                }
+            }
+            self.conn.execute_batch("DROP TABLE put_many_keys")?;
         }
         let mut changed = Vec::new();
         for r in ready {
@@ -328,9 +342,9 @@ impl Store {
             }
         }
         if changed.is_empty() {
-            return Ok(0);
+            return Ok(StagedRecords::default());
         }
-        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS put_many_stage AS SELECT id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,CAST(data AS VARCHAR) AS data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc FROM records LIMIT 0; DELETE FROM put_many_stage")?;
+        self.conn.execute_batch("CREATE OR REPLACE TEMP TABLE put_many_stage AS SELECT id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,CAST(data AS VARCHAR) AS data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc FROM records LIMIT 0")?;
         let captured = now();
         {
             let mut appender = self.conn.appender("put_many_stage")?;
@@ -393,29 +407,67 @@ impl Store {
             }
             appender.flush()?;
         }
-        let columns = "id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_text,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc";
-        let selected = columns.replace(",data,", ",CAST(data AS JSON),").replace(
-            ",search_text,",
-            ",lower(json_extract_string(data,'$.content_redacted')),",
-        );
-        self.conn.execute_batch(&format!(
-            "INSERT INTO records ({columns}) SELECT {selected} FROM put_many_stage ON CONFLICT(id) DO UPDATE SET {RECORD_UPDATE}"
-        ))?;
-        // The same event identity `put` gives: a hash of the record id and its digest.
-        let events: Vec<(String, String)> = changed
-            .iter()
-            .map(|r| (hash(&format!("{}:{}", r.key, r.digest)), r.key.clone()))
-            .collect();
-        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS put_many_events(event_id VARCHAR, id VARCHAR); DELETE FROM put_many_events")?;
-        {
-            let mut appender = self.conn.appender("put_many_events")?;
-            for (event_id, key) in &events {
-                appender.append_row(params![event_id, key])?;
-            }
-            appender.flush()?;
+        Ok(StagedRecords {
+            ids: changed.into_iter().map(|r| r.key).collect(),
+            has_existing: !old.is_empty(),
+            check_existing,
+        })
+    }
+
+    pub(crate) fn write_staged_records(
+        &self,
+        stage: &StagedRecords,
+        hot: Option<&str>,
+    ) -> Result<()> {
+        if stage.ids.is_empty() {
+            return Ok(());
         }
-        self.conn.execute_batch("INSERT INTO events SELECT e.event_id,s.id,s.kind||'.observed',s.occurred_at,s.captured_at,s.payload_hash,s.instance_id,s.project_id,s.thread_id,s.capture_quality,s.capture_source,s.source_version,s.source_updated_at FROM put_many_stage s JOIN put_many_events e USING(id) WHERE NOT EXISTS(SELECT 1 FROM cold_event_keys c WHERE c.event_id=e.event_id) ON CONFLICT DO NOTHING; DELETE FROM put_many_stage; DELETE FROM put_many_events")?;
-        Ok(changed.len())
+        let conflict = if stage.has_existing {
+            format!(" ON CONFLICT(id) DO UPDATE SET {RECORD_UPDATE}")
+        } else {
+            String::new()
+        };
+        let records = staged_records(hot);
+        self.conn.execute_batch(&format!(
+            "INSERT INTO records ({RECORD_COLUMNS}) {records}{conflict}"
+        ))?;
+        // Re-observations may already have an event in cold storage.
+        let event_conflict = if stage.check_existing {
+            "WHERE NOT EXISTS(SELECT 1 FROM cold_event_keys c WHERE c.event_id=s.event_id) ON CONFLICT DO NOTHING"
+        } else {
+            ""
+        };
+        // Releasing the table also releases its overflow strings and dead row groups.
+        // A DELETE keeps both around across successive large batches.
+        let events = staged_events(hot);
+        self.conn.execute_batch(&format!("INSERT INTO events SELECT * FROM ({events}) s {event_conflict}; DROP TABLE put_many_stage"))?;
+        Ok(())
+    }
+
+    pub(crate) fn save_revisions(
+        &self,
+        instance: &str,
+        revisions: std::collections::HashMap<(&'static str, String), String>,
+    ) -> Result<()> {
+        if revisions.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            "CREATE OR REPLACE TEMP TABLE import_revisions(kind VARCHAR, source_id VARCHAR, revision VARCHAR)",
+        )?;
+        let mut appender = self.conn.appender("import_revisions")?;
+        for ((kind, source), revision) in &revisions {
+            appender.append_row(params![kind, source, revision])?;
+        }
+        appender.flush()?;
+        drop(appender);
+        self.conn.execute(
+            "INSERT INTO source_revisions SELECT ?,kind,source_id,revision FROM import_revisions
+             ON CONFLICT(instance_id,kind,source_id) DO UPDATE SET revision=excluded.revision",
+            [instance],
+        )?;
+        self.conn.execute_batch("DROP TABLE import_revisions")?;
+        Ok(())
     }
     pub fn rows(&self, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
         let mut stmt = self.conn.prepare(sql)?;
@@ -635,6 +687,47 @@ pub const FACTS_OLD_SECOND: i32 = 2;
 /// What an upsert of a record replaces when the record already exists. Shared by `put` and `put_many`.
 const RECORD_UPDATE: &str = "data=excluded.data,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,captured_at=excluded.captured_at,capture_quality=excluded.capture_quality,source_version=excluded.source_version,project_id=excluded.project_id,thread_id=excluded.thread_id,run_id=excluded.run_id,occurred_at=excluded.occurred_at,model=excluded.model,status=excluded.status,tool_name=excluded.tool_name,tool_category=excluded.tool_category,duration_ms=excluded.duration_ms,input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,total_tokens=excluded.total_tokens,usage_status=excluded.usage_status,redacted_characters=excluded.redacted_characters,json_characters=excluded.json_characters,facts_version=excluded.facts_version,search_text=excluded.search_text,search_version=excluded.search_version,cache_write_tokens=excluded.cache_write_tokens,exit_code=excluded.exit_code,agent_provider=excluded.agent_provider,resolved_model=excluded.resolved_model,usage_scope=excluded.usage_scope,usage_source=excluded.usage_source,has_subagents=excluded.has_subagents,elapsed_ms=excluded.elapsed_ms,preview_doc=excluded.preview_doc";
 
+pub(crate) fn content_expired(days: i64, kind: &str, date: &str) -> bool {
+    ["prompt", "answer", "tool", "agent"].contains(&kind)
+        && parse_time(date).is_some_and(|t| t < clock() - chrono::Duration::days(days))
+}
+
+pub(crate) fn strip_expired_content(days: i64, kind: &str, date: &str, data: &mut Value) {
+    if content_expired(days, kind, date)
+        && let Some(object) = data.as_object_mut()
+    {
+        object.remove("content_redacted");
+        object.remove("content_ciphertext");
+    }
+}
+
+const RECORD_COLUMNS: &str = "id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_text,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc";
+
+#[derive(Default)]
+pub(crate) struct StagedRecords {
+    pub(crate) ids: Vec<String>,
+    has_existing: bool,
+    check_existing: bool,
+}
+
+pub(crate) fn staged_records(filter: Option<&str>) -> String {
+    let columns = RECORD_COLUMNS
+        .replace(",data,", ",CAST(data AS JSON) AS data,")
+        .replace(
+            ",search_text,",
+            ",lower(json_extract_string(data,'$.content_redacted')) AS search_text,",
+        );
+    let filter = filter.map_or(String::new(), |predicate| format!(" WHERE {predicate}"));
+    format!("SELECT {columns} FROM put_many_stage{filter}")
+}
+
+pub(crate) fn staged_events(filter: Option<&str>) -> String {
+    let filter = filter.map_or(String::new(), |predicate| format!(" WHERE {predicate}"));
+    format!(
+        "SELECT sha256(id||':'||payload_hash) AS event_id,id AS entity_id,kind||'.observed' AS event_type,occurred_at,captured_at AS received_at,payload_hash,instance_id,project_id,thread_id,capture_quality,capture_source,source_version,source_updated_at FROM put_many_stage{filter}"
+    )
+}
+
 /// One record for `Store::put_many`, with the provenance `put` takes as arguments.
 pub struct Incoming {
     pub kind: String,
@@ -652,7 +745,7 @@ pub struct Incoming {
 
 /// The fingerprint that decides whether a record changed: its data with its attribution, without encrypted bytes
 /// (only whether they are present), so re-encryption alone is not a change.
-fn content_digest(
+pub(crate) fn content_digest(
     data: &Value,
     project: &str,
     thread: &str,

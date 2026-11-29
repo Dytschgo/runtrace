@@ -1808,6 +1808,50 @@ fn deferring_between_projects_preserves_commits_and_catches_up() {
 }
 
 #[test]
+fn full_import_refreshes_thread_snapshot_after_source_changes() {
+    let (_tmp, c) = fixture();
+    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    let date = "2026-01-01T00:00:00Z";
+    source
+        .execute(
+            "INSERT INTO projection_projects VALUES ('z','Later',?,?,NULL)",
+            [date, date],
+        )
+        .unwrap();
+    let s = Store::open(&c).unwrap();
+    let mut checks = 0;
+    let report = importer::import_while(&c, &s, &Options::default(), || {
+        checks += 1;
+        if checks == 3 {
+            let thread = json!({"id":"late","projectId":"z","title":"Late thread",
+                                "createdAt":date,"updatedAt":date});
+            source
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,'z')",
+                    rusqlite::params![thread.to_string(), date],
+                )
+                .unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(report["projects_synced"], 2);
+    let threads: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM records WHERE kind='thread' AND project_id='z'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(threads, 1);
+    assert_eq!(
+        importer::import(&c, &s, &Options::default()).unwrap()["changed"],
+        0
+    );
+}
+
+#[test]
 fn one_failed_project_does_not_block_other_project_discovery() {
     let (_tmp, c) = fixture();
     let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
@@ -3709,12 +3753,15 @@ fn review_old_relative_manifest_reanchors_against_verified_archive_directory() {
 }
 
 #[test]
-fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
+fn initial_backfill_partitions_by_retention_and_keeps_logical_results() {
     let (_tmp, mut c) = fixture();
     c.storage.memory_limit_mb = 128;
     let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
     source.execute_batch("CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,updated_at TEXT,type TEXT,status TEXT,payload_json TEXT)").unwrap();
-    let date = t3ui_core::storage::now();
+    let recent = t3ui_core::storage::now();
+    let older = (t3ui_core::storage::clock()
+        - chrono::Duration::days(c.storage.hot_retention_days + 1))
+    .to_rfc3339();
     let source_id = |n| {
         let padding = t3ui_core::privacy::hash(&format!("neutral-source-{n}"));
         format!("tool-{n}:{padding}{padding}")
@@ -3724,6 +3771,7 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
     };
     for n in 0..3005 {
         let id = source_id(n);
+        let date = if n % 2 == 0 { &recent } else { &older };
         let payload = json!({"id":id,"threadId":"t","runId":"r","type":"command_execution","status":"completed","startedAt":date,"completedAt":date,"output":format!("Neutral small output {n} {}", "x".repeat(1024))});
         source.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','r',?,'command_execution','completed',?)", rusqlite::params![id,date,payload.to_string()]).unwrap();
     }
@@ -3742,10 +3790,16 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(
-        hot, 0,
-        "small recent outputs must not accumulate throughout offline backfill, including its final tail"
-    );
+    let cold: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM cold_record_keys WHERE kind='tool'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hot, 1503);
+    assert_eq!(cold, 1502);
     let mut outputs = std::collections::HashMap::new();
     for offset in (0..3005).step_by(500) {
         let page = analytics::query(

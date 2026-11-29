@@ -1,11 +1,15 @@
 use crate::{
     config::Config,
     privacy,
-    storage::{Store, now},
+    storage::{Incoming, Store, id, now},
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::{Duration, Instant},
+};
 pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -85,15 +89,413 @@ fn resume_pending_spill(c: &Config, s: &Store, key: &str) -> Result<()> {
     );
     crate::cold::spill_committed(c, s, &ids)?;
     s.conn.execute("DELETE FROM settings WHERE key=?", [key])?;
-    // Exclusive offline imports otherwise retain resident index and deleted-row
-    // state across many published batches. Publication and its acknowledgement
-    // are durable before checkpointing; recovery must not republish the batch.
-    s.conn
-        .execute_batch("CHECKPOINT")
-        .context("Cold publication committed and acknowledged; offline memory checkpoint failed")?;
     Ok(())
 }
-fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
+
+#[derive(Default)]
+struct ImportBatch {
+    records: Vec<Incoming>,
+    revisions: HashMap<(&'static str, String), String>,
+    content_bytes: usize,
+    changed: usize,
+    writes: Duration,
+    spills: Duration,
+    commits: usize,
+}
+
+impl ImportBatch {
+    fn full(&self, initial: bool) -> bool {
+        let rows = if initial { 4096 } else { 1000 };
+        self.records.len() >= rows
+            || self.revisions.len() >= rows
+            || self.content_bytes >= 4 * 1024 * 1024
+    }
+
+    fn write(&mut self, s: &Store, instance: &str) -> Result<Vec<String>> {
+        let start = Instant::now();
+        let records = std::mem::take(&mut self.records);
+        let mut keys = HashSet::with_capacity(records.len());
+        let duplicate = records
+            .iter()
+            .any(|r| !keys.insert((r.kind.as_str(), r.source.as_str())));
+        let changed = if duplicate {
+            // Legacy projections can repeat a payload ID. In this case keep
+            // each distinct observation in the original source order.
+            let mut changed = Vec::new();
+            for r in records {
+                if s.put(
+                    instance, &r.kind, &r.source, &r.project, &r.thread, &r.run, &r.date,
+                    &r.updated, &r.quality, &r.version, r.data,
+                )? {
+                    changed.push(id(instance, &r.kind, &r.source));
+                }
+            }
+            changed
+        } else {
+            s.put_many_changed(instance, records)?
+        };
+        s.save_revisions(instance, std::mem::take(&mut self.revisions))?;
+        self.changed += changed.len();
+        self.content_bytes = 0;
+        self.writes += start.elapsed();
+        Ok(changed)
+    }
+
+    fn commit(
+        &mut self,
+        c: &Config,
+        s: &Store,
+        pending_spill_key: Option<&str>,
+        progress_project: Option<&str>,
+        checkpoint: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !pause_path(c).exists(),
+            "Capture paused; current import transaction rolled back"
+        );
+        if self.records.is_empty() && self.revisions.is_empty() && checkpoint.is_none() {
+            return Ok(());
+        }
+        let txn = s.conn.unchecked_transaction()?;
+        let changed = self.write(s, &c.source.instance_id)?;
+        let start = Instant::now();
+        self.save_progress(c, s, changed.len(), progress_project, checkpoint)?;
+        if let Some(key) = pending_spill_key.filter(|_| !changed.is_empty()) {
+            s.set(key, &serde_json::to_string(&changed)?)?;
+        }
+        txn.commit()?;
+        self.writes += start.elapsed();
+        self.commits += 1;
+        if let Some(key) = pending_spill_key.filter(|_| !changed.is_empty()) {
+            let start = Instant::now();
+            resume_pending_spill(c, s, key)?;
+            self.spills += start.elapsed();
+        }
+        tracing::trace!(
+            target: "runtrace_import_profile",
+            operation = "import_batch_profile",
+            cumulative_write_ms = self.writes.as_millis() as u64,
+            cumulative_spill_ms = self.spills.as_millis() as u64,
+            batch_rows = changed.len(),
+        );
+        Ok(())
+    }
+
+    fn save_progress(
+        &self,
+        c: &Config,
+        s: &Store,
+        changed: usize,
+        progress_project: Option<&str>,
+        checkpoint: Option<&str>,
+    ) -> Result<()> {
+        if let Some(project) = progress_project.filter(|_| changed != 0) {
+            let key = format!("collector_progress:{}", c.source.instance_id);
+            let mut progress = s
+                .setting(&key)
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok())
+                .unwrap_or(json!({}));
+            progress["project_id"] = json!(project);
+            progress["committed_changes_in_project"] = json!(self.changed);
+            progress["last_committed_at"] = json!(now());
+            s.set(&key, &progress.to_string())?;
+        }
+        if let Some(checkpoint) = checkpoint {
+            s.conn.execute("INSERT INTO checkpoints VALUES (?,?,?) ON CONFLICT(instance_id) DO UPDATE SET source_updated_at=excluded.source_updated_at,last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,checkpoint,now()])?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ThreadSnapshot {
+    version: i64,
+    lineage: Rc<HashMap<String, Value>>,
+    projects: HashMap<String, Vec<String>>,
+}
+
+type ThreadMap = HashMap<String, Value>;
+
+fn load_threads(
+    source: &rusqlite::Connection,
+    o: &Options,
+    snapshot: Option<&mut ThreadSnapshot>,
+) -> Result<(Rc<ThreadMap>, ThreadMap, u64)> {
+    let version = if snapshot.is_some() {
+        source.query_row("PRAGMA data_version", [], |r| r.get(0))?
+    } else {
+        0
+    };
+    if let Some(snapshot) = snapshot.as_deref().filter(|s| s.version == version)
+        && let Some(project) = &o.project
+    {
+        let mut selected = HashMap::new();
+        for raw in snapshot.projects.get(project).into_iter().flatten() {
+            let thread: Value = serde_json::from_str(raw)?;
+            selected.insert(text(&thread, "id").into(), thread);
+        }
+        return Ok((Rc::clone(&snapshot.lineage), selected, 0));
+    }
+    let has_project_column = source
+        .prepare("PRAGMA table_info(orchestration_v2_projection_threads)")?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .any(|n| n == "project_id");
+    let project_column = if has_project_column {
+        "project_id"
+    } else {
+        "NULL"
+    };
+    let mut stmt = source.prepare(&format!(
+        "SELECT payload_json,{project_column} FROM orchestration_v2_projection_threads ORDER BY updated_at"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut all = HashMap::new();
+    let mut selected = HashMap::new();
+    let mut selected_rows = 0;
+    let mut projects: HashMap<String, Vec<String>> = HashMap::new();
+    let mut foreign_errors = 0;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let project: Option<String> = row.get(1)?;
+        let thread: Value = match serde_json::from_str(&raw) {
+            Ok(thread) => thread,
+            Err(_)
+                if o.project
+                    .as_ref()
+                    .zip(project.as_ref())
+                    .is_some_and(|(wanted, actual)| wanted != actual) =>
+            {
+                foreign_errors += 1;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let id = text(&thread, "id");
+        let project = text(&thread, "projectId");
+        all.insert(id.into(), json!({"lineage":thread.get("lineage")}));
+        if snapshot.is_some() {
+            projects.entry(project.into()).or_default().push(raw);
+        }
+        if o.project.as_ref().is_none_or(|p| p == project)
+            && selected_rows < o.thread_limit.unwrap_or(usize::MAX)
+        {
+            selected_rows += 1;
+            selected.insert(id.into(), thread);
+        }
+    }
+    let all = Rc::new(all);
+    // A malformed payload can fail one project and be foreign to another.
+    // Preserve that distinction by retrying the original read in that case.
+    if let Some(snapshot) = snapshot
+        && foreign_errors == 0
+    {
+        *snapshot = ThreadSnapshot {
+            version,
+            lineage: Rc::clone(&all),
+            projects,
+        };
+    }
+    Ok((all, selected, foreign_errors))
+}
+
+fn open_source(c: &Config) -> Result<rusqlite::Connection> {
+    let source = rusqlite::Connection::open_with_flags(
+        &c.source.sqlite_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .context("Cannot open T3 SQLite read-only; check source.sqlite_path")?;
+    source.busy_timeout(Duration::from_secs(5))?;
+    Ok(source)
+}
+
+#[derive(Default)]
+struct InitialImport {
+    seen: HashSet<(String, String)>,
+    instance_digest: Option<String>,
+    cutoff: i64,
+    progress_key: String,
+    pristine: bool,
+}
+
+impl InitialImport {
+    fn open(c: &Config, s: &Store, o: &Options) -> Result<Option<Self>> {
+        if !o.archive_batches || o.dry_run || o.since.is_some() {
+            return Ok(None);
+        }
+        let empty = s.conn.query_row(
+            "SELECT NOT (EXISTS(FROM records) OR EXISTS(FROM events) OR EXISTS(FROM cold_record_keys) OR EXISTS(FROM cold_event_keys) OR EXISTS(FROM source_revisions))",
+            [], |row| row.get::<_, bool>(0),
+        )?;
+        let progress_key = format!(
+            "cold:initial:{}",
+            privacy::hash(&serde_json::to_string(&(
+                &c.source.instance_id,
+                &c.source.sqlite_path,
+                &o.project,
+                o.thread_limit
+            ))?)
+        );
+        if !empty && s.setting(&progress_key).is_none() {
+            return Ok(None);
+        }
+        let mut initial = Self {
+            cutoff: (crate::storage::clock()
+                - chrono::Duration::days(c.storage.hot_retention_days))
+            .timestamp_micros(),
+            progress_key,
+            pristine: empty,
+            ..Self::default()
+        };
+        if !empty {
+            let index = crate::cold::record_index_source(&s.conn)?;
+            let sql =
+                format!("SELECT kind,source_id,payload_hash FROM {index} WHERE instance_id=?");
+            for row in s
+                .conn
+                .prepare(&sql)?
+                .query_map([&c.source.instance_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+            {
+                let (kind, source, digest) = row?;
+                if kind == "instance" && source == c.source.instance_id {
+                    initial.instance_digest = Some(digest);
+                }
+                initial.seen.insert((kind, source));
+            }
+        }
+        s.set(&initial.progress_key, "in_progress")?;
+        Ok(Some(initial))
+    }
+
+    fn finish(&self, s: &Store, report: &Value) -> Result<()> {
+        if !["paused", "deferred", "partial_sync"]
+            .iter()
+            .any(|flag| report[flag] == true)
+        {
+            s.conn
+                .execute("DELETE FROM settings WHERE key=?", [&self.progress_key])?;
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        c: &Config,
+        s: &Store,
+        batch: &mut ImportBatch,
+        project: Option<&str>,
+        checkpoint: Option<&str>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !pause_path(c).exists(),
+            "Capture paused; current import transaction rolled back"
+        );
+        let instance = batch
+            .records
+            .iter()
+            .find(|r| r.kind == "instance")
+            .map(|r| {
+                crate::storage::content_digest(&r.data, &r.project, &r.thread, &r.run, &r.date)
+            })
+            .transpose()?;
+        if instance.is_some() && instance == self.instance_digest {
+            batch.records.retain(|r| r.kind != "instance");
+        }
+        let keys = batch
+            .records
+            .iter()
+            .map(|r| (r.kind.clone(), r.source.clone()))
+            .collect::<HashSet<_>>();
+        // A repeated projection identity must retain its normal observation and update semantics.
+        let repeated =
+            keys.len() != batch.records.len() || keys.iter().any(|k| self.seen.contains(k));
+        // A failed commit may have made rows durable. Later batches must check
+        // these identities even if this attempt returns an error.
+        self.seen.extend(keys);
+        if repeated {
+            batch.commit(c, s, None, project, checkpoint)?;
+        } else {
+            let start = Instant::now();
+            let stage = s.stage_records(
+                &c.source.instance_id,
+                std::mem::take(&mut batch.records),
+                false,
+            )?;
+            let changed = stage.ids.len();
+            batch.changed += changed;
+            batch.content_bytes = 0;
+            let revisions = std::mem::take(&mut batch.revisions);
+            batch.writes += start.elapsed();
+            let start = Instant::now();
+            crate::cold::publish_import(c, s, &stage, self.cutoff, || {
+                s.save_revisions(&c.source.instance_id, revisions)?;
+                batch.save_progress(c, s, changed, project, checkpoint)
+            })?;
+            batch.spills += start.elapsed();
+            batch.commits += 1;
+        }
+        if instance.is_some() {
+            self.instance_digest = instance;
+        }
+        Ok(())
+    }
+}
+
+type Revisions = HashMap<(String, String), String>;
+
+struct ProjectState {
+    checkpoint: String,
+    revisions: Revisions,
+    overrides: HashMap<String, String>,
+    tombstones: Vec<Value>,
+    capture_source: &'static str,
+}
+
+impl ProjectState {
+    fn load(c: &Config, s: &Store, project: Option<&str>, initial: bool) -> Result<Self> {
+        let (checkpoint, revisions) = if initial {
+            (String::new(), HashMap::new())
+        } else {
+            // A project must never inherit another project's freshness watermark.
+            let index = crate::cold::record_index_source(&s.conn)?;
+            let checkpoint = s.conn.query_row(
+                &format!("SELECT source_updated_at FROM {index} WHERE instance_id=? AND (? IS NULL OR project_id=?) AND kind<>'instance' ORDER BY runtrace_time_us(source_updated_at) DESC NULLS LAST LIMIT 1"),
+                duckdb::params![c.source.instance_id, project, project], |r| r.get::<_,String>(0),
+            ).unwrap_or_default();
+            (checkpoint, s.revisions(&c.source.instance_id, project)?)
+        };
+        let overrides = s
+            .conn
+            .prepare("SELECT substr(key,9),value FROM settings WHERE starts_with(key,'privacy:')")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<duckdb::Result<_>>()?;
+        Ok(Self {
+            checkpoint,
+            revisions,
+            overrides,
+            tombstones: s.rows(
+                "SELECT json_object('scope',scope,'id',source_id)::VARCHAR FROM tombstones",
+                &[],
+            )?,
+            capture_source: s.capture_source.get(),
+        })
+    }
+}
+fn import_project(
+    c: &Config,
+    s: &Store,
+    o: &Options,
+    source: Option<&rusqlite::Connection>,
+    thread_snapshot: Option<&mut ThreadSnapshot>,
+    initial: Option<&mut InitialImport>,
+) -> Result<Value> {
     if pause_path(c).exists() || c.capture.default_policy == "disabled" {
         return Ok(json!({"paused":true}));
     }
@@ -105,72 +507,76 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     if o.archive_batches && !o.dry_run {
         resume_pending_spill(c, s, &pending_spill_key)?;
     }
-    let source = rusqlite::Connection::open_with_flags(
-        &c.source.sqlite_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    let pristine = initial.as_ref().is_some_and(|initial| initial.pristine);
+    let state = ProjectState::load(c, s, o.project.as_deref(), pristine)?;
+    let first = initial.is_some();
+    let mut initial = initial;
+    decode_project(
+        c,
+        o,
+        source,
+        thread_snapshot,
+        &state,
+        first,
+        |batch, project, checkpoint| match initial.as_deref_mut() {
+            Some(initial) => initial.commit(c, s, batch, project, checkpoint),
+            None => batch.commit(
+                c,
+                s,
+                o.archive_batches.then_some(pending_spill_key.as_str()),
+                project,
+                checkpoint,
+            ),
+        },
     )
-    .context("Cannot open T3 SQLite read-only; check source.sqlite_path")?;
-    source.busy_timeout(std::time::Duration::from_secs(5))?;
-    source.execute_batch("BEGIN")?;
+}
+
+// Expired text still needs the same hashes and redaction counts.
+fn protection_policy<'a>(
+    c: &Config,
+    initial: bool,
+    policy: &'a str,
+    kind: &str,
+    date: &str,
+) -> &'a str {
+    if initial
+        && policy == "redacted_only"
+        && crate::storage::content_expired(c.storage.content_retention_days, kind, date)
+    {
+        "metadata_only"
+    } else {
+        policy
+    }
+}
+
+fn decode_project(
+    c: &Config,
+    o: &Options,
+    source: Option<&rusqlite::Connection>,
+    thread_snapshot: Option<&mut ThreadSnapshot>,
+    state: &ProjectState,
+    initial: bool,
+    mut flush: impl FnMut(&mut ImportBatch, Option<&str>, Option<&str>) -> Result<()>,
+) -> Result<Value> {
+    let started = Instant::now();
+    let opened;
+    let source = match source {
+        Some(source) => source,
+        None => {
+            opened = open_source(c)?;
+            &opened
+        }
+    };
+    // Keep each project on a fresh read transaction. data_version is only
+    // comparable across transactions on this same SQLite connection.
+    let source = source.unchecked_transaction()?;
     let version = std::path::Path::new(&c.source.sqlite_path)
         .parent()
         .and_then(|p| std::fs::read_to_string(p.join("server-runtime.json")).ok())
         .and_then(|x| serde_json::from_str::<Value>(&x).ok())
         .map(|v| text(&v, "serverVersion").to_string())
         .unwrap_or("unknown".into());
-    // Per-project freshness must never inherit another project's global watermark.
-    // This is observation metadata; source revision scans remain the catch-up authority.
-    let record_index = crate::cold::record_index_source(&s.conn)?;
-    let checkpoint = s.conn.query_row(
-        &format!("SELECT source_updated_at FROM {record_index} WHERE instance_id=? AND (? IS NULL OR project_id=?) AND kind<>'instance' ORDER BY runtrace_time_us(source_updated_at) DESC NULLS LAST LIMIT 1"),
-        duckdb::params![c.source.instance_id,o.project,o.project], |r| r.get::<_,String>(0),
-    ).ok().unwrap_or_default();
-    let has_project_column = source
-        .prepare("PRAGMA table_info(orchestration_v2_projection_threads)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<_>>>()?
-        .iter()
-        .any(|n| n == "project_id");
-    let mut threads = Vec::new();
-    let mut foreign_thread_errors = 0u64;
-    let project_column = if has_project_column {
-        "project_id"
-    } else {
-        "NULL"
-    };
-    let mut thread_stmt = source.prepare(&format!("SELECT payload_json,{project_column} FROM orchestration_v2_projection_threads ORDER BY updated_at"))?;
-    let mut thread_rows = thread_stmt.query([])?;
-    while let Some(row) = thread_rows.next()? {
-        let raw: String = row.get(0)?;
-        let project: Option<String> = row.get(1)?;
-        match serde_json::from_str::<Value>(&raw) {
-            Ok(thread) => threads.push(thread),
-            Err(_)
-                if o.project
-                    .as_ref()
-                    .zip(project.as_ref())
-                    .is_some_and(|(wanted, actual)| wanted != actual) =>
-            {
-                foreign_thread_errors += 1
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let all: HashMap<_, _> = threads
-        .iter()
-        .map(|t| {
-            (
-                text(t, "id").to_string(),
-                json!({"lineage":t.get("lineage")}),
-            )
-        })
-        .collect();
-    let selected: HashMap<_, _> = threads
-        .into_iter()
-        .filter(|t| o.project.as_ref().is_none_or(|p| text(t, "projectId") == p))
-        .take(o.thread_limit.unwrap_or(usize::MAX))
-        .map(|t| (text(&t, "id").to_string(), t))
-        .collect();
+    let (all, selected, foreign_thread_errors) = load_threads(&source, o, thread_snapshot)?;
     let mut run_map = HashMap::new();
     let mut run_stmt=source.prepare("SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id=? ORDER BY ordinal")?;
     for tid in selected.keys() {
@@ -197,27 +603,24 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
             }
         }
     }
-    let revisions = s.revisions(&c.source.instance_id, o.project.as_deref())?;
-    let mut policies = HashMap::new();
-    for t in selected.values() {
-        let p = text(t, "projectId");
-        policies.entry(p.to_string()).or_insert_with(|| {
-            let rank = |p: &str| match p {
-                "disabled" => 3,
-                "metadata_only" => 2,
-                "redacted_only" => 1,
-                _ => 0,
-            };
-            let override_policy = s.setting(&format!("privacy:{p}"));
-            override_policy
-                .filter(|v| rank(v) > rank(&c.capture.default_policy))
-                .unwrap_or(c.capture.default_policy.clone())
-        });
-    }
-    let all_tombstones = s.rows(
-        "SELECT json_object('scope',scope,'id',source_id)::VARCHAR FROM tombstones",
-        &[],
-    )?;
+    let source_index_time = started.elapsed();
+    let revisions = &state.revisions;
+    // A catch-up pass reads payloads only after a revision cache miss.
+    let inline_payload = revisions.is_empty();
+    let payload_column = if inline_payload { ",payload_json" } else { "" };
+    let policies: HashMap<_, _> = selected
+        .values()
+        .map(|t| {
+            let project = text(t, "projectId");
+            let policy = state
+                .overrides
+                .get(project)
+                .map(|p| effective_policy(&c.capture.default_policy, p))
+                .unwrap_or_else(|| c.capture.default_policy.clone());
+            (project.to_string(), policy)
+        })
+        .collect();
+    let all_tombstones = &state.tombstones;
     let key = if c.capture.default_policy == "full_encrypted" {
         Some(privacy::key(false)?)
     } else {
@@ -228,129 +631,89 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
         .filter(|t| t["scope"] == "record")
         .filter_map(|t| t["id"].as_str().map(str::to_owned))
         .collect();
-    let tombstones: Vec<Value> = all_tombstones
-        .into_iter()
+    let tombstones: Vec<&Value> = all_tombstones
+        .iter()
         .filter(|t| t["scope"] != "record")
         .collect();
-    let mut changed = 0;
-    let mut batch_content_bytes = 0usize;
-    let mut batch_record_ids = Vec::new();
+    let mut batch = ImportBatch::default();
     let skipped = std::cell::Cell::new(0usize);
     let cached = std::cell::Cell::new(0usize);
-    let mut newest = checkpoint;
-    if !o.dry_run {
-        s.conn.execute_batch("BEGIN")?;
-    }
-    let transaction_active = std::cell::Cell::new(!o.dry_run);
+    let mut newest = state.checkpoint.clone();
+    let mut privacy_time = Duration::ZERO;
     let result = (|| {
         let mut put = |kind: &str,
                        v: &Value,
-                       data: Value,
+                       mut data: Value,
                        quality: &str,
                        date: &str,
                        thread: &str,
                        project: &str,
-                       run: &str|
+                       run: &str,
+                       revision: Option<(&'static str, &str, String)>|
          -> Result<()> {
-            if policies
+            if let Some((kind, source, hash)) = revision.filter(|_| !o.dry_run) {
+                batch.revisions.insert((kind, source.into()), hash);
+            }
+            let disabled = policies
                 .get(project)
                 .is_some_and(|policy| policy == "disabled")
                 || (!project.is_empty()
                     && !policies.contains_key(project)
-                    && s.setting(&format!("privacy:{project}")).as_deref() == Some("disabled"))
-            {
-                return Ok(());
-            }
-            anyhow::ensure!(
-                !pause_path(c).exists(),
-                "Capture paused; current import transaction rolled back"
-            );
-            let updated = text(v, "updatedAt");
-            let updated = if updated.is_empty() { date } else { updated };
-            if updated > newest.as_str() {
-                newest = updated.into();
-            }
-            if (!record_tombstones.is_empty()
-                && record_tombstones.contains(&crate::storage::id(
-                    &c.source.instance_id,
-                    kind,
-                    text(v, "id"),
-                )))
-                || tombstones.iter().any(|t| match t["scope"].as_str() {
-                    Some("thread") => t["id"] == thread,
-                    Some("project") => t["id"] == project,
-                    Some("before") => t["id"]
-                        .as_str()
-                        .is_some_and(|d| crate::storage::time_before(date, d)),
-                    _ => false,
-                })
-            {
-                skipped.set(skipped.get() + 1);
-                return Ok(());
-            }
-            // Row count alone does not bound a transaction: a tool result can
-            // contain megabytes. Count retained text before moving the document.
-            let content_bytes = ["content_redacted", "content_ciphertext"]
-                .into_iter()
-                .filter_map(|field| data.get(field).and_then(Value::as_str))
-                .fold(2048usize, |bytes, text| bytes.saturating_add(text.len()));
-            if !o.dry_run
-                && s.put(
-                    &c.source.instance_id,
-                    kind,
-                    text(v, "id"),
-                    project,
-                    thread,
-                    run,
-                    date,
-                    updated,
-                    quality,
-                    &version,
-                    data,
-                )?
-            {
-                changed += 1;
-                if o.archive_batches {
-                    batch_record_ids.push(crate::storage::id(
-                        &c.source.instance_id,
-                        kind,
-                        text(v, "id"),
-                    ));
+                    && state
+                        .overrides
+                        .get(project)
+                        .is_some_and(|p| p == "disabled"));
+            if !disabled {
+                let updated = text(v, "updatedAt");
+                let updated = if updated.is_empty() { date } else { updated };
+                if updated > newest.as_str() {
+                    newest = updated.into();
                 }
-                batch_content_bytes = batch_content_bytes.saturating_add(content_bytes);
-                if changed % 1000 == 0 || batch_content_bytes >= 4 * 1024 * 1024 {
-                    let progress_key = format!("collector_progress:{}", c.source.instance_id);
-                    let mut progress = s
-                        .setting(&progress_key)
-                        .and_then(|v| serde_json::from_str::<Value>(&v).ok())
-                        .unwrap_or(json!({}));
-                    progress["project_id"] = json!(project);
-                    progress["committed_changes_in_project"] = json!(changed);
-                    progress["last_committed_at"] = json!(now());
-                    s.set(&progress_key, &progress.to_string())?;
-                    if o.archive_batches {
-                        s.set(
-                            &pending_spill_key,
-                            &serde_json::to_string(&batch_record_ids)?,
-                        )?;
+                let source = text(v, "id");
+                if (!record_tombstones.is_empty()
+                    && record_tombstones.contains(&id(&c.source.instance_id, kind, source)))
+                    || tombstones.iter().any(|t| match t["scope"].as_str() {
+                        Some("thread") => t["id"] == thread,
+                        Some("project") => t["id"] == project,
+                        Some("before") => t["id"]
+                            .as_str()
+                            .is_some_and(|d| crate::storage::time_before(date, d)),
+                        _ => false,
+                    })
+                {
+                    skipped.set(skipped.get() + 1);
+                } else if !o.dry_run {
+                    if initial {
+                        crate::storage::strip_expired_content(
+                            c.storage.content_retention_days,
+                            kind,
+                            date,
+                            &mut data,
+                        );
                     }
-                    s.conn.execute_batch("COMMIT")?;
-                    transaction_active.set(false);
-                    if o.archive_batches {
-                        resume_pending_spill(c, s, &pending_spill_key)?;
-                    }
-                    batch_record_ids.clear();
-                    s.conn.execute_batch("BEGIN")?;
-                    transaction_active.set(true);
-                    batch_content_bytes = 0;
-                    tracing::info!(
-                        operation = "import_batch",
-                        instance_id = c.source.instance_id,
-                        project_id = project,
-                        row_count = changed,
-                        capture_quality = "partial"
-                    );
+                    // Keep transactions bounded for tools with megabytes of retained text.
+                    let bytes = ["content_redacted", "content_ciphertext"]
+                        .into_iter()
+                        .filter_map(|field| data.get(field).and_then(Value::as_str))
+                        .fold(2048usize, |bytes, text| bytes.saturating_add(text.len()));
+                    batch.content_bytes = batch.content_bytes.saturating_add(bytes);
+                    batch.records.push(Incoming {
+                        kind: kind.into(),
+                        source: source.into(),
+                        project: project.into(),
+                        thread: thread.into(),
+                        run: run.into(),
+                        date: date.into(),
+                        updated: updated.into(),
+                        quality: quality.into(),
+                        version: version.clone(),
+                        capture_source: state.capture_source,
+                        data,
+                    });
                 }
+            }
+            if batch.full(initial) {
+                flush(&mut batch, Some(project), None)?;
             }
             Ok(())
         };
@@ -380,8 +743,10 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                 .get(&id)
                 .cloned()
                 .or_else(|| {
-                    s.setting(&format!("privacy:{id}"))
-                        .map(|p| effective_policy(&c.capture.default_policy, &p))
+                    state
+                        .overrides
+                        .get(&id)
+                        .map(|p| effective_policy(&c.capture.default_policy, p))
                 })
                 .unwrap_or(c.capture.default_policy.clone());
             let revision = privacy::hash(&format!(
@@ -433,10 +798,8 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                 "",
                 &id,
                 "",
+                Some(("project", &id, revision)),
             )?;
-            if !o.dry_run {
-                s.save_revision(&c.source.instance_id, "project", &id, &revision)?;
-            }
         }
         for (id, t) in &selected {
             let (root, depth, known) = lineage(id, &all);
@@ -474,10 +837,8 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                 id,
                 text(t, "projectId"),
                 "",
+                Some(("thread", id, revision)),
             )?;
-            if !o.dry_run {
-                s.save_revision(&c.source.instance_id, "thread", id, &revision)?;
-            }
         }
         // Later phases use selected threads, not the complete lineage index.
         drop(all);
@@ -506,15 +867,13 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                 tid,
                 text(t, "projectId"),
                 text(r, "id"),
+                Some(("run", text(r, "id"), revision)),
             )?;
-            if !o.dry_run {
-                s.save_revision(&c.source.instance_id, "run", text(r, "id"), &revision)?;
-            }
         }
         // Persisted run summaries own their attempt data. Release the source
         // payloads before messages and tools can trigger further cold spills.
         drop(attempts);
-        let mut message_meta=source.prepare("SELECT message_id,updated_at,run_id FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at,message_id")?;
+        let mut message_meta=source.prepare(&format!("SELECT message_id,updated_at,run_id{payload_column} FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at,message_id"))?;
         let mut message_payload = source.prepare(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?",
         )?;
@@ -554,8 +913,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     cached.set(cached.get() + 1);
                     continue;
                 }
-                let raw: String = message_payload.query_row([&mid], |r| r.get(0))?;
-                let m: Value = serde_json::from_str(&raw)?;
+                let m = read_payload(row, &mut message_payload, &mid, inline_payload)?;
                 if m.get("streaming") == Some(&Value::Bool(true)) {
                     skipped.set(skipped.get() + 1);
                     continue;
@@ -564,7 +922,14 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                 if !["user", "assistant"].contains(&role) {
                     continue;
                 }
-                let protected = privacy::protect(text(&m, "text"), policy, key.as_ref())?;
+                let privacy_started = Instant::now();
+                let kind = if role == "user" { "prompt" } else { "answer" };
+                let protected = privacy::protect(
+                    text(&m, "text"),
+                    protection_policy(c, initial, policy, kind, text(&m, "createdAt")),
+                    key.as_ref(),
+                )?;
+                privacy_time += privacy_started.elapsed();
                 let mut data = serde_json::to_value(protected)?;
                 data["source_message_id"] = m["id"].clone();
                 data["model"] = run
@@ -595,7 +960,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     "unknown"
                 });
                 put(
-                    if role == "user" { "prompt" } else { "answer" },
+                    kind,
                     &m,
                     data,
                     "partial",
@@ -603,10 +968,8 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     tid,
                     project,
                     &rid,
+                    Some(("message", &mid, revision)),
                 )?;
-                if !o.dry_run {
-                    s.save_revision(&c.source.instance_id, "message", &mid, &revision)?;
-                }
             }
         }
         let provider_scan_started = std::time::Instant::now();
@@ -690,16 +1053,9 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                         tid,
                         text(t, "projectId"),
                         &rid,
+                        Some(("model_turn", text(&v, "id"), revision)),
                     )?;
                     provider_put_ms += put_started.elapsed().as_micros();
-                    if !o.dry_run {
-                        s.save_revision(
-                            &c.source.instance_id,
-                            "model_turn",
-                            text(&v, "id"),
-                            &revision,
-                        )?;
-                    }
                 }
             }
         }
@@ -735,7 +1091,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                 ""
             };
             let mut stmt = source.prepare(&format!(
-                "SELECT {id_column},run_id,updated_at FROM {table} WHERE thread_id=?{suffix}"
+                "SELECT {id_column},run_id,updated_at{payload_column} FROM {table} WHERE thread_id=?{suffix}"
             ))?;
             let mut payload = source.prepare(&format!(
                 "SELECT payload_json FROM {table} WHERE {id_column}=?"
@@ -780,19 +1136,33 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                         cached.set(cached.get() + 1);
                         continue;
                     }
-                    let raw: String = payload.query_row([&source_id], |r| r.get(0))?;
-                    let v: Value = serde_json::from_str(&raw)?;
-                    drop(raw);
-                    let content = if kind == "tool" {
-                        json!({"arguments":v.get("input"),"result":v.get("output"),"diff":v.get("diffStr"),"file":v.get("fileName")})
+                    let mut v = read_payload(row, &mut payload, &source_id, inline_payload)?;
+                    let mut take = |name| v.get_mut(name).map(Value::take);
+                    let fields: &[(&str, &str)] = if kind == "tool" {
+                        &[
+                            ("arguments", "input"),
+                            ("result", "output"),
+                            ("diff", "diffStr"),
+                            ("file", "fileName"),
+                        ]
                     } else {
-                        json!({"task":v.get("prompt"),"result":v.get("result")})
+                        &[("task", "prompt"), ("result", "result")]
                     };
+                    let content = Value::Object(
+                        fields
+                            .iter()
+                            .map(|(name, source)| {
+                                ((*name).into(), take(*source).unwrap_or(Value::Null))
+                            })
+                            .collect(),
+                    );
+                    let privacy_started = Instant::now();
                     let mut data = serde_json::to_value(privacy::protect_json(
                         &content,
-                        policy,
+                        protection_policy(c, initial, policy, kind, text(&v, "startedAt")),
                         key.as_ref(),
                     )?)?;
+                    privacy_time += privacy_started.elapsed();
                     drop(content);
                     data["status"] = v["status"].clone();
                     data["duration_ms"] = duration_ms(&v);
@@ -847,10 +1217,8 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                         tid,
                         project,
                         &rid,
+                        Some((kind, &source_id, revision)),
                     )?;
-                    if !o.dry_run {
-                        s.save_revision(&c.source.instance_id, kind, &source_id, &revision)?;
-                    }
                 }
             }
         }
@@ -885,6 +1253,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     &tid,
                     text(t, "projectId"),
                     &rid,
+                    None,
                 )?;
             }
         }
@@ -897,34 +1266,44 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
             "",
             "",
             "",
+            None,
         )?;
-        if !o.dry_run && o.project.is_none() && o.thread_limit.is_none() {
-            s.conn.execute("INSERT INTO checkpoints VALUES (?,?,?) ON CONFLICT(instance_id) DO UPDATE SET source_updated_at=excluded.source_updated_at,last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,newest,now()])?;
-        }
-        if o.archive_batches && !o.dry_run && !batch_record_ids.is_empty() {
-            s.set(
-                &pending_spill_key,
-                &serde_json::to_string(&batch_record_ids)?,
-            )?;
+        if !o.dry_run {
+            let checkpoint =
+                (o.project.is_none() && o.thread_limit.is_none()).then_some(newest.as_str());
+            flush(&mut batch, None, checkpoint)?;
         }
         Ok::<_, anyhow::Error>(())
     })();
-    if transaction_active.get() {
-        if result.is_ok() {
-            s.conn.execute_batch("COMMIT")?;
-        } else if let Err(error) = s.conn.execute_batch("ROLLBACK") {
-            // Preserve the initiating error if a failed commit/checkpoint has
-            // already invalidated the transaction or connection.
-            tracing::warn!(operation="import_rollback",error=%error);
-        }
-    }
     result?;
-    if o.archive_batches && !o.dry_run {
-        resume_pending_spill(c, s, &pending_spill_key)?;
-    }
+    tracing::debug!(
+        target: "runtrace_import_profile",
+        operation = "import_project_profile",
+        duration_ms = started.elapsed().as_millis() as u64,
+        source_index_ms = source_index_time.as_millis() as u64,
+        privacy_ms = privacy_time.as_millis() as u64,
+        write_ms = batch.writes.as_millis() as u64,
+        spill_ms = batch.spills.as_millis() as u64,
+        commits = batch.commits,
+        changed = batch.changed
+    );
     Ok(
-        json!({"changed":changed,"unchanged_source_rows_skipped":cached.get(),"skipped_incomplete_or_purged":skipped.get(),"foreign_thread_parse_errors":foreign_thread_errors,"threads_discovered":selected.len(),"checkpoint":newest,"dry_run":o.dry_run,"capture_quality":"partial"}),
+        json!({"changed":batch.changed,"unchanged_source_rows_skipped":cached.get(),"skipped_incomplete_or_purged":skipped.get(),"foreign_thread_parse_errors":foreign_thread_errors,"threads_discovered":selected.len(),"checkpoint":newest,"dry_run":o.dry_run,"capture_quality":"partial"}),
     )
+}
+
+fn read_payload(
+    row: &rusqlite::Row<'_>,
+    payload: &mut rusqlite::Statement<'_>,
+    source_id: &str,
+    inline_payload: bool,
+) -> Result<Value> {
+    let raw: String = if inline_payload {
+        row.get(3)?
+    } else {
+        payload.query_row([source_id], |row| row.get(0))?
+    };
+    Ok(serde_json::from_str(&raw)?)
 }
 
 fn attempt_summary(rows: Option<&Vec<Value>>, supported: bool) -> Value {
@@ -1033,8 +1412,106 @@ fn effective_policy(application: &str, project: &str) -> String {
 
 /// Commit independently per authoritative project so initial imports are resumable
 /// and readers can see completed projects before a machine-wide catch-up ends.
+enum ProjectMessage {
+    Batch(Box<ImportBatch>, Option<String>),
+    Done(Result<Value>),
+}
+
+fn start_project_decoders<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    c: &'scope Config,
+    o: &'scope Options,
+    projects: &[String],
+    state: &'scope ProjectState,
+) -> Vec<Option<std::sync::mpsc::Receiver<ProjectMessage>>> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .clamp(1, 7)
+        .min(projects.len().max(1));
+    let mut assigned: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
+    let mut receivers = Vec::with_capacity(projects.len());
+    for (index, project) in projects.iter().enumerate() {
+        // Each decoder can be ahead of the writer by at most one batch.
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        assigned[index % workers].push((project.clone(), send));
+        receivers.push(Some(receive));
+    }
+    for assignments in assigned {
+        scope.spawn(move || {
+            let source = open_source(c);
+            let mut snapshot = ThreadSnapshot::default();
+            for (project, send) in assignments {
+                let mut scoped = o.clone();
+                scoped.project = Some(project);
+                let report = match &source {
+                    Ok(source) => decode_project(
+                        c,
+                        &scoped,
+                        Some(source),
+                        Some(&mut snapshot),
+                        state,
+                        true,
+                        |batch, progress, _| {
+                            let pending = Box::new(ImportBatch {
+                                records: std::mem::take(&mut batch.records),
+                                revisions: std::mem::take(&mut batch.revisions),
+                                ..ImportBatch::default()
+                            });
+                            batch.content_bytes = 0;
+                            send.send(ProjectMessage::Batch(pending, progress.map(str::to_owned)))
+                                .map_err(|_| anyhow::anyhow!("Import writer stopped"))
+                        },
+                    ),
+                    Err(error) => Err(anyhow::anyhow!("{error}")),
+                };
+                let _ = send.send(ProjectMessage::Done(report));
+            }
+        });
+    }
+    receivers
+}
+
+fn write_project(
+    c: &Config,
+    s: &Store,
+    initial: &mut InitialImport,
+    receive: std::sync::mpsc::Receiver<ProjectMessage>,
+) -> Result<Value> {
+    let mut written = ImportBatch::default();
+    loop {
+        match receive.recv().context("Import decoder stopped")? {
+            ProjectMessage::Batch(pending, project) => {
+                written.records = pending.records;
+                written.revisions = pending.revisions;
+                initial.commit(c, s, &mut written, project.as_deref(), None)?;
+            }
+            ProjectMessage::Done(report) => {
+                let mut report = report?;
+                report["changed"] = json!(written.changed);
+                tracing::debug!(
+                    target: "runtrace_import_profile",
+                    operation = "initial_project_write",
+                    write_ms = written.writes.as_millis() as u64,
+                    spill_ms = written.spills.as_millis() as u64,
+                    commits = written.commits,
+                    changed = written.changed
+                );
+                return Ok(report);
+            }
+        }
+    }
+}
+
 pub fn import(c: &Config, s: &Store, o: &Options) -> Result<Value> {
-    import_while(c, s, o, || true)
+    let report = import_while(c, s, o, || true)?;
+    if o.archive_batches && !o.dry_run && report["changed"].as_u64().is_some_and(|count| count > 0)
+    {
+        s.conn
+            .execute_batch("CHECKPOINT")
+            .context("Offline import checkpoint failed")?;
+    }
+    Ok(report)
 }
 
 /// Ask for admission before opening the source and at each project boundary.
@@ -1052,138 +1529,169 @@ pub fn import_while(
         return Ok(json!({"deferred":true}));
     }
     if o.project.is_some() || o.thread_limit.is_some() {
-        return import_project(c, s, o);
+        let mut initial = InitialImport::open(c, s, o)?;
+        let report = import_project(c, s, o, None, None, initial.as_mut())?;
+        if let Some(initial) = initial {
+            initial.finish(s, &report)?;
+        }
+        return Ok(report);
     }
     if o.archive_batches && !o.dry_run {
         resume_instance_spills(c, s)?;
     }
-    let source = rusqlite::Connection::open_with_flags(
-        &c.source.sqlite_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let mut initial = InitialImport::open(c, s, o)?;
+    let state = initial
+        .as_ref()
+        .filter(|initial| initial.pristine)
+        .map(|_| ProjectState::load(c, s, None, true))
+        .transpose()?;
+    let source = open_source(c)?;
     let projects=source.prepare("SELECT project_id FROM projection_projects WHERE deleted_at IS NULL ORDER BY project_id")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    drop(source);
-    let start = std::time::Instant::now();
-    let mut changed = 0u64;
-    let mut threads = 0u64;
-    let mut skipped = 0u64;
-    let mut cached = 0u64;
-    let mut checkpoint = String::new();
-    let mut project_errors = vec![];
-    let mut synced = 0usize;
-    for (project_index, project) in projects.iter().enumerate() {
-        if pause_path(c).exists() {
-            return Ok(
-                json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
-            );
-        }
-        if !ready() {
-            if !o.dry_run {
-                s.set(
+    let report = std::thread::scope(|scope| -> Result<Value> {
+        let mut decoders = state
+            .as_ref()
+            .map(|state| start_project_decoders(scope, c, o, &projects, state));
+        let mut thread_snapshot = ThreadSnapshot::default();
+        let start = std::time::Instant::now();
+        let mut changed = 0u64;
+        let mut threads = 0u64;
+        let mut skipped = 0u64;
+        let mut cached = 0u64;
+        let mut checkpoint = String::new();
+        let mut project_errors = vec![];
+        let mut synced = 0usize;
+        for (project_index, project) in projects.iter().enumerate() {
+            let decoder = decoders
+                .as_mut()
+                .and_then(|jobs| jobs[project_index].take());
+            if pause_path(c).exists() {
+                return Ok(
+                    json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
+                );
+            }
+            if !ready() {
+                if !o.dry_run {
+                    s.set(
                     &format!("collector_progress:{}", c.source.instance_id),
                     &json!({"state":"deferred","projects_discovered":projects.len(),"projects_completed_this_pass":synced}).to_string(),
                 )?;
-            }
-            return Ok(json!({"deferred":true,"changed":changed,"projects_synced":synced}));
-        }
-        let retry_key = format!("source_retry:{}:{project}", c.source.instance_id);
-        let retry = s
-            .setting(&retry_key)
-            .and_then(|v| serde_json::from_str::<Value>(&v).ok());
-        if o.since.as_deref() != Some("")
-            && retry
-                .as_ref()
-                .and_then(|v| v["retry_at"].as_i64())
-                .is_some_and(|t| t > chrono::Utc::now().timestamp())
-        {
-            project_errors.push(json!({"project_id":project,"error_category":"retry_backoff","retry_at":retry.as_ref().and_then(|v|v.get("retry_at"))}));
-            continue;
-        }
-        let mut scoped = o.clone();
-        scoped.project = Some(project.clone());
-        let project_started = std::time::Instant::now();
-        if !o.dry_run {
-            s.set(&format!("collector_progress:{}",c.source.instance_id),&json!({"state":"importing","project_id":project,"project_position":project_index+1,"projects_discovered":projects.len(),"projects_completed_this_pass":synced,"committed_changes_in_project":0,"started_at":now()}).to_string())?;
-        }
-        let report = match import_project(c, s, &scoped) {
-            Ok(report) => report,
-            Err(error) => {
-                if pause_path(c).exists() {
-                    return Ok(
-                        json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
-                    );
                 }
-                let category = error_category(&error);
-                let failures = retry
+                return Ok(json!({"deferred":true,"changed":changed,"projects_synced":synced}));
+            }
+            let retry_key = format!("source_retry:{}:{project}", c.source.instance_id);
+            let retry = s
+                .setting(&retry_key)
+                .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+            if o.since.as_deref() != Some("")
+                && retry
                     .as_ref()
-                    .and_then(|v| v["failures"].as_u64())
-                    .unwrap_or(0)
-                    + 1;
-                let delay = 30i64 * (1i64 << failures.min(6));
-                let retry_at = chrono::Utc::now().timestamp() + delay;
-                if !o.dry_run {
-                    s.set(
+                    .and_then(|v| v["retry_at"].as_i64())
+                    .is_some_and(|t| t > chrono::Utc::now().timestamp())
+            {
+                project_errors.push(json!({"project_id":project,"error_category":"retry_backoff","retry_at":retry.as_ref().and_then(|v|v.get("retry_at"))}));
+                continue;
+            }
+            let mut scoped = o.clone();
+            scoped.project = Some(project.clone());
+            let project_started = std::time::Instant::now();
+            if !o.dry_run {
+                s.set(&format!("collector_progress:{}",c.source.instance_id),&json!({"state":"importing","project_id":project,"project_position":project_index+1,"projects_discovered":projects.len(),"projects_completed_this_pass":synced,"committed_changes_in_project":0,"started_at":now()}).to_string())?;
+            }
+            let result = match (&mut initial, decoder) {
+                (Some(initial), Some(decoder)) => write_project(c, s, initial, decoder),
+                (initial, _) => import_project(
+                    c,
+                    s,
+                    &scoped,
+                    Some(&source),
+                    Some(&mut thread_snapshot),
+                    initial.as_mut(),
+                ),
+            };
+            let report = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    if pause_path(c).exists() {
+                        return Ok(
+                            json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
+                        );
+                    }
+                    let category = error_category(&error);
+                    let failures = retry
+                        .as_ref()
+                        .and_then(|v| v["failures"].as_u64())
+                        .unwrap_or(0)
+                        + 1;
+                    let delay = 30i64 * (1i64 << failures.min(6));
+                    let retry_at = chrono::Utc::now().timestamp() + delay;
+                    if !o.dry_run {
+                        s.set(
                         &retry_key,
                         &json!({"failures":failures,"retry_at":retry_at,"error_category":category})
                             .to_string(),
                     )?;
+                    }
+                    tracing::warn!(
+                        operation = "project_sync",
+                        project_id = project,
+                        error_category = category,
+                        retry_seconds = delay
+                    );
+                    tracing::debug!(operation="project_sync",project_id=project,error_details=%privacy::redact(&error.to_string()).0);
+                    project_errors.push(
+                        json!({"project_id":project,"error_category":category,"retry_at":retry_at}),
+                    );
+                    continue;
                 }
-                tracing::warn!(
-                    operation = "project_sync",
-                    project_id = project,
-                    error_category = category,
-                    retry_seconds = delay
-                );
-                tracing::debug!(operation="project_sync",project_id=project,error_details=%privacy::redact(&error.to_string()).0);
-                project_errors.push(
-                    json!({"project_id":project,"error_category":category,"retry_at":retry_at}),
-                );
-                continue;
+            };
+            synced += 1;
+            if !o.dry_run {
+                s.conn
+                    .execute("DELETE FROM settings WHERE key=?", [&retry_key])?;
             }
-        };
-        synced += 1;
-        if !o.dry_run {
-            s.conn
-                .execute("DELETE FROM settings WHERE key=?", [&retry_key])?;
-        }
-        if report["paused"] == true {
-            return Ok(
-                json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
+            if report["paused"] == true {
+                return Ok(
+                    json!({"paused":true,"changed":changed,"checkpoint_not_advanced":true,"capture_quality":"partial"}),
+                );
+            }
+            tracing::info!(
+                operation = "project_sync",
+                instance_id = c.source.instance_id,
+                project_id = project,
+                duration_ms = project_started.elapsed().as_millis() as u64,
+                row_count = report["changed"].as_u64().unwrap_or(0),
+                capture_quality = "partial"
             );
+            changed += report["changed"].as_u64().unwrap_or(0);
+            cached += report["unchanged_source_rows_skipped"]
+                .as_u64()
+                .unwrap_or(0);
+            threads += report["threads_discovered"].as_u64().unwrap_or(0);
+            skipped += report["skipped_incomplete_or_purged"].as_u64().unwrap_or(0);
+            if let Some(value) = report["checkpoint"].as_str()
+                && value > checkpoint.as_str()
+            {
+                checkpoint = value.into();
+            }
+            if !o.dry_run {
+                s.conn.execute("INSERT INTO project_sync_checkpoints VALUES (?,?,?,?) ON CONFLICT(instance_id,project_id) DO UPDATE SET source_updated_at=excluded.source_updated_at,last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,project,report["checkpoint"].as_str().unwrap_or(""),now()])?;
+            }
         }
-        tracing::info!(
-            operation = "project_sync",
-            instance_id = c.source.instance_id,
-            project_id = project,
-            duration_ms = project_started.elapsed().as_millis() as u64,
-            row_count = report["changed"].as_u64().unwrap_or(0),
-            capture_quality = "partial"
-        );
-        changed += report["changed"].as_u64().unwrap_or(0);
-        cached += report["unchanged_source_rows_skipped"]
-            .as_u64()
-            .unwrap_or(0);
-        threads += report["threads_discovered"].as_u64().unwrap_or(0);
-        skipped += report["skipped_incomplete_or_purged"].as_u64().unwrap_or(0);
-        if let Some(value) = report["checkpoint"].as_str()
-            && value > checkpoint.as_str()
-        {
-            checkpoint = value.into();
+        if !o.dry_run && o.since.is_none() && project_errors.is_empty() {
+            s.conn.execute("INSERT INTO checkpoints VALUES (?,?,?) ON CONFLICT(instance_id) DO UPDATE SET source_updated_at=excluded.source_updated_at,last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,checkpoint,now()])?;
         }
+        let report = json!({"changed":changed,"changed_scope":"successful_projects_only","failed_project_committed_batches_not_in_total":!project_errors.is_empty(),"threads_discovered":threads,"projects_synced":synced,"projects_discovered":projects.len(),"partial_sync":!project_errors.is_empty(),"project_errors":project_errors,"unchanged_source_rows_skipped":cached,"skipped_incomplete_or_purged":skipped,"checkpoint":checkpoint,"duration_ms":start.elapsed().as_millis(),"dry_run":o.dry_run,"capture_quality":"partial"});
         if !o.dry_run {
-            s.conn.execute("INSERT INTO project_sync_checkpoints VALUES (?,?,?,?) ON CONFLICT(instance_id,project_id) DO UPDATE SET source_updated_at=excluded.source_updated_at,last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,project,report["checkpoint"].as_str().unwrap_or(""),now()])?;
+            s.set(&format!("collector_progress:{}",c.source.instance_id),&json!({"state":if project_errors.is_empty(){"synced"}else{"partial"},"projects_discovered":projects.len(),"projects_completed_this_pass":synced,"finished_at":now()}).to_string())?;
+            s.set(
+                &format!("import_report:{}", c.source.instance_id),
+                &report.to_string(),
+            )?;
         }
-    }
-    if !o.dry_run && o.since.is_none() && project_errors.is_empty() {
-        s.conn.execute("INSERT INTO checkpoints VALUES (?,?,?) ON CONFLICT(instance_id) DO UPDATE SET source_updated_at=excluded.source_updated_at,last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,checkpoint,now()])?;
-    }
-    let report = json!({"changed":changed,"changed_scope":"successful_projects_only","failed_project_committed_batches_not_in_total":!project_errors.is_empty(),"threads_discovered":threads,"projects_synced":synced,"projects_discovered":projects.len(),"partial_sync":!project_errors.is_empty(),"project_errors":project_errors,"unchanged_source_rows_skipped":cached,"skipped_incomplete_or_purged":skipped,"checkpoint":checkpoint,"duration_ms":start.elapsed().as_millis(),"dry_run":o.dry_run,"capture_quality":"partial"});
-    if !o.dry_run {
-        s.set(&format!("collector_progress:{}",c.source.instance_id),&json!({"state":if project_errors.is_empty(){"synced"}else{"partial"},"projects_discovered":projects.len(),"projects_completed_this_pass":synced,"finished_at":now()}).to_string())?;
-        s.set(
-            &format!("import_report:{}", c.source.instance_id),
-            &report.to_string(),
-        )?;
+        Ok(report)
+    })?;
+    if let Some(initial) = initial {
+        initial.finish(s, &report)?;
     }
     Ok(report)
 }
