@@ -125,7 +125,7 @@ pub(crate) fn anchor_relative_segments(c: &Config, s: &Store) -> Result<()> {
 pub fn make_backup_self_contained(
     database: &std::path::Path,
     directory: &std::path::Path,
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<Vec<(std::path::PathBuf, String)>> {
     let directory = std::fs::canonicalize(directory)?;
     let database = std::fs::canonicalize(database)?;
     ensure!(
@@ -168,7 +168,7 @@ pub fn make_backup_self_contained(
             "Copied backup segment checksum mismatch"
         );
         sync_backup_file(&destination)?;
-        source_paths.push(std::fs::canonicalize(source)?);
+        source_paths.push((std::fs::canonicalize(source)?, digest.clone()));
         replacements.push((*generation, absolute_segment_path(&destination)?));
     }
     #[cfg(unix)]

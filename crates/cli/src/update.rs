@@ -1,6 +1,8 @@
 //! New versions come from the project's GitHub releases. A check only reads the latest release. Installing downloads
-//! the program for this platform, checks it against the release's SHA256SUMS, backs up the database, swaps the
-//! program and starts it again.
+//! the program for this platform, verifies its checksum and runs a recoverable installation.
+#[cfg(feature = "update-test-fixtures")]
+pub mod test_faults;
+mod transaction;
 use crate::control;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -9,8 +11,15 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 use t3ui_core::config::Config;
+pub use transaction::{installation_report, start};
 
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = if cfg!(feature = "update-test-fixtures")
+    && let Some(version) = option_env!("RUNTRACE_TEST_UPDATE_VERSION")
+{
+    version
+} else {
+    env!("CARGO_PKG_VERSION")
+};
 
 /// The release file for this platform, e.g. runtrace-x86_64-pc-windows-msvc.exe.
 pub fn asset_name() -> String {
@@ -91,8 +100,12 @@ fn download(rel: &Value, name: &str) -> Result<Vec<u8>> {
     Ok(body.with_config().limit(512 * 1024 * 1024).read_to_vec()?)
 }
 
-/// Installs the latest release if it is newer. The service is stopped for the swap and started again if it was running.
+/// Installs the latest release if it is newer and verifies the replacement before committing.
 pub fn apply(c: &Config, config_path: &Path, restart: bool) -> Result<()> {
+    let install = transaction::Installation::open(c)?;
+    if install.recover(config_path)? {
+        bail!("Recovered an interrupted update. Run the update again to retry.");
+    }
     let rel = latest(c)?;
     let tag = rel["tag_name"].as_str().unwrap_or_default();
     let (Some(new), Some(cur)) = (parse_version(tag), parse_version(VERSION)) else {
@@ -114,45 +127,10 @@ pub fn apply(c: &Config, config_path: &Path, restart: bool) -> Result<()> {
         .context("SHA256SUMS does not list this platform's file")?;
     let got = hex::encode(Sha256::digest(&bin));
     if got != want {
+        install.record_rejection(tag, "The download does not match its published checksum")?;
         bail!("The download does not match its published checksum, so nothing was changed");
     }
-    let was_running = control::stop(c)?;
-    if let Err(error) = backup(c, tag) {
-        if was_running && let Err(restart_error) = control::start(c, config_path, false) {
-            return Err(error.context(format!(
-                "Backup failed; the previous service also could not restart: {restart_error}"
-            )));
-        }
-        return Err(
-            error.context("Update cancelled before replacement; the previous program is installed")
-        );
-    }
-    let exe = std::env::current_exe()?;
-    let staged = exe.with_extension("download");
-    std::fs::write(&staged, &bin)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
-    }
-    self_replace::self_replace(&staged).context("Could not replace the program")?;
-    let _ = std::fs::remove_file(&staged);
-    println!("Updated Runtrace {VERSION} to {tag}.");
-    if was_running || restart {
-        // The new program starts itself, so the new version's database updates run before it serves.
-        let status = Command::new(&exe)
-            .arg("start")
-            .env("RUNTRACE_CONFIG", config_path)
-            .env_remove("T3UI_CONFIG")
-            .status()?;
-        if !status.success() {
-            bail!(
-                "The new version did not start. Run `runtrace start` to see why; the database backup is in {}",
-                backups_dir(c).display()
-            );
-        }
-    }
-    Ok(())
+    install.apply(config_path, tag, &bin, restart)
 }
 
 fn backups_dir(c: &Config) -> std::path::PathBuf {
@@ -180,14 +158,20 @@ fn completed_backup_time(path: &Path) -> Option<std::time::SystemTime> {
 
 /// Copies the database, WAL and registered cold files before an update.
 /// Retains its completed predecessor and older copies used by restored data.
-fn backup(c: &Config, tag: &str) -> Result<()> {
+#[derive(serde::Deserialize, serde::Serialize)]
+struct Backup {
+    database: std::path::PathBuf,
+    cold_sources: Vec<(std::path::PathBuf, String)>,
+}
+
+fn backup(c: &Config, tag: &str) -> Result<Option<Backup>> {
     backup_at(c, tag, &control::stamp())
 }
 
-fn backup_at(c: &Config, tag: &str, stamp: &str) -> Result<()> {
+fn backup_at(c: &Config, tag: &str, stamp: &str) -> Result<Option<Backup>> {
     let db = Path::new(&c.storage.duckdb_path);
     if !db.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let root = backups_dir(c);
     std::fs::create_dir_all(&root)?;
@@ -272,13 +256,19 @@ fn backup_at(c: &Config, tag: &str, stamp: &str) -> Result<()> {
             let Ok(resolved) = std::fs::canonicalize(&p) else {
                 continue;
             };
-            if source_paths.iter().any(|path| path.starts_with(&resolved)) {
+            if source_paths
+                .iter()
+                .any(|(path, _)| path.starts_with(&resolved))
+            {
                 continue;
             }
             let _ = std::fs::remove_dir_all(p);
         }
     }
-    Ok(())
+    Ok(Some(Backup {
+        database: std::path::absolute(copied_database)?,
+        cold_sources: source_paths,
+    }))
 }
 
 /// Starts an update in its own process, so it can stop this service, swap the program and start the new one.

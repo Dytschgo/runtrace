@@ -3,7 +3,20 @@ import { useQuery } from '@tanstack/react-query';
 import { ArrowUpCircle, X } from 'lucide-react';
 
 /** The service's update state (see update::UpdateStatus): disabled, not_checked, up_to_date, available, applying or apply_failed. */
-interface UpdateStatus { state?: string; current: string; latest?: string; available: boolean; url?: string; notes?: string | null; published_at?: string; log?: string }
+interface UpdateStatus {
+  state?: string;
+  current: string;
+  latest?: string;
+  available: boolean;
+  url?: string;
+  notes?: string | null;
+  published_at?: string;
+  log?: string;
+  installation?: {
+    pending: { target: string } | null;
+    last: { state: string; target: string; finished_at: string } | null;
+  };
+}
 
 /** The service checks GitHub about once a day. When a newer release exists, a button in the top bar offers it. */
 export function UpdateNotice() {
@@ -49,35 +62,43 @@ function UpdateDialog({ open, onClose, status }: { open: boolean; onClose: () =>
     if (open && status.state === 'applying' && phase.kind === 'idle') setPhase({ kind: 'waiting', since: Date.now() });
   }, [open, status.state, phase.kind]);
 
-  // While the service restarts it stops answering; once it answers with a new version the page reloads into it. While the old
-  // one still answers, its update state says whether the updater gave up, so a failure shows at once instead of after minutes.
+  // The replacement may answer while it is still being tested. Wait for the updater's verdict.
   useEffect(() => {
     if (phase.kind !== 'waiting') return;
     const timer = window.setInterval(async () => {
       if (Date.now() - phase.since > 4 * 60_000) { setPhase({ kind: 'slow' }); return; }
       try {
-        const res = await fetch('/health/ready', { cache: 'no-store' });
-        const body = (await res.json()) as { version?: string };
-        if (body.version && body.version !== status.current) { location.reload(); return; }
-        const u = (await (await fetch('/api/v1/update', { cache: 'no-store' })).json()) as UpdateStatus;
-        if (u.state === 'apply_failed') setPhase({ kind: 'failed', message: `The update stopped before installing, and this version is still running.${u.log ? ` Details are in ${u.log}.` : ''}` });
+        const res = await fetch('/api/v1/update', { cache: 'no-store' });
+        if (!res.ok) return;
+        const u = (await res.json()) as UpdateStatus;
+        if (u.installation?.pending) return;
+        const last = u.installation?.last;
+        if (last && last.target === status.latest && Date.parse(last.finished_at) >= phase.since) {
+          if (last.state === 'rolled_back') {
+            setPhase({ kind: 'failed', message: `Runtrace ${last.target} failed verification. Runtrace ${u.current} is running again.` });
+            return;
+          }
+        }
+        if (u.current && u.current !== status.current) { location.reload(); return; }
+        if (u.state === 'apply_failed') setPhase({ kind: 'failed', message: `The update stopped, and this version is still running.${u.log ? ` Details are in ${u.log}.` : ''}` });
       } catch { /* still restarting */ }
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [phase, status.current]);
+  }, [phase, status.current, status.latest]);
 
   const start = async () => {
+    const since = Date.now();
     setPhase({ kind: 'starting' });
     try {
       const res = await fetch('/api/v1/update/apply', { method: 'POST', headers: { 'x-runtrace-action': 'update' } });
       if (!res.ok) {
         const body = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
         // Already running, perhaps from another tab: follow that one.
-        if (body?.error?.code === 'update_running') { setPhase({ kind: 'waiting', since: Date.now() }); return; }
+        if (body?.error?.code === 'update_running') { setPhase({ kind: 'waiting', since }); return; }
         setPhase({ kind: 'failed', message: `The update did not start: ${body?.error?.message ?? `the service answered ${res.status}.`}` });
         return;
       }
-      setPhase({ kind: 'waiting', since: Date.now() });
+      setPhase({ kind: 'waiting', since });
     } catch {
       setPhase({ kind: 'failed', message: 'The update did not start: the service could not be reached.' });
     }

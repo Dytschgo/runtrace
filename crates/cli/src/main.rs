@@ -22,7 +22,7 @@ use t3ui_core::{
 #[derive(Parser)]
 #[command(
     name = "runtrace",
-    version,
+    version = update::VERSION,
     about = "Local analytics for coding agents, read from T3 Code history."
 )]
 struct Cli {
@@ -215,7 +215,7 @@ async fn main() -> Result<()> {
     // These run beside a live service, which holds the database, so they never open it here.
     match &cli.command {
         Command::Supervise => return control::supervise(&c, &config_path),
-        Command::Start { open } => return control::start(&c, &config_path, *open),
+        Command::Start { open } => return update::start(&c, &config_path, *open),
         Command::Stop => {
             println!(
                 "{}",
@@ -231,12 +231,7 @@ async fn main() -> Result<()> {
             control::status(&c, &config_path, *json);
             return Ok(());
         }
-        Command::Open => {
-            if control::running(&c).is_none() {
-                control::start(&c, &config_path, false)?;
-            }
-            return control::open(&c);
-        }
+        Command::Open => return update::start(&c, &config_path, true),
         Command::Sync { action } => {
             return match action {
                 SyncAction::Share { listen } => {
@@ -351,7 +346,15 @@ async fn main() -> Result<()> {
         c.storage.memory_limit_mb =
             memory_limit_mb.unwrap_or(c.storage.memory_limit_mb.min(default_limit));
     }
+    #[cfg(feature = "update-test-fixtures")]
+    if matches!(cli.command, Command::Serve | Command::Fixture { .. }) {
+        update::test_faults::before_open(&c)?;
+    }
     let s = Store::open(&c)?;
+    #[cfg(feature = "update-test-fixtures")]
+    if matches!(cli.command, Command::Serve) {
+        update::test_faults::after_open(&s)?;
+    }
     if let Command::Import { threads, .. } = &cli.command {
         s.conn.execute_batch(&format!(
             "SET threads={threads}; SET force_compression='uncompressed'"
@@ -542,6 +545,10 @@ async fn main() -> Result<()> {
             }
         }
         Command::Fixture { now } => {
+            #[cfg(feature = "update-test-fixtures")]
+            if update::test_faults::seed(&c, &s, &now)? {
+                return Ok(());
+            }
             println!(
                 "{}",
                 t3ui_core::fixture::build(&s, &c.source.instance_id, &now)?
@@ -695,6 +702,7 @@ where
         });
     }
     let read_status = update_status.clone();
+    let report_config = c.clone();
     let apply_config = c.clone();
     let apply_path = config_path.clone();
     let port = c.server.port;
@@ -703,7 +711,12 @@ where
             "/api/v1/update",
             get(move || {
                 let status = read_status.clone();
-                async move { axum::Json(status.lock().unwrap().report()) }
+                let cfg = report_config.clone();
+                async move {
+                    let mut report = status.lock().unwrap().report();
+                    report["installation"] = update::installation_report(&cfg);
+                    axum::Json(report)
+                }
             }),
         )
         .route(
@@ -751,7 +764,12 @@ where
                 let quota_status = quota_status.clone();
                 let sync = sync_health();
                 async move {
-                    axum::Json(json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"sync":sync}))
+                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"sync":sync});
+                    #[cfg(feature = "update-test-fixtures")]
+                    let (http, body) = update::test_faults::readiness(body).await;
+                    #[cfg(not(feature = "update-test-fixtures"))]
+                    let http = axum::http::StatusCode::OK;
+                    (http, axum::Json(body))
                 }
             }),
         )

@@ -27,6 +27,10 @@ fn pid_file(c: &Config) -> PathBuf {
     run_dir(c).join("runtrace.pid")
 }
 
+pub fn supervised_pid(c: &Config) -> Option<u64> {
+    std::fs::read_to_string(pid_file(c)).ok()?.parse().ok()
+}
+
 pub fn stamp() -> String {
     chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string()
 }
@@ -194,13 +198,7 @@ pub fn start(c: &Config, config_path: &Path, open_after: bool) -> Result<()> {
     if began.elapsed() > Duration::from_secs(2) {
         println!("Database updated in {:.0} s", began.elapsed().as_secs_f64());
     }
-    std::fs::write(desired_file(c), b"running")?;
-    let log = logs_dir(c).join(format!("supervisor-{}.log", stamp()));
-    let mut cmd = Command::new(std::env::current_exe()?);
-    cmd.arg("supervise")
-        .env("RUNTRACE_CONFIG", config_path)
-        .env_remove("T3UI_CONFIG");
-    let mut child = spawn_detached(cmd, &log)?;
+    let (mut child, log) = start_supervisor(c, config_path, &std::env::current_exe()?, None)?;
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
         if let Some(code) = child.try_wait()? {
@@ -223,6 +221,33 @@ pub fn start(c: &Config, config_path: &Path, open_after: bool) -> Result<()> {
         "Runtrace did not answer within a minute. See {}",
         log.display()
     )
+}
+
+pub fn start_supervisor(
+    c: &Config,
+    config_path: &Path,
+    exe: &Path,
+    trial: Option<&Path>,
+) -> Result<(std::process::Child, PathBuf)> {
+    std::fs::create_dir_all(run_dir(c))?;
+    let intent = format!(
+        "{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    );
+    std::fs::write(desired_file(c), &intent)?;
+    let log = logs_dir(c).join(format!("supervisor-{}.log", intent));
+    let mut cmd = Command::new(exe);
+    cmd.arg("supervise")
+        .env("RUNTRACE_CONFIG", config_path)
+        .env_remove("T3UI_CONFIG")
+        .env("RUNTRACE_SUPERVISOR_INTENT", &intent)
+        .env_remove("RUNTRACE_SUPERVISOR_TRIAL");
+    if let Some(path) = trial {
+        cmd.env("RUNTRACE_SUPERVISOR_TRIAL", path);
+    }
+    let child = spawn_detached(cmd, &log)?;
+    Ok((child, log))
 }
 
 /// Stops this install's service. Only a process that answers as this install is stopped.
@@ -305,6 +330,7 @@ pub fn status(c: &Config, config_path: &Path, as_json: bool) {
                 "settings": config_path,
                 "database": c.storage.duckdb_path,
                 "logs": logs_dir(c),
+                "update": crate::update::installation_report(c),
             })
         );
         return;
@@ -453,7 +479,14 @@ pub fn supervise(c: &Config, config_path: &Path) -> Result<()> {
             e => Err(anyhow::anyhow!("Cannot lock supervisor: {e}")),
         };
     }
-    while desired_file(c).exists() {
+    let desired = desired_file(c);
+    let intent = std::env::var("RUNTRACE_SUPERVISOR_INTENT").ok();
+    let trial = std::env::var_os("RUNTRACE_SUPERVISOR_TRIAL").map(PathBuf::from);
+    let should_run = || match &intent {
+        Some(intent) => std::fs::read_to_string(&desired).is_ok_and(|text| &text == intent),
+        None => desired.exists(),
+    };
+    while should_run() {
         // Never adopt or terminate a process we did not create.
         if !matches!(probe(c), Service::Stopped) {
             bail!("The configured port is already occupied");
@@ -465,15 +498,22 @@ pub fn supervise(c: &Config, config_path: &Path) -> Result<()> {
             .env_remove("T3UI_CONFIG");
         match spawn_detached(cmd, &log) {
             Ok(mut child) => {
-                std::fs::write(pid_file(c), child.id().to_string())?;
+                if let Err(error) = std::fs::write(pid_file(c), child.id().to_string()) {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Err(error.into());
+                }
                 loop {
-                    if !desired_file(c).exists() {
+                    if !should_run() {
                         let _ = child.kill();
                         child.wait()?;
                         let _ = std::fs::remove_file(pid_file(c));
                         return Ok(());
                     }
                     if let Some(code) = child.try_wait()? {
+                        if trial.as_ref().is_some_and(|path| path.exists()) {
+                            bail!("Candidate exited during update verification ({code})");
+                        }
                         eprintln!("Service exited ({code}); retrying in two seconds");
                         break;
                     }
@@ -484,7 +524,7 @@ pub fn supervise(c: &Config, config_path: &Path) -> Result<()> {
         }
         // Bounded retry delay also keeps intentional stop responsive.
         for _ in 0..8 {
-            if !desired_file(c).exists() {
+            if !should_run() {
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(250));

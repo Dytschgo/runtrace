@@ -87,6 +87,10 @@ If the backup fails, the old version keeps running and nothing changes.
 
 From a terminal: `runtrace update --check` tells you whether there is a newer version, and `runtrace update` installs it. Running the install command again also updates. To turn the daily check off, set `check = false` under `[update]` in the settings file.
 
+An update keeps the previous executable alongside the installed one and backs up the database before starting the replacement. The replacement has 60 seconds to report ready with the expected version. The same process must stay ready for another 30 seconds. You can set `health_startup_seconds` and `health_grace_seconds` under `[update]` to change these times. If verification fails, Runtrace restores the previous executable. It uses the backup if the database, its write-ahead log, or a registered cold segment changed. It then restarts the previous version and checks readiness. The latest result is in `runtrace status --json` under `update.last`.
+
+After an interrupted update, `runtrace start` recovers the installation before starting the service. On Windows, the installed `start.ps1` can use the saved executable if the swap was interrupted. With an older launcher script, run `bin/runtrace.previous.exe start --config config/default.toml` from the install folder to recover.
+
 ### Nightly builds
 
 To try new work before it is released, install the [nightly build](https://github.com/Dytschgo/runtrace/releases/tag/nightly). It is rebuilt every night the code changes, and its page lists the install commands. A nightly install moves to the next stable release through the normal Update button.
