@@ -12,11 +12,7 @@ pub fn url(c: &Config) -> String {
 
 /// The folder for logs and the process id: beside the data folder, so every install keeps its own.
 pub fn run_dir(c: &Config) -> PathBuf {
-    let data = Path::new(&c.storage.duckdb_path)
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    data.parent().map(Path::to_path_buf).unwrap_or(data)
+    c.storage.install_dir()
 }
 
 pub fn logs_dir(c: &Config) -> PathBuf {

@@ -559,6 +559,7 @@ pub fn collect(s: &Store, t3_caches: Option<&Path>) -> Result<Value> {
 pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<Value> {
     // Manifest, hot rows and sampling offsets must share one snapshot while
     // cold maintenance is running on the independent import connection.
+    let _files = s.archive_files.read()?;
     s.conn.execute_batch("BEGIN")?;
     let transaction = QuotaTransaction {
         connection: &s.conn,

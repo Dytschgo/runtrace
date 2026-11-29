@@ -138,6 +138,15 @@ pub struct Storage {
     #[serde(default)]
     pub purge_ledger_path: Option<String>,
 }
+
+impl Storage {
+    pub fn install_dir(&self) -> PathBuf {
+        let data = std::path::Path::new(&self.duckdb_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        data.parent().unwrap_or(data).to_path_buf()
+    }
+}
 fn default_memory() -> u32 {
     512
 }

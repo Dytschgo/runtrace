@@ -6,6 +6,9 @@ use sha2::Digest;
 pub struct Store {
     pub conn: Connection,
     pub(crate) content_retention_days: i64,
+    // DuckDB locks the database against other writer processes. Its cloned
+    // connections share these guards for publication and file reclamation.
+    pub(crate) archive_files: std::sync::Arc<crate::cold::ArchiveFiles>,
     purge_ledger: Option<std::path::PathBuf>,
     /// Where records being written came from. Only a one-time import of an older source changes this.
     pub capture_source: std::cell::Cell<&'static str>,
@@ -86,13 +89,18 @@ impl Store {
                     .map(|p| p.join("purges.jsonl"))
             });
         conn.execute_batch(include_str!("../../../migrations/008_cold_segments.sql"))?;
+        conn.execute_batch(include_str!(
+            "../../../migrations/009_archive_file_cleanup.sql"
+        ))?;
         let store = Self {
             conn,
             content_retention_days: c.storage.content_retention_days,
+            archive_files: Default::default(),
             purge_ledger,
             capture_source: std::cell::Cell::new("t3_sqlite_v2"),
         };
         crate::cold::anchor_relative_segments(c, &store)?;
+        crate::cold::recover_archive(c, &store)?;
         store.apply_purge_ledger()?;
         let conn = &store.conn;
         // Added before the first analytic pass, which fills these too.
@@ -113,7 +121,7 @@ impl Store {
         conn.execute_batch(include_str!("../../../migrations/005_quota.sql"))?;
         hydrate_more_facts(conn)?;
         hydrate_search(conn)?;
-        for version in [4, 5, 6, 7, 8] {
+        for version in [4, 5, 6, 7, 8, 9] {
             mark_migration(conn, version)?;
         }
         Ok(store)
@@ -127,6 +135,7 @@ impl Store {
         Ok(Self {
             conn: self.conn.try_clone()?,
             content_retention_days: self.content_retention_days,
+            archive_files: self.archive_files.clone(),
             purge_ledger: self.purge_ledger.clone(),
             capture_source: std::cell::Cell::new(self.capture_source.get()),
         })

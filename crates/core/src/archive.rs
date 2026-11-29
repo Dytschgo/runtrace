@@ -1,9 +1,10 @@
 use crate::{
+    cold::{Publication, archive_directory, recover_files},
     config::Config,
     privacy::hash,
     storage::{Store, now},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 struct RollbackGuard<'a>(&'a duckdb::Connection);
 impl Drop for RollbackGuard<'_> {
@@ -129,19 +130,23 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
             json!({"verified":old["verified"].as_u64().unwrap_or(0)+manifests.len() as u64,"snapshot_bundles":manifests.len(),"cold":cold}),
         );
     }
+    let _writer = s.archive_files.write()?;
     crate::cold::verify(s)?;
-    std::fs::create_dir_all(&c.storage.archive_path)?;
-    let final_dir = std::path::Path::new(&c.storage.archive_path)
-        .join(format!("snapshot-{}", uuid::Uuid::now_v7()));
-    let temporary = final_dir.with_extension("tmp");
-    std::fs::create_dir(&temporary)?;
-    s.conn.execute_batch("BEGIN")?;
-    let _rollback = RollbackGuard(&s.conn);
-    let _temporary_views = TemporarySnapshotViews {
-        conn: &s.conn,
-        views: crate::cold::install_views(s)?,
-    };
+    let directory = archive_directory(c, true)?.context("Archive directory missing")?;
+    recover_files(c, s, &directory)?;
+    let publication = Publication::begin(
+        &s.conn,
+        &directory,
+        format!("snapshot-{}", uuid::Uuid::now_v7()),
+    )?;
+    let temporary = std::path::Path::new(&publication.path).with_extension("tmp");
     let result = (|| {
+        std::fs::create_dir(&publication.temporary)?;
+        s.conn.execute_batch("BEGIN")?;
+        let _temporary_views = TemporarySnapshotViews {
+            conn: &s.conn,
+            views: crate::cold::install_views(s)?,
+        };
         let mut files = vec![];
         let mut record_count = 0;
         for table in [
@@ -190,25 +195,23 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
             temporary.join("manifest.json"),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
+        publication.publish()?;
+        s.conn.execute(
+            "INSERT INTO snapshot_exports VALUES (?,?,?)",
+            duckdb::params![
+                publication.path,
+                crate::compression::checksum(&publication.final_path.join("manifest.json"))?,
+                now()
+            ],
+        )?;
+        publication.complete(&s.conn)?;
+        s.conn.execute_batch("COMMIT")?;
         Ok::<_, anyhow::Error>((record_count, manifest))
     })();
-    if result.is_err() {
-        s.conn.execute_batch("ROLLBACK")?;
-        return result.map(|_| json!({}));
-    }
-    let (count, manifest) = result?;
-    std::fs::rename(&temporary, &final_dir)?;
-    s.conn.execute(
-        "INSERT INTO snapshot_exports VALUES (?,?,?)",
-        duckdb::params![
-            final_dir.to_string_lossy(),
-            crate::compression::checksum(&final_dir.join("manifest.json"))?,
-            now()
-        ],
-    )?;
-    s.conn.execute_batch("COMMIT")?;
+    let (count, manifest) =
+        result.map_err(|error| publication.rollback(c, s, &directory, error))?;
     Ok(
-        json!({"path":final_dir,"rows":count,"manifest":manifest,"hot_deleted":false,"mode":"verified complete normalized snapshot; native hot queries retained"}),
+        json!({"path":publication.path,"rows":count,"manifest":manifest,"hot_deleted":false,"mode":"verified complete normalized snapshot; native hot queries retained"}),
     )
 }
 
