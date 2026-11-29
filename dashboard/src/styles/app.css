@@ -1304,3 +1304,7 @@ th { text-transform: none; letter-spacing: 0; }
 .bars-x { fill: var(--ink-3); font-size: 11px; }
 .bars-hover { fill: var(--wash); }
 .bars-tip { position: absolute; inset-block-start: 0; pointer-events: none; z-index: 5; }
+@media (prefers-reduced-motion: no-preference) {
+  .trace[data-reveal] .trace-series, .trace[data-reveal] .trace-ghost, .trace[data-reveal] .trace-total { animation: trace-reveal 1.1s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+}
+@keyframes trace-reveal { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }

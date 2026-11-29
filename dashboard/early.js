@@ -32,8 +32,8 @@
     // Only what the first screen draws from. Big lists (every thread, agent or turn) are left to the page unless its
     // headline is computed from them: read early they would share the line with the app's own code and slow both.
     var plan = {
-      // The whole history only when the window needs it; a recent window holds it back until the panels are in.
-      Overview: [url('overview', T), url('activity/hourly', T), url('model-turns', false, lean(recent))].concat(since ? [] : [url('model-turns', false, lean(null))]),
+      // The headline is drawn from the model totals first; the whole history follows once it is on screen.
+      Overview: [url('overview', T), url('models', T), url('activity/hourly', T), url('model-turns', false, lean(recent))],
       Activity: [url('overview', T), url('activity/hourly', T), url('timeline', T, { limit: 25, offset: 0, include_content: 'false' })],
       Models: [url('models', T)],
       Harnesses: [url('model-turns', T, { shape: 'lean', limit: 5000, offset: 0 }), url('quota/resets')],

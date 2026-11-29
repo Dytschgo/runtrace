@@ -32,10 +32,12 @@ export default function Overview() {
     const el = fadeRef.current;
     if (el) el.toggleAttribute('data-more', el.scrollHeight - el.scrollTop - el.clientHeight > 4);
   }, []);
+  // Measured by the observer, which reports once after each layout the browser does anyway (and on observing), never
+  // by reading sizes straight after a render, which forced an extra layout of the whole page every time.
   useEffect(() => {
     const el = fadeRef.current;
-    fadeCheck();
-    if (!el || typeof ResizeObserver === 'undefined') return;
+    if (!el) return;
+    if (typeof ResizeObserver === 'undefined') { fadeCheck(); return; }
     const ro = new ResizeObserver(fadeCheck);
     ro.observe(el);
     return () => ro.disconnect();
@@ -70,7 +72,10 @@ export default function Overview() {
   const agents = useAgents(f, chartReady);
   const needsHistory = !live.since || Date.parse(live.since) < coversFrom;
   const panelsIn = (threads.isFetched || threads.isError) && (agents.isFetched || agents.isError);
-  useEffect(() => { if (!historyGo && (needsHistory || panelsIn || recentTurns.isError)) setHistoryGo(true); }, [historyGo, needsHistory, panelsIn, recentTurns.isError]);
+  // A window reaching past the recent days needs the history, but the headline can be drawn from the service's model
+  // totals first, so the history is asked for once those are in rather than sharing the line with them.
+  const headlineIn = models.isFetched || models.isError;
+  useEffect(() => { if (!historyGo && ((needsHistory && headlineIn) || panelsIn || recentTurns.isError)) setHistoryGo(true); }, [historyGo, needsHistory, headlineIn, panelsIn, recentTurns.isError]);
   const projects = useProjects();
   const toolAggregates = useToolAggregates(f, chartReady);
   const tools = useToolScan(f, 1000, toolAggregates.isError);

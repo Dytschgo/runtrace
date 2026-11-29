@@ -60,8 +60,8 @@ function Nav() {
       const r = row.current;
       if (cur && r && r.scrollWidth > r.clientWidth) r.scrollLeft = cur.offsetLeft - (r.clientWidth - cur.offsetWidth) / 2;
     };
-    place();
-    if (typeof ResizeObserver !== 'function' || !row.current) return;
+    // The observer reports once the row is laid out, so placing the ink never forces a layout of its own.
+    if (typeof ResizeObserver !== 'function' || !row.current) { place(); return; }
     const ro = new ResizeObserver(place);
     ro.observe(row.current);
     return () => ro.disconnect();

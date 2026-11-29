@@ -45,6 +45,6 @@ test('an update already running is followed, and an updater that gives up is sai
   await page.getByRole('button', { name: 'Update' }).click();
   const dialog = page.getByRole('dialog', { name: 'Runtrace 0.3.0 is available' });
   await dialog.getByRole('button', { name: 'Update now' }).click();
-  await expect(dialog.getByRole('status')).toContainText('stopped before installing', { timeout: 15_000 });
+  await expect(dialog.getByRole('status')).toContainText('The update stopped, and this version is still running.', { timeout: 15_000 });
   await expect(dialog.getByRole('status')).toContainText('logs/update-1.log');
 });

@@ -39,13 +39,23 @@ const PERIOD_WORDS: Record<Period, string> = { day: 'each UTC day', thread: 'eac
 const describe = (c: Pick<Constraint, 'period' | 'resource' | 'provider' | 'window'>) =>
   `${c.provider ?? 'All providers'} · ${c.period === 'quota_window' ? `${windowLabel(c.window ?? '', null)} window` : PERIOD_WORDS[c.period] ?? c.period} · ${RESOURCES[c.resource]}`;
 
+/** The policy with every field present, so an older or partial answer never breaks the editor. */
+function readPolicy(p: Partial<BudgetPolicy> | null | undefined): BudgetPolicy {
+  const num = (v: unknown, d: number) => (typeof v === 'number' && Number.isFinite(v) ? v : d);
+  return {
+    estimate_margin_pct: num(p?.estimate_margin_pct, 30), forecast_safety_pct: num(p?.forecast_safety_pct, 50),
+    max_quota_age_seconds: num(p?.max_quota_age_seconds, 180), max_spend_age_seconds: num(p?.max_spend_age_seconds, 900), reservation_seconds: num(p?.reservation_seconds, 300),
+    limits: Array.isArray(p?.limits) ? p.limits.filter((l): l is BudgetLimit => !!l && typeof l === 'object' && typeof l.period === 'string') : [],
+  };
+}
+
 /**
  * Spend budgets: the policy the service checks every `can_i_spend` against, editable here, and a check that shows the
  * headroom left under each limit right now. Settings saved here are stored by the service and win over config.toml.
  */
 export function BudgetPanel() {
   const client = useQueryClient();
-  const policy = useQuery({ queryKey: ['budget'], retry: false, queryFn: ({ signal }) => getJson<BudgetPolicy>('budget', undefined, signal) });
+  const policy = useQuery({ queryKey: ['budget'], retry: false, queryFn: async ({ signal }) => readPolicy(await getJson<Partial<BudgetPolicy>>('budget', undefined, signal)) });
   const live = useQuota('quota/live');
   const windows = useMemo(() => {
     const out: { provider: string; window: string; label: string }[] = [];
@@ -57,7 +67,7 @@ export function BudgetPanel() {
   useEffect(() => { if (policy.data && !draft) setDraft(policy.data); }, [policy.data, draft]);
   const save = useMutation({
     mutationFn: (p: BudgetPolicy) => sendJson<BudgetPolicy>('PUT', 'budget', p),
-    onSuccess: (p) => { client.setQueryData(['budget'], p); setDraft(p); },
+    onSuccess: (raw) => { const p = readPolicy(raw); client.setQueryData(['budget'], p); setDraft(p); },
   });
   const dirty = !!draft && !!policy.data && JSON.stringify(draft) !== JSON.stringify(policy.data);
   const setLimit = (i: number, patch: Partial<BudgetLimit>) => setDraft((d) => d && { ...d, limits: d.limits.map((l, k) => {

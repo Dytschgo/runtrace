@@ -1,14 +1,10 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useMemo } from 'react';
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import type { Bucket, DayStack, Heatmap as HeatmapData, Series } from '../lib/analytics';
+import type { Bucket, Series } from '../lib/analytics';
 import { fmtCompact, fmtDay, fmtInt, fmtShortDateTime } from '../lib/format';
-import { OTHER_COLOR, seriesColor } from '../lib/modelColors';
 
-export { OTHER_COLOR, seriesColor };
-import { Legend } from './legend';
-import type { StackSeries } from './legend';
-export type { StackSeries };
-
+// The area chart is the one chart still drawn with Recharts (daily bars are plain SVG in bars.tsx). Pages load this
+// file only through lazyCharts.tsx, so the library is downloaded only where an area chart is drawn.
 const axisTick = { fill: 'var(--ink-3)', fontSize: 11 };
 
 interface TipPayload { name?: string; value?: number; color?: string; payload?: Record<string, unknown> }
@@ -58,6 +54,4 @@ export function ActivityChart({ series, tz, height = 240, unit = 'prompts' }: { 
   );
 }
 
-export { Legend };
 
-export { ActivityHeatmap } from './heatmap';

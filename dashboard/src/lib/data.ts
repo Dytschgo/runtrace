@@ -199,7 +199,12 @@ export function useLiveTurns(f: Pick<Filters, 'project' | 'instance' | 'status'>
       const inHistory = new Set((all.data?.rows ?? recent.data?.rows ?? []).map((t) => t.id));
       const kept = (queryClient.getQueryData<TurnRow[]>(tailKey) ?? []).filter((t) => !inHistory.has(t.id));
       const known = new Set([...inHistory, ...kept.map((t) => t.id)]);
-      if (fresh.length >= TAIL && !fresh.some((t) => known.has(t.id))) void all.refetch();
+      // A gap can only be judged against rows already read: with the history still on its way (or the recent days
+      // empty) the newest page overlaps nothing yet, and asking for the history again would read it twice.
+      if (fresh.length >= TAIL && inHistory.size > 0 && !fresh.some((t) => known.has(t.id))) {
+        if (all.data) void all.refetch();
+        else void recent.refetch();
+      }
       const merged = new Map(kept.map((t) => [t.id, t]));
       for (const t of fresh) merged.set(t.id, t);
       return [...merged.values()];

@@ -108,7 +108,18 @@ function formatParts(d: Date, tz: string): LocalParts {
 }
 
 /** The UTC instant of local midnight on a yyyy-mm-dd date in a timezone. */
+const dayStarts = new Map<string, number>();
 export function zonedDayStart(date: string, tz: string): Date {
+  // Charts ask for the same few days thousands of times, so each day's start is worked out once per timezone.
+  const key = `${tz}|${date}`;
+  const known = dayStarts.get(key);
+  if (known !== undefined) return new Date(known);
+  if (dayStarts.size > 20_000) dayStarts.clear();
+  const start = computeDayStart(date, tz);
+  dayStarts.set(key, start.getTime());
+  return start;
+}
+function computeDayStart(date: string, tz: string): Date {
   const [y, m, d] = date.split('-').map(Number);
   const target = Date.UTC(y, m - 1, d);
   let guess = target;
