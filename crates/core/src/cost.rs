@@ -36,13 +36,19 @@ fn rate(value: &Value) -> Option<i64> {
 }
 
 fn rates(value: &Value) -> String {
-    ["input", "cache_read", "cache_write", "output"]
-        .map(|key| {
-            rate(&value[key])
-                .map(|number| number.to_string())
-                .unwrap_or_else(|| "NULL".into())
-        })
-        .join(",")
+    [
+        "input",
+        "cache_read",
+        "cache_write",
+        "long_cache_write",
+        "output",
+    ]
+    .map(|key| {
+        rate(&value[key])
+            .map(|number| number.to_string())
+            .unwrap_or_else(|| "NULL".into())
+    })
+    .join(",")
 }
 
 pub(crate) fn request_price(
@@ -158,11 +164,20 @@ pub(crate) fn ctes() -> &'static str {
         format!(
             "
     price_rows(alias,price_model,starts_us,expires_us,price_effective_from,is_local,min_long,
-           short_input,short_read,short_write,short_output,long_input,long_read,long_write,long_output)
+           short_input,short_read,short_write,short_write_1h,short_output,
+           long_input,long_read,long_write,long_write_1h,long_output)
       AS (VALUES {values}),
     prices AS (
       SELECT *,least(expires_us,lead(starts_us) OVER (PARTITION BY alias ORDER BY starts_us)) ends_us
       FROM price_rows
+    ),
+    cache_ttl_evidence AS (
+      SELECT r.instance_id,r.agent_provider,sum(e.write_1h) AS hour_tokens,
+        sum(e.write_5m)+sum(e.write_1h) AS split_tokens
+      FROM request_cost_evidence e JOIN records r ON e.turn_id=r.id AND e.payload_hash=r.payload_hash
+      WHERE e.reconciled AND e.price_version={version} AND e.write_5m+e.write_1h>0
+        AND (r.instance_id,r.agent_provider) IN (SELECT instance_id,agent_provider FROM cost_input)
+      GROUP BY r.instance_id,r.agent_provider
     ),
     price_keys AS (
       SELECT *, CASE WHEN kind='model_turn' THEN runtrace_time_us(occurred_at) END AS price_time,
@@ -174,17 +189,24 @@ pub(crate) fn ctes() -> &'static str {
     ),
     matched_prices AS (
       SELECT k.*,p.* EXCLUDE(alias,starts_us,ends_us,expires_us),
-        e.units AS request_units,e.tier AS request_tier,
+        CASE WHEN e.unknown_ttl_units IS NOT NULL OR coalesce(k.cache_write_tokens,0)=0
+          THEN e.units END AS request_units,
+        CASE WHEN e.unknown_ttl_units IS NOT NULL OR coalesce(k.cache_write_tokens,0)=0
+          THEN e.tier END AS request_tier,
+        coalesce(e.unknown_ttl_units,0) AS request_ttl_delta,
         CASE WHEN e.reconciled THEN 'reconciled' WHEN e.turn_id IS NOT NULL THEN 'unreconciled'
           ELSE 'unavailable' END AS request_reconciliation,
         coalesce(cached_input_tokens,0)::HUGEINT AS cache_reads,
         coalesce(cache_write_tokens,0)::HUGEINT AS cache_writes,
-        coalesce(reasoning_tokens,0)::HUGEINT AS thinking
+        coalesce(reasoning_tokens,0)::HUGEINT AS thinking,
+        coalesce(hour_tokens*2>=split_tokens,false) AS assume_1h,
+        coalesce(hour_tokens*100>=split_tokens*99 OR hour_tokens*100<=split_tokens,false) AS ttl_supported
       FROM price_keys k LEFT JOIN prices p
         ON k.price_key=p.alias AND k.price_time>=p.starts_us
           AND (p.ends_us IS NULL OR k.price_time<p.ends_us)
       LEFT JOIN request_cost_evidence e ON k.id=e.turn_id AND k.payload_hash=e.payload_hash
         AND e.price_version={version}
+      LEFT JOIN cache_ttl_evidence ttl USING (instance_id,agent_provider)
     ),
     billing_tokens AS (
       SELECT *,
@@ -193,33 +215,45 @@ pub(crate) fn ctes() -> &'static str {
         input_tokens::HUGEINT>=min_long AS use_long
       FROM matched_prices
     ),
+    cache_duration AS (
+      SELECT *,
+        CASE WHEN request_units IS NOT NULL THEN request_ttl_delta<>0
+          ELSE cache_writes>0 AND coalesce(
+            CASE WHEN use_long THEN long_write_1h<>long_write ELSE short_write_1h<>short_write END,
+            false) END AS infer_ttl
+      FROM billing_tokens
+    ),
     classified_costs AS (
       SELECT *,
         CASE WHEN kind<>'model_turn' THEN NULL
           WHEN is_local THEN 'local'
           WHEN price_key IS NULL THEN 'unknown_model'
-          WHEN request_units IS NOT NULL THEN 'priced'
+          WHEN request_units IS NOT NULL THEN
+            CASE WHEN infer_ttl AND NOT ttl_supported THEN 'estimated_cache_ttl' ELSE 'priced' END
           WHEN capture_source IS NOT DISTINCT FROM 'session_logs'
             OR usage_status IS DISTINCT FROM 'complete'
             OR input_tokens IS NULL OR output_tokens IS NULL
             OR least(uncached,cache_reads,cache_writes,visible_output,thinking)<0 THEN 'no_usage'
           WHEN short_input IS NULL OR (cache_writes>0 AND short_write IS NULL)
             OR (cache_reads>0 AND short_read IS NULL) THEN 'unpriced_model'
+          WHEN infer_ttl AND NOT ttl_supported THEN 'estimated_cache_ttl'
           WHEN use_long THEN 'estimated_tier'
           ELSE 'priced' END AS cost_status
-      FROM billing_tokens
+      FROM cache_duration
     ),
     cost_components AS (
       SELECT *,
-        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier','estimated_cache_ttl') THEN
           coalesce(request_units[1],uncached * CASE WHEN use_long THEN long_input ELSE short_input END) END AS units_input,
-        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier','estimated_cache_ttl') THEN
           coalesce(request_units[2],cache_reads * coalesce(CASE WHEN use_long THEN long_read ELSE short_read END,0)) END AS units_cached_input,
-        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
-          coalesce(request_units[3],cache_writes * coalesce(CASE WHEN use_long THEN long_write ELSE short_write END,0)) END AS units_cache_write,
-        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier','estimated_cache_ttl') THEN
+          coalesce(request_units[3]+CASE WHEN assume_1h THEN request_ttl_delta ELSE 0 END,
+            cache_writes * coalesce(CASE WHEN use_long AND infer_ttl AND assume_1h THEN long_write_1h
+              WHEN use_long THEN long_write WHEN infer_ttl AND assume_1h THEN short_write_1h ELSE short_write END,0)) END AS units_cache_write,
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier','estimated_cache_ttl') THEN
           coalesce(request_units[4],visible_output * CASE WHEN use_long THEN long_output ELSE short_output END) END AS units_output,
-        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier','estimated_cache_ttl') THEN
           coalesce(request_units[5],thinking * CASE WHEN use_long THEN long_output ELSE short_output END) END AS units_reasoning
       FROM classified_costs
     ),
@@ -261,9 +295,12 @@ pub(crate) fn turn_json() -> String {
     format!(
         "CASE WHEN kind='model_turn' THEN json_object({},'cost_status',cost_status,
           'price_version',{},'price_model',price_model,'price_effective_from',price_effective_from,
-          'price_tier',CASE cost_status WHEN 'priced' THEN coalesce(request_tier,'standard') WHEN 'estimated_tier' THEN 'long'
-            WHEN 'local' THEN 'local' END,
-          'price_tier_is_estimated',CASE WHEN cost_status IN ('priced','estimated_tier') THEN cost_status='estimated_tier' END,
+          'price_tier',CASE WHEN cost_status='local' THEN 'local' WHEN units_total IS NOT NULL THEN
+            coalesce(request_tier,CASE WHEN use_long THEN 'long' ELSE 'standard' END) END,
+          'price_tier_is_estimated',CASE WHEN units_total IS NOT NULL AND cost_status<>'local' THEN
+            request_units IS NULL AND coalesce(use_long,false) END,
+          'cache_write_ttl_minutes',CASE WHEN units_total IS NOT NULL AND infer_ttl THEN CASE WHEN assume_1h THEN 60 ELSE 5 END END,
+          'cache_write_ttl_is_estimated',CASE WHEN units_total IS NOT NULL AND infer_ttl THEN NOT ttl_supported END,
           'request_reconciliation',request_reconciliation,'request_pricing_used',request_units IS NOT NULL) END",
         cost_fields(false),
         literal(catalog()["version"].as_str().expect("catalog version"))
@@ -275,6 +312,7 @@ pub(crate) fn totals_json() -> String {
         "json_object({},'priced_turns',count(*) FILTER(WHERE cost_status='priced'),
           'local_turns',count(*) FILTER(WHERE cost_status='local'),
           'estimated_tier_turns',count(*) FILTER(WHERE cost_status='estimated_tier'),
+          'estimated_cache_ttl_turns',count(*) FILTER(WHERE cost_status='estimated_cache_ttl'),
           'unpriced_turns',count(*) FILTER(WHERE cost_status NOT IN ('priced','local')),
           'price_version',{})",
         cost_fields(true),
@@ -284,7 +322,7 @@ pub(crate) fn totals_json() -> String {
 
 pub(crate) fn empty_totals() -> Value {
     let mut total = json!({"cost_usd":null,"priced_turns":0,"local_turns":0,
-        "unpriced_turns":0,"estimated_tier_turns":0,"price_version":catalog()["version"]});
+        "unpriced_turns":0,"estimated_tier_turns":0,"estimated_cache_ttl_turns":0,"price_version":catalog()["version"]});
     for part in CATEGORIES {
         total[format!("cost_{part}_usd")] = Value::Null;
     }
@@ -321,6 +359,21 @@ mod tests {
         crate::time_sql::register(&db).unwrap();
         db.execute_batch(include_str!("../../../migrations/010_request_cost.sql"))
             .unwrap();
+        db.execute_batch(include_str!(
+            "../../../migrations/011_cache_write_evidence.sql"
+        ))
+        .unwrap();
+        db.execute_batch(
+            "CREATE TABLE records(id VARCHAR, payload_hash VARCHAR, instance_id VARCHAR, agent_provider VARCHAR);
+             INSERT INTO records VALUES ('evidence','rev','local','fixture');",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO request_cost_evidence(turn_id,payload_hash,price_version,file_key,requests_json,reconciled,write_5m)
+             VALUES ('evidence','rev',?,'','[]',true,100)",
+            [version()],
+        )
+        .unwrap();
         let sql = format!(
             "WITH fixture(kind,model,resolved_model,occurred_at,input_tokens,cached_input_tokens,
                cache_write_tokens,output_tokens,reasoning_tokens,usage_status,capture_source) AS (VALUES
@@ -332,18 +385,20 @@ mod tests {
               ('model_turn','qwen3:8b',NULL,'2026-11-20',NULL,NULL,NULL,NULL,NULL,'unavailable','fixture'),
               ('model_turn','grok-4.7',NULL,'2026-11-20',NULL,NULL,NULL,NULL,NULL,'unavailable','fixture'),
               ('model_turn',NULL,NULL,'2026-11-20',40000,10000,0,500,0,'complete','fixture')
-            ), cost_input AS (SELECT *,'' AS id,'' AS payload_hash FROM fixture),
+            ), cost_input AS (SELECT *,'' AS id,'' AS payload_hash,'local' AS instance_id,'fixture' AS agent_provider FROM fixture),
             {} SELECT {}::VARCHAR FROM costed",
             ctes(),
             turn_json()
         );
-        let observed: Vec<_> = db
-            .prepare(&sql)
-            .unwrap()
-            .query_map([], |r| r.get::<_, String>(0))
-            .unwrap()
-            .map(|row| serde_json::from_str::<Value>(&row.unwrap()).unwrap())
-            .collect();
+        let query = || {
+            db.prepare(&sql)
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|row| serde_json::from_str::<Value>(&row.unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let observed = query();
         let by_amount = |amount: f64| {
             observed
                 .iter()
@@ -369,6 +424,25 @@ mod tests {
                     .iter()
                     .any(|row| row["cost_status"] == status && row["cost_usd"].is_null())
             );
+        }
+        for (five, expected) in [(1, "priced"), (2, "estimated_cache_ttl")] {
+            db.execute(
+                "UPDATE request_cost_evidence SET write_5m=?,write_1h=100-?",
+                [five, five],
+            )
+            .unwrap();
+            let observed = query();
+            let sonnet = observed
+                .iter()
+                .find(|row| {
+                    row["price_model"] == "claude-sonnet-5-5"
+                        && row["price_effective_from"] == "2026-10-07"
+                })
+                .unwrap();
+            assert_eq!(sonnet["cost_cache_write_usd"], 0.04);
+            assert_eq!(sonnet["cache_write_ttl_minutes"], 60);
+            assert_eq!(sonnet["cost_status"], expected);
+            assert_eq!(sonnet["cache_write_ttl_is_estimated"], five > 1);
         }
     }
 

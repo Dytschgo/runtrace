@@ -32,6 +32,7 @@ struct Cursor {
     horizon: i64,
     windows: String,
     model: String,
+    active_task: Option<String>,
     last_total: Option<[i64; 5]>,
     created: Option<std::time::SystemTime>,
     modified: Option<std::time::SystemTime>,
@@ -48,6 +49,8 @@ struct Entry {
     session: Option<String>,
     #[serde(rename = "isSidechain", default)]
     sidechain: bool,
+    #[serde(rename = "requestId")]
+    request_id: Option<String>,
     message: Option<Message>,
 }
 
@@ -70,7 +73,7 @@ struct Message {
     usage: Option<Value>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Request {
     id: String,
     at: String,
@@ -81,6 +84,12 @@ struct Request {
     cache_write_1h: Option<i64>,
     #[serde(default)]
     native_match: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    direct_match: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    task_match: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    window_match: bool,
 }
 
 fn time(at: &str) -> Option<i64> {
@@ -106,8 +115,22 @@ fn read_codex(entry: Entry, cursor: &mut Cursor) -> Option<Request> {
         cursor.model = entry.payload.model.unwrap_or_default();
         return None;
     }
-    if entry.kind != "event_msg" || entry.payload.kind.as_deref() != Some("token_count") {
+    if entry.kind != "event_msg" {
         return None;
+    }
+    match entry.payload.kind.as_deref() {
+        Some("task_started") => {
+            cursor.active_task = entry.payload.turn_id;
+            return None;
+        }
+        Some("task_complete") => {
+            if cursor.active_task == entry.payload.turn_id {
+                cursor.active_task = None;
+            }
+            return None;
+        }
+        Some("token_count") => {}
+        _ => return None,
     }
     let info = entry.payload.info?;
     let total = codex_tokens(&info["total_token_usage"])?;
@@ -122,6 +145,9 @@ fn read_codex(entry: Entry, cursor: &mut Cursor) -> Option<Request> {
         tokens: codex_tokens(&info["last_token_usage"])?,
         cache_write_1h: None,
         native_match: false,
+        direct_match: false,
+        task_match: false,
+        window_match: false,
     })
 }
 
@@ -136,11 +162,20 @@ fn read_claude(entry: Entry, session: &str) -> Option<Request> {
     let creation = &usage["cache_creation"];
     let minutes = creation["ephemeral_5m_input_tokens"].as_i64();
     let hour = creation["ephemeral_1h_input_tokens"].as_i64();
-    let split = minutes
-        .zip(hour)
-        .filter(|&(m, h)| m >= 0 && h >= 0 && m.checked_add(h) == Some(writes));
+    let split = match (minutes, hour) {
+        (Some(m), Some(h)) if m >= 0 && h >= 0 && m.checked_add(h) == Some(writes) => Some(h),
+        (None, Some(h)) if h == writes => Some(h),
+        (Some(m), None) if m == writes => Some(0),
+        _ => None,
+    };
+    let mut id = msg.id?;
+    if let Some(request) = entry.request_id {
+        id.push(':');
+        id.push_str(&request);
+    }
+    let reasoning = &usage["output_tokens_details"];
     Some(Request {
-        id: msg.id?,
+        id,
         at: entry.timestamp?,
         model: msg.model?,
         tokens: [
@@ -151,12 +186,16 @@ fn read_claude(entry: Entry, session: &str) -> Option<Request> {
             reads,
             writes,
             usage["output_tokens"].as_i64()?,
-            usage["output_tokens_details"]["reasoning_tokens"]
+            reasoning["thinking_tokens"]
                 .as_i64()
+                .or_else(|| reasoning["reasoning_tokens"].as_i64())
                 .unwrap_or(0),
         ],
-        cache_write_1h: split.map(|(_, h)| h),
+        cache_write_1h: split,
         native_match: false,
+        direct_match: false,
+        task_match: false,
+        window_match: true,
     })
 }
 
@@ -232,6 +271,9 @@ fn read_muse(
         ],
         cache_write_1h: None,
         native_match: true,
+        direct_match: true,
+        task_match: false,
+        window_match: false,
     };
     updates.entry(position).or_default().requests.push(req);
     Some(())
@@ -243,20 +285,21 @@ fn read_codex_native(
     index: &HashMap<&str, usize>,
 ) -> Option<(usize, Request)> {
     let payload = entry.payload;
-    let position = [payload.root_turn_id.as_deref(), payload.turn_id.as_deref()]
-        .into_iter()
-        .flatten()
-        .find_map(|id| index.get(id))
-        .copied()?;
+    let direct = payload.turn_id.as_deref().and_then(|id| index.get(id));
+    let root = payload.root_turn_id.as_deref().and_then(|id| index.get(id));
+    let position = *direct.or(root)?;
     Some((
         position,
         Request {
             id: payload.response_id?,
             at: entry.timestamp?,
-            model: model.to_owned(),
+            model: payload.model.unwrap_or_else(|| model.to_owned()),
             tokens: codex_tokens(&payload.usage?)?,
             cache_write_1h: None,
             native_match: true,
+            direct_match: direct.is_some() || payload.turn_id == payload.root_turn_id,
+            task_match: false,
+            window_match: false,
         },
     ))
 }
@@ -289,29 +332,33 @@ fn reconciles(turn: &Turn, requests: &[Request]) -> bool {
     !requests.is_empty() && tokens == turn.tokens
 }
 
-fn price_requests(turn: &Turn, requests: &[Request]) -> Option<(&'static str, [i64; 5])> {
+fn price_requests(turn: &Turn, requests: &[Request]) -> Option<(&'static str, [i64; 5], i64)> {
     let mut units = [0i64; 5];
+    let mut ttl_delta = 0i64;
     let mut tiers = HashSet::new();
     for req in requests {
-        let (tier, cost) = cost::request_price(
-            if req.model.is_empty() {
-                &turn.model
-            } else {
-                &req.model
-            },
-            &req.at,
-            req.tokens,
-            req.cache_write_1h.unwrap_or(0),
-        )?;
+        let model = if req.model.is_empty() {
+            &turn.model
+        } else {
+            &req.model
+        };
+        let (tier, cost) =
+            cost::request_price(model, &req.at, req.tokens, req.cache_write_1h.unwrap_or(0))?;
+        if req.tokens[2] > 0
+            && req.cache_write_1h.is_none()
+            && let Some((_, hour)) = cost::request_price(model, &req.at, req.tokens, req.tokens[2])
+        {
+            ttl_delta = ttl_delta.checked_add(hour[2].checked_sub(cost[2])?)?;
+        }
         for (total, component) in units.iter_mut().zip(cost) {
             *total = total.checked_add(component)?;
         }
         tiers.insert(tier);
     }
     match (tiers.contains("standard"), tiers.contains("long")) {
-        (true, true) => Some(("mixed", units)),
-        (true, false) => Some(("standard", units)),
-        (false, true) => Some(("long", units)),
+        (true, true) => Some(("mixed", units, ttl_delta)),
+        (true, false) => Some(("standard", units, ttl_delta)),
+        (false, true) => Some(("long", units, ttl_delta)),
         _ => None,
     }
 }
@@ -367,7 +414,7 @@ fn scan(
     } else {
         turns.iter().map(|t| t.end).max().unwrap_or_default()
     };
-    const PARSER_VERSION: u32 = 2;
+    const PARSER_VERSION: u32 = 4;
     let reset = cursor.parser_version != PARSER_VERSION
         || cursor.observed_len > meta.len()
         || (!compressed && cursor.offset > meta.len())
@@ -413,6 +460,8 @@ fn scan(
             b"\"token_count\"",
             b"\"token_usage_record\"",
             b"\"turn_context\"",
+            b"\"task_started\"",
+            b"\"task_complete\"",
         ],
         Provider::Claude => &[b"\"assistant\""],
         Provider::Muse => &[b"\"model_completed\"", b"\"terminal\""],
@@ -470,16 +519,29 @@ fn scan(
                 Provider::Claude => read_claude(entry, session),
                 Provider::Muse => unreachable!(),
             };
-            if let Some(req) = request
+            if let Some(mut req) = request
                 && let Some(at) = time(&req.at)
             {
                 let mut matched = turns
                     .iter()
                     .enumerate()
                     .filter(|(_, turn)| turn.start <= at && at <= turn.end);
-                if let Some((index, _)) = matched.next()
-                    && matched.next().is_none()
-                {
+                let window = matched
+                    .next()
+                    .filter(|_| matched.next().is_none())
+                    .map(|(i, _)| i);
+                let task = if provider == Provider::Codex {
+                    cursor
+                        .active_task
+                        .as_deref()
+                        .and_then(|id| native_turns.get(id))
+                        .copied()
+                } else {
+                    None
+                };
+                req.task_match = task.is_some();
+                req.window_match = window.is_some() && (task.is_none() || task == window);
+                if let Some(index) = task.or(window) {
                     updates.entry(index).or_default().requests.push(req);
                     parsed += 1;
                 }
@@ -506,11 +568,15 @@ fn scan(
             continue;
         }
         let turn = &turns[index];
-        let existing: Option<String> = tx.query_row(
-            "SELECT (SELECT requests_json FROM request_cost_evidence WHERE turn_id=? AND file_key=? AND payload_hash=?)",
-            params![turn.id, file_key, turn.revision],
-            |r| r.get(0),
-        )?;
+        let existing: Option<String> = if reset {
+            None
+        } else {
+            tx.prepare_cached(
+                "SELECT (SELECT coalesce(alternative_requests_json,requests_json)
+                  FROM request_cost_evidence WHERE turn_id=? AND file_key=? AND payload_hash=?)",
+            )?
+            .query_row(params![turn.id, file_key, turn.revision], |r| r.get(0))?
+        };
         let old: Vec<Request> = existing
             .map(|v| serde_json::from_str(&v))
             .transpose()?
@@ -529,27 +595,66 @@ fn scan(
             by_id.insert(req.id.clone(), req);
         }
         let mut requests: Vec<_> = by_id.into_values().collect();
-        if requests.iter().any(|req| req.native_match) {
-            requests.retain(|req| req.native_match);
-        }
         requests.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(a.id.cmp(&b.id)));
+        let mut alternatives = None;
+        if provider == Provider::Codex {
+            // A root ID can also label child responses. Try the direct rows
+            // first, then the full native group. The two sources overlap:
+            // consider rollout tasks and the window independently.
+            let groups: [fn(&Request) -> bool; 4] = [
+                |req: &Request| req.direct_match,
+                |req: &Request| req.native_match,
+                |req: &Request| req.task_match,
+                |req: &Request| req.window_match,
+            ];
+            let mut selected = Vec::new();
+            for filter in groups {
+                let group: Vec<_> = requests.iter().filter(|req| filter(req)).cloned().collect();
+                if reconciles(turn, &group) {
+                    selected = group;
+                    break;
+                }
+                if selected.is_empty() {
+                    selected = group;
+                }
+            }
+            if requests.len() != selected.len() {
+                alternatives = Some(serde_json::to_string(&requests)?);
+            }
+            requests = selected;
+        }
         let reconciled = reconciles(turn, &requests);
         let result = reconciled
             .then(|| price_requests(turn, &requests))
             .flatten();
         let units = result
-            .map(|(_, units)| serde_json::to_string(&units))
+            .map(|(_, units, _)| serde_json::to_string(&units))
             .transpose()?;
-        tx.execute("INSERT INTO request_cost_evidence
-            SELECT ?,?,?,?,?,?,?::BIGINT[],?
+        let [write_5m, write_1h] = if reconciled {
+            requests
+                .iter()
+                .filter_map(|req| Some((req.tokens[2], req.cache_write_1h?)))
+                .fold([0, 0], |[m, h], (writes, hour)| {
+                    [m + writes - hour, h + hour]
+                })
+        } else {
+            [0, 0]
+        };
+        tx.prepare_cached("INSERT INTO request_cost_evidence
+            (turn_id,payload_hash,price_version,file_key,requests_json,tier,units,reconciled,
+             write_5m,write_1h,unknown_ttl_units,alternative_requests_json)
+            SELECT ?,?,?,?,?,?,?::BIGINT[],?,?,?,?,?
             WHERE NOT EXISTS (SELECT 1 FROM tombstones WHERE scope='record' AND source_id=?)
             ON CONFLICT(turn_id) DO UPDATE SET payload_hash=excluded.payload_hash,price_version=excluded.price_version,
               file_key=excluded.file_key,requests_json=excluded.requests_json,tier=excluded.tier,units=excluded.units,
-              reconciled=excluded.reconciled
+              reconciled=excluded.reconciled,write_5m=excluded.write_5m,write_1h=excluded.write_1h,
+              unknown_ttl_units=excluded.unknown_ttl_units,alternative_requests_json=excluded.alternative_requests_json
             WHERE request_cost_evidence.file_key=excluded.file_key OR request_cost_evidence.units IS NULL
               OR request_cost_evidence.payload_hash<>excluded.payload_hash
-              OR request_cost_evidence.price_version<>excluded.price_version",
-            params![turn.id, turn.revision, cost::version(), file_key, serde_json::to_string(&requests)?, result.map(|(tier,_)| tier), units, reconciled, turn.id])?;
+              OR request_cost_evidence.price_version<>excluded.price_version")?.execute(
+            params![turn.id, turn.revision, cost::version(), file_key, serde_json::to_string(&requests)?,
+                result.map(|(tier,_,_)| tier), units, reconciled, write_5m, write_1h,
+                result.map_or(0, |(_,_,delta)| delta), alternatives, turn.id])?;
     }
     tx.execute("INSERT INTO request_cost_cursors VALUES (?,?,?) ON CONFLICT(instance_id,file_key) DO UPDATE SET cursor_json=excluded.cursor_json",
         params![instance, file_key, serde_json::to_string(&cursor)?])?;
@@ -700,29 +805,34 @@ fn session_aliases(source: &Path) -> HashMap<(String, String), String> {
 }
 
 pub(crate) fn audit(s: &Store, turn_id: &str) -> Result<Value> {
-    let raw: Option<String> = s.conn.query_row(
-        "SELECT (SELECT requests_json FROM request_cost_evidence e
-        JOIN records r ON r.id=e.turn_id AND r.payload_hash=e.payload_hash
-        WHERE e.turn_id=? AND e.price_version=? AND e.units IS NOT NULL)",
-        params![turn_id, cost::version()],
-        |r| r.get(0),
-    )?;
-    let Some(raw) = raw else {
+    let sql = format!(
+        "WITH cost_input AS (SELECT * FROM records WHERE id=?), {}
+         SELECT requests_json,coalesce(resolved_model,model,''),assume_1h
+         FROM costed JOIN request_cost_evidence e ON id=e.turn_id AND costed.payload_hash=e.payload_hash
+         WHERE e.price_version=? AND request_units IS NOT NULL",
+        cost::ctes()
+    );
+    let mut stmt = s.conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![turn_id, cost::version()])?;
+    let Some(row) = rows.next()? else {
         return Ok(json!({"data":[]}));
     };
-    let model: String = s.conn.query_row(
-        "SELECT coalesce(resolved_model,model,'') FROM records WHERE id=?",
-        [turn_id],
-        |r| r.get(0),
-    )?;
+    let (raw, model, assume_1h): (String, String, bool) = (row.get(0)?, row.get(1)?, row.get(2)?);
     let requests: Vec<Request> = serde_json::from_str(&raw)?;
     let data: Vec<_> = requests.into_iter().filter_map(|req| {
         let model = if req.model.is_empty() { &model } else { &req.model };
-        let (tier, units) = cost::request_price(model,&req.at,req.tokens,req.cache_write_1h.unwrap_or(0))?;
         let [input, reads, writes, output, reasoning] = req.tokens;
+        let mut hour = req.cache_write_1h.unwrap_or(0);
+        let mut priced = cost::request_price(model, &req.at, req.tokens, hour)?;
+        if writes > 0 && assume_1h && req.cache_write_1h.is_none()
+            && let Some(result) = cost::request_price(model, &req.at, req.tokens, writes)
+        {
+            (hour, priced) = (writes, result);
+        }
+        let (tier, units) = priced;
         Some(json!({"at":req.at,"model":model,"input_tokens":input,"cached_input_tokens":reads,
             "cache_write_tokens":writes,"output_tokens":output,"reasoning_tokens":reasoning,
-            "cache_write_1h_tokens":req.cache_write_1h,"price_tier":tier,
+            "cache_write_1h_tokens":req.cache_write_1h,"priced_cache_write_1h_tokens":hour,"price_tier":tier,
             "cost_units":units,"cost_usd":units.into_iter().map(i128::from).sum::<i128>() as f64/1e10}))
     }).collect();
     Ok(json!({"data":data}))
@@ -754,11 +864,14 @@ mod tests {
             tokens: [input, 0, 0, 1000, 0],
             cache_write_1h: None,
             native_match: false,
+            direct_match: false,
+            task_match: false,
+            window_match: true,
         });
         assert!(reconciles(&turn, &requests));
         assert_eq!(
             price_requests(&turn, &requests),
-            Some(("mixed", [16_320_040_000, 0, 0, 250_000_000, 0]))
+            Some(("mixed", [16_320_040_000, 0, 0, 250_000_000, 0], 0))
         );
         turn.tokens[1] += 1;
         assert!(!reconciles(&turn, &requests));
@@ -771,12 +884,13 @@ mod tests {
             "message":{"id":"msg_1","model":"claude-opus-5-5","usage":{
                 "input_tokens":25,"cache_read_input_tokens":100,
                 "cache_creation_input_tokens":300,"output_tokens":10,
+                "output_tokens_details":{"thinking_tokens":7},
                 "cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":100}
             }}
         }))
         .unwrap();
         let req = read_claude(entry, SESSION).unwrap();
-        assert_eq!(req.tokens, [425, 100, 300, 10, 0]);
+        assert_eq!(req.tokens, [425, 100, 300, 10, 7]);
         assert_eq!(req.cache_write_1h, Some(100));
         assert_eq!(
             cost::request_price(&req.model, &req.at, req.tokens, 100)
@@ -864,6 +978,63 @@ mod tests {
         assert_eq!(audit(&s, id).unwrap()["data"].as_array().unwrap().len(), 2);
         s.purge("thread", "t").unwrap();
         assert_eq!(audit(&s, id).unwrap()["data"], json!([]));
+    }
+
+    #[test]
+    fn codex_task_ids_reconcile_outside_projected_window() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let c: config::Config = toml::from_str(&config::default_config(tmp.path())).unwrap();
+        let s = Store::open(&c).unwrap();
+        let file = tmp.path().join("rollout.jsonl");
+        let mut writer = File::create(&file).unwrap();
+        let total = |count| json!({"input_tokens":count,"cached_input_tokens":0,"output_tokens":2});
+        for row in [
+            json!({"type":"event_msg","timestamp":AT,
+                "payload":{"type":"task_started","turn_id":"task"}}),
+            json!({"type":"event_msg","timestamp":AT,
+                "payload":{"type":"token_count","info":{"total_token_usage":total(10),
+                    "last_token_usage":total(10)}}}),
+            json!({"type":"token_usage_record","timestamp":AT,
+                "payload":{"turn_id":"task","response_id":"extra","usage":total(20)}}),
+        ] {
+            writeln!(writer, "{row}").unwrap();
+        }
+        let turn = Turn {
+            id: "test".into(),
+            revision: "rev".into(),
+            start: time(AT).unwrap() - 2,
+            end: time(AT).unwrap() - 1,
+            model: "gpt-6.2-sol".into(),
+            tokens: [10, 0, 0, 2, 0],
+            native_turn: Some("task".into()),
+        };
+        assert_eq!(
+            scan(
+                &s,
+                "test",
+                Provider::Codex,
+                &file,
+                SESSION,
+                &[turn],
+                &mut HashSet::new()
+            )
+            .unwrap(),
+            2
+        );
+        let (reconciled, requests): (bool, String) = s
+            .conn
+            .query_row(
+                "SELECT reconciled,requests_json FROM request_cost_evidence",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(reconciled);
+        let requests: Vec<Request> = serde_json::from_str(&requests).unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].task_match);
+        assert!(!requests[0].window_match);
     }
 
     #[test]

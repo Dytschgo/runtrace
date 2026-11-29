@@ -93,6 +93,9 @@ impl Store {
             "../../../migrations/009_archive_file_cleanup.sql"
         ))?;
         conn.execute_batch(include_str!("../../../migrations/010_request_cost.sql"))?;
+        conn.execute_batch(include_str!(
+            "../../../migrations/011_cache_write_evidence.sql"
+        ))?;
         mark_migration(&conn, 10)?;
         let store = Self {
             conn,
