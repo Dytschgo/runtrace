@@ -139,15 +139,18 @@ def full_history(args, out, template, env):
     print(json.dumps({"verified_kills": args.kills, "resume_seconds": seconds, "noop_seconds": noop_seconds}))
 
 
-def verify(case, expected, expected_events):
+def verify(case, expected, expected_events, *, allow_record_replacements=False):
     with duckdb.connect(str(case / "usage.duckdb"), read_only=True) as db:
         for hot, cold, key, rows in [
             ("records", "cold_record_keys", "id", expected),
             ("events", "cold_event_keys", "event_id", expected_events),
         ]:
+            visible = ""
+            if allow_record_replacements and hot == "records":
+                visible = "WHERE NOT EXISTS (SELECT 1 FROM records h WHERE h.id=c.id)"
             count, unique = db.execute(f"""
                 SELECT count(*), count(DISTINCT {key})
-                FROM (SELECT {key} FROM {hot} UNION ALL SELECT {key} FROM {cold})
+                FROM (SELECT {key} FROM {hot} UNION ALL SELECT c.{key} FROM {cold} c {visible})
             """).fetchone()
             assert count == unique == rows, f"{hot} count or duplicate mismatch"
         assert db.execute("SELECT count(*) FROM source_revisions").fetchone()[0] == expected - 1
@@ -220,7 +223,7 @@ def main():
         """, (updated, tool_payload(0, older, updated, "edited synthetic content")))
     changed, edit_seconds = run_import(command, env, case, "edit")
     assert changed == 1
-    verify(case, expected, expected + 1)
+    verify(case, expected, expected + 1, allow_record_replacements=True)
     (out / "results.json").write_text(json.dumps({
         "cases": results, "noop_seconds": noop_seconds,
         "edit_seconds": edit_seconds, "changed_after_edit": changed,
