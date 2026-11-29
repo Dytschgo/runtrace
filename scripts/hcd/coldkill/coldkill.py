@@ -16,7 +16,8 @@ import tempfile
 import time
 
 
-ROOT = Path("D:/Scratch/Runtrace/hcd-coldkill")
+SCRATCH = Path("D:/Scratch/Runtrace")
+ROOT = SCRATCH / "hcd-coldkill"
 NOW = "2026-11-29T12:00:00Z"
 TIMEOUT = 60
 POLL_SECONDS = 0.0005
@@ -433,6 +434,7 @@ def load_results(run):
 
 
 def main():
+    global ROOT
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", required=True, help="Run name inside the task scratch directory")
     parser.add_argument("--exe", type=Path)
@@ -442,6 +444,9 @@ def main():
     parser.add_argument("--minutes", type=float, help="Optional wall time limit per invocation after calibration")
     parser.add_argument("--score-only", action="store_true")
     args = parser.parse_args()
+    temp = Path(os.environ.get("TEMP", ".")).absolute()
+    if temp.name == "tmp" and temp.parent.parent == SCRATCH:
+        ROOT = temp.parent
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}", args.run):
         parser.error("Run name must contain only ASCII letters, digits, underscores and hyphens")
     run = checked_path(ROOT / "runs" / args.run)
@@ -453,7 +458,7 @@ def main():
     if not args.exe or not args.snapshot or (args.minutes is not None and args.minutes <= 0):
         parser.error("Expected --exe and --snapshot, and a positive --minutes if specified")
     if Path(os.environ.get("TEMP", ".")).resolve() != (ROOT / "tmp").resolve():
-        parser.error("Dot-source scripts/scratch-env.ps1 -Task hcd-coldkill first")
+        parser.error("Dot-source scripts/scratch-env.ps1 with your task name first")
     run.mkdir(parents=True, exist_ok=True)
     with checked_path(run / "runner.lock").open("a+b") as lock:
         lock.seek(0)

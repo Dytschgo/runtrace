@@ -7,6 +7,17 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use duckdb::{Connection, params};
 use serde_json::{Value, json};
+use std::sync::RwLockReadGuard;
+
+#[path = "cold_files.rs"]
+mod files;
+
+#[cfg(test)]
+#[path = "cold_crash_tests.rs"]
+mod crash_tests;
+pub(crate) use files::{
+    ArchiveFiles, Publication, archive_directory, recover_archive, recover_files,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Table {
@@ -77,14 +88,18 @@ fn raw_segments(files: &[(i64, String)]) -> Result<String> {
 
 fn absolute_segment_path(path: &std::path::Path) -> Result<String> {
     let absolute = std::fs::canonicalize(path)?;
+    Ok(manifest_path(&absolute))
+}
+
+fn manifest_path(absolute: &std::path::Path) -> String {
     let text = absolute.to_string_lossy();
-    Ok(if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
         format!("//{}", unc.replace('\\', "/"))
     } else {
         text.strip_prefix(r"\\?\")
             .unwrap_or(&text)
             .replace('\\', "/")
-    })
+    }
 }
 
 /// Upgrade unpublished relative manifests only when an existing file's checksum
@@ -143,7 +158,7 @@ pub fn make_backup_self_contained(
         [], |row| row.get(0),
     )?;
     if !has_manifest {
-        conn.execute_batch("CHECKPOINT")?;
+        conn.execute_batch("DROP TABLE IF EXISTS archive_file_cleanup; CHECKPOINT")?;
         drop(conn);
         finish_backup_database(&database, &directory)?;
         return Ok(Vec::new());
@@ -182,7 +197,8 @@ pub fn make_backup_self_contained(
             params![path, generation],
         )?;
     }
-    conn.execute_batch("COMMIT; CHECKPOINT")?;
+    // A database copy has no ownership of the installation's pending files.
+    conn.execute_batch("DROP TABLE IF EXISTS archive_file_cleanup; COMMIT; CHECKPOINT")?;
     drop(conn);
     finish_backup_database(&database, &directory)?;
     Ok(source_paths)
@@ -283,6 +299,7 @@ pub(crate) fn source(conn: &Connection, name: &str, content_days: i64) -> Result
 
 pub struct ReadSnapshot<'a> {
     conn: &'a Connection,
+    _files: RwLockReadGuard<'a, ()>,
 }
 impl Drop for ReadSnapshot<'_> {
     fn drop(&mut self) {
@@ -292,8 +309,12 @@ impl Drop for ReadSnapshot<'_> {
 /// Begin before reading the manifest so hot deletion and cold publication are
 /// observed in the same MVCC snapshot. Temporary views roll back on guard drop.
 pub fn read_snapshot(s: &Store) -> Result<ReadSnapshot<'_>> {
+    let files = s.archive_files.read()?;
     s.conn.execute_batch("BEGIN")?;
-    let guard = ReadSnapshot { conn: &s.conn };
+    let guard = ReadSnapshot {
+        conn: &s.conn,
+        _files: files,
+    };
     install_views(s)?;
     Ok(guard)
 }
@@ -345,8 +366,9 @@ fn compact_selected(
     selection: Selection<'_>,
     mut hook: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
-    let archive_directory = std::path::absolute(&c.storage.archive_path)?;
-    std::fs::create_dir_all(&archive_directory)?;
+    let _writer = s.archive_files.write()?;
+    let archive_directory = archive_directory(c, true)?.context("Archive directory missing")?;
+    recover_files(c, s, &archive_directory)?;
     crate::storage::retain_content(&s.conn, c.storage.content_retention_days)?;
     let cutoff = match selection {
         Selection::Age(at) => Some(at),
@@ -404,16 +426,16 @@ fn compact_selected(
             let first = rows[start].0;
             let end = rows[at - 1].0 + 1;
             let predicate = format!("rowid>={first} AND rowid<{end} AND {eligible}");
-            let final_path = archive_directory.join(format!(
-                "cold-{}-{}.parquet",
-                spec.name,
-                uuid::Uuid::now_v7()
-            ));
-            let temporary = final_path.with_extension("parquet.tmp");
-            let file = temporary.to_string_lossy().replace('\\', "/");
-            s.conn
-                .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
+            let publication = Publication::begin(
+                &s.conn,
+                &archive_directory,
+                format!("cold-{}-{}.parquet", spec.name, uuid::Uuid::now_v7()),
+            )?;
+            let file = manifest_path(&publication.temporary);
             let result = (|| {
+                hook("after_intent")?;
+                s.conn
+                    .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
                 // Membership filters can change scan order. Sort this bounded
                 // slice to match the exact verifier's physical-row sequence.
                 s.conn.execute_batch(&format!("COPY (SELECT * FROM main.{} WHERE {predicate} ORDER BY rowid) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {}, ROW_GROUP_SIZE 2048)",ident(spec.name),literal(&file),c.storage.zstd_level))?;
@@ -445,11 +467,12 @@ fn compact_selected(
                     "Cold restore differs from Parquet"
                 );
                 s.conn.execute_batch("DROP TABLE cold_restore_probe")?;
-                std::fs::rename(&temporary, &final_path)?;
+                publication.publish()?;
                 hook("after_rename")?;
-                let path = absolute_segment_path(&final_path)?;
-                let digest = crate::compression::checksum(&final_path)?;
+                let path = publication.path.clone();
+                let digest = crate::compression::checksum(&publication.final_path)?;
                 s.conn.execute("INSERT INTO cold_segments SELECT coalesce(max(generation),0)+1,?,?,?,?,? FROM cold_segments",params![spec.name,path,count,digest,now()])?;
+                hook("after_manifest_insert")?;
                 let generation: i64 =
                     s.conn
                         .query_row("SELECT max(generation) FROM cold_segments", [], |r| {
@@ -466,6 +489,7 @@ fn compact_selected(
                         .join(",");
                     s.conn.execute_batch(&format!("INSERT INTO {} SELECT {keys},{generation} FROM read_parquet({}) ON CONFLICT({keys}) DO UPDATE SET generation=excluded.generation",index(spec),literal(&path)))?;
                 }
+                publication.complete(&s.conn)?;
                 hook("before_commit")?;
                 Ok::<_, anyhow::Error>(count)
             })();
@@ -479,68 +503,20 @@ fn compact_selected(
                     moved += count;
                     segments += 1;
                 }
-                Err(error) => {
-                    // COMMIT can fail after the engine has already ended the
-                    // transaction. Establish a fresh snapshot before deciding
-                    // whether its files are still unregistered.
-                    let rollback = s.conn.execute_batch("ROLLBACK");
-                    if let Err(cleanup) = remove_uncommitted_files(
-                        &s.conn,
-                        &[temporary.as_path(), final_path.as_path()],
-                    ) {
-                        return Err(error.context(format!(
-                            "Publication file cleanup deferred: {cleanup:#}; initial rollback: {}",
-                            rollback
-                                .err()
-                                .map_or_else(|| "confirmed".into(), |e| e.to_string())
-                        )));
-                    }
-                    return Err(error);
-                }
+                Err(error) => return Err(publication.rollback(c, s, &archive_directory, error)),
             }
         }
+    }
+    if let Selection::Age(_) = selection {
+        files::retire_superseded(c, s, &archive_directory, &mut hook)?;
     }
     Ok(
         json!({"moved_rows":moved,"segments":segments,"cutoff_epoch_us":cutoff,"copy_verified":true,"restore_verified":true}),
     )
 }
 
-/// After a rollback attempt, establish and close an independent read snapshot.
-/// If the prior transaction is still active, BEGIN fails and files are retained.
-/// Validate every candidate before removing any; a committed path is never an
-/// orphan, including when COMMIT reports an error after making data durable.
-fn remove_uncommitted_files(conn: &Connection, paths: &[&std::path::Path]) -> Result<()> {
-    conn.execute_batch("BEGIN")
-        .context("Cannot establish an independent publication snapshot")?;
-    let removable = (|| {
-        let mut removable = Vec::new();
-        for path in paths {
-            if !path.try_exists()? {
-                continue;
-            }
-            let absolute = absolute_segment_path(path)?;
-            let registered: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cold_segments WHERE path=?)",
-                [absolute],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !registered,
-                "A publication file is registered; retaining files"
-            );
-            removable.push(*path);
-        }
-        Ok::<_, anyhow::Error>(removable)
-    })();
-    conn.execute_batch("ROLLBACK")
-        .context("Cannot close the independent publication snapshot; retaining files")?;
-    for path in removable? {
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
 pub fn verify(s: &Store) -> Result<Value> {
+    let _files = s.archive_files.read()?;
     let entries: Vec<(String, i64, String)> = s
         .conn
         .prepare("SELECT path,row_count,sha256 FROM cold_segments ORDER BY generation")?
@@ -785,20 +761,29 @@ mod tests {
             .unwrap();
         let committed = std::path::Path::new(&path);
         let checksum = crate::compression::checksum(committed).unwrap();
-        let pending = tmp.path().join("pending.parquet.tmp");
-        std::fs::write(&pending, b"Retain until all ownership checks pass").unwrap();
-        assert!(remove_uncommitted_files(&s.conn, &[pending.as_path(), committed]).is_err());
-        assert_eq!(
-            std::fs::read(&pending).unwrap(),
-            b"Retain until all ownership checks pass"
-        );
+        let directory = archive_directory(&c, false).unwrap().unwrap();
+        let unknown = directory.join(format!("cold-records-{}.parquet.tmp", uuid::Uuid::now_v7()));
+        std::fs::write(&unknown, b"Ownership is unknown").unwrap();
+        let attempt = Publication::begin(
+            &s.conn,
+            &directory,
+            format!("cold-records-{}.parquet", uuid::Uuid::now_v7()),
+        )
+        .unwrap();
+        std::fs::write(&attempt.temporary, b"Owned partial file").unwrap();
+        s.conn
+            .execute("INSERT INTO archive_file_cleanup(path) VALUES (?)", [&path])
+            .unwrap();
+        s.conn.execute_batch("BEGIN").unwrap();
+        assert!(recover_files(&c, &s, &directory).is_err());
+        assert!(attempt.temporary.is_file());
+        // A failed independent BEGIN leaves the caller's transaction active.
+        s.conn.execute_batch("ROLLBACK").unwrap();
+        recover_files(&c, &s, &directory).unwrap();
+        assert!(!attempt.temporary.exists());
+        assert_eq!(std::fs::read(unknown).unwrap(), b"Ownership is unknown");
         assert_eq!(crate::compression::checksum(committed).unwrap(), checksum);
         assert_eq!(verify(&s).unwrap()["verified_cold_segments"], 2);
-        s.conn.execute_batch("BEGIN").unwrap();
-        assert!(remove_uncommitted_files(&s.conn, &[pending.as_path()]).is_err());
-        assert!(pending.is_file());
-        // A failed independent BEGIN must not end the caller's transaction.
-        s.conn.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]
@@ -855,17 +840,19 @@ mod tests {
             let before_files = files();
             let before = crate::analytics::query(&s, "tool-calls", &Default::default()).unwrap();
             let wal = std::path::PathBuf::from(format!("{}.wal", c.storage.duckdb_path));
-            if fail_at == "commit_wal" {
-                s.conn.execute_batch("CHECKPOINT").unwrap();
-                assert!(!wal.exists());
-            }
             let error = compact_with_hook(&c, &s, |stage| {
                 if stage == fail_at {
                     anyhow::bail!("Neutral publication failure");
                 }
-                if fail_at == "commit_wal" && stage == "before_commit" {
-                    // Fail the engine's real WAL creation, not the hook.
-                    std::fs::create_dir(&wal)?;
+                if fail_at == "commit_wal" {
+                    if stage == "after_intent" {
+                        s.conn.execute_batch("CHECKPOINT")?;
+                        assert!(!wal.exists());
+                    }
+                    if stage == "before_commit" {
+                        // Fail the engine's real WAL creation, leaving the intent durable.
+                        std::fs::create_dir(&wal)?;
+                    }
                 }
                 Ok(())
             })
@@ -883,7 +870,6 @@ mod tests {
                 for (name, digest) in &before_files {
                     assert_eq!(after_files.get(name), Some(digest));
                 }
-                assert!(format!("{error:#}").contains("registered"), "{error:#}");
             } else {
                 assert_eq!(
                     files(),
