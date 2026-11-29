@@ -139,21 +139,33 @@ impl History {
         now: DateTime<Utc>,
         reported: &[(i64, f64)],
     ) -> Result<()> {
-        let forecast = (|| {
-            let kind = row["window"].as_str()?;
-            let reset = parse_time(row["reset_at"].as_str()?)?.timestamp_millis();
-            let used = row["used_percentage"].as_f64()?;
-            let sampled = sampled_at?;
-            if !used.is_finite() || used < 0.0 || sampled > now {
-                return None;
-            }
-            let mut projection = self.project(provider, kind, reset, now.timestamp_millis())?;
-            projection.exclude_reported_pace(reported);
-            (!projection.prefix.is_empty() && projection.current >= used.min(100.0))
-                .then(|| projection.summary())
-        })();
+        let forecast = self
+            .for_reading(row, provider, sampled_at, now, reported)
+            .map(|projection| projection.summary());
         row["forecast"] = serde_json::to_value(forecast)?;
         Ok(())
+    }
+
+    pub(crate) fn for_reading(
+        &self,
+        row: &Value,
+        provider: &str,
+        sampled_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        reported: &[(i64, f64)],
+    ) -> Option<Projection<'_>> {
+        let kind = row["window"].as_str()?;
+        let reset = parse_time(row["reset_at"].as_str()?)?.timestamp_millis();
+        let used = row["used_percentage"].as_f64()?;
+        if !used.is_finite() || used < 0.0 || sampled_at? > now {
+            return None;
+        }
+        let mut projection = self.project(provider, kind, reset, now.timestamp_millis())?;
+        if projection.prefix.is_empty() || projection.current < used.min(100.0) {
+            return None;
+        }
+        projection.exclude_reported_pace(reported);
+        Some(projection)
     }
 
     pub fn insert(
@@ -318,6 +330,24 @@ pub struct Forecast {
 }
 
 impl Projection<'_> {
+    /// A smoothed rate can hide a burst that fits between observations.
+    /// Measure recent jumps after removing local charges verified by time.
+    pub(crate) fn unattributed_burst(&self, horizon_ms: i64, reported: &[(i64, f64)]) -> f64 {
+        let from = self.now - horizon_ms;
+        let start = self.prefix.partition_point(|reading| reading.at < from);
+        let mut reports = reported.iter().peekable();
+        let mut largest: f64 = 0.0;
+        for pair in self.prefix[start..].windows(2) {
+            while reports.next_if(|(at, _)| *at <= pair[0].at).is_some() {}
+            let mut covered = 0.0;
+            while let Some((_, amount)) = reports.next_if(|(at, _)| *at < pair[1].at) {
+                covered += amount;
+            }
+            largest = largest.max(pair[1].used - pair[0].used - covered);
+        }
+        largest
+    }
+
     fn exclude_reported_pace(&mut self, reported: &[(i64, f64)]) {
         let (Some(first), Some(last)) = (self.prefix.first(), self.prefix.last()) else {
             return;
@@ -372,7 +402,7 @@ impl Projection<'_> {
         (self.current + self.expected_increase(horizon, &prior)).min(100.0)
     }
 
-    fn point(&self, target: i64) -> Point {
+    pub(crate) fn point(&self, target: i64) -> Point {
         let at = target.min(self.reset);
         let horizon = at - self.now;
         let prior = self.prior_increments(horizon);
@@ -471,6 +501,27 @@ mod tests {
         assert_eq!(before, 56.0);
         assert_eq!(forecast.used_at(reset), 44.0);
         assert_eq!(forecast.used_at(now), 40.0);
+    }
+
+    #[test]
+    fn budget_burst_ignores_settled_charges_and_outdated_observations() {
+        let mut history = History::default();
+        let now = 30 * MINUTE_MS;
+        let reset = now + HOUR_MS;
+        let recent = now - 2 * MINUTE_MS;
+        insert(
+            &mut history,
+            reset,
+            &[(0, 20.0), (recent, 80.0), (now, 90.0)],
+        );
+        let forecast = history.project("neutral", "five_hour", reset, now).unwrap();
+        assert_eq!(
+            forecast.unattributed_burst(
+                5 * MINUTE_MS,
+                &[(recent - 1, 15.0), (recent + 1, 8.0), (now + 1, 9.0)],
+            ),
+            2.0
+        );
     }
 
     #[test]
