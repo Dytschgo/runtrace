@@ -3,6 +3,7 @@ pub mod archive;
 pub mod cold;
 pub mod compression;
 pub mod config;
+mod cost;
 pub mod fixture;
 pub mod importer;
 pub mod legacy;
