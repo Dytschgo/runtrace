@@ -92,7 +92,7 @@ What happens (dashboard/tests/global-setup.ts):
 
 1. A fresh directory is made under the system temp folder, outside the repository, with a config for port 4398, `collect_on_serve = false`, this checkout's `dashboard/dist`, and a DuckDB file in that directory. The source path points at nothing, so no real T3 database is ever read.
 2. `t3ui fixture --now <instant>` fills the empty database. The command is hidden and refuses a database that already holds rows. Every record is placed relative to `--now` and nothing is random, so one instant always gives the same records. crates/core/src/fixture.rs describes the layout: session-log hours only before day 88, a 15-day stretch with no records, provider turns from five providers and eleven models (plus turns that name no model), delegation trees, tool calls with redacted placeholder secrets, and Codex and Claude quota with resets past and future and limits hit.
-3. `t3ui serve` starts with `T3UI_NOW` set to the same instant, so quota queries compare resets with that instant instead of the wall clock. The setup waits for `/health/ready` and checks the PID it answers with is the process it started.
+3. `runtrace serve` starts with `RUNTRACE_TEST_FIXTURES=1` and `RUNTRACE_NOW` set to the same instant, so quota queries compare resets with the fixture clock. The setup waits for `/health/ready` and checks the PID it answers with is the process it started.
 4. Each browser context gets the same instant on its clock (`context.clock.install`, in tests/fixture.ts). Time runs on from there, so timers and React Query keep working, and the dashboard's own time zone stays Europe/Zurich.
 5. When the run ends, exactly that service process is stopped by its PID and the directory is removed. Set `RUNTRACE_KEEP_FIXTURE=1` to keep it for a look.
 
@@ -110,7 +110,18 @@ Tests that need a moment of the fixture name it through `FIXTURE` and `day(n, hh
 
 The frame-rate check (tests/frames.spec.ts) is its own Playwright project. It runs alone after the other tests, with the real browser clock, because a frame rate measured beside parallel browsers measures the machine. If another test fails it is not run; run it by itself with `npx playwright test --project=frame-rate --no-deps`.
 
-`T3UI_NOW` is for tests only. Unset, the service uses the system clock exactly as before.
+`RUNTRACE_NOW` and its legacy alias `T3UI_NOW` require the explicit fixture opt-in. The same opt-in is required by `RUNTRACE_REQUEST_USAGE_ROOT`, which sends fixture imports to an isolated agent-log directory. Set these on the test process only. When running the workspace importer tests, pass `RUNTRACE_TEST_FIXTURES=1` and an empty scratch directory for `RUNTRACE_REQUEST_USAGE_ROOT`. The soak runner prepares its own empty agent-log directory.
+
+The dashboard tooling reads these environment variables.
+
+| Variable | Purpose |
+| --- | --- |
+| `RUNTRACE_API` | Backend URL for Vite's development proxy. |
+| `RUNTRACE_EXE` or `RUNTRACE_T3UI` | Executable to use for the Playwright fixture. |
+| `RUNTRACE_BASE_URL` | Use an existing test service instead of starting a fixture. |
+| `RUNTRACE_FIXTURE_PORT`, `RUNTRACE_FIXTURE_NOW` | Fixture listener port and clock. |
+| `RUNTRACE_KEEP_FIXTURE`, `RUNTRACE_TEST_OUTPUT` | Retain the fixture directory and select Playwright's output folder, respectively. |
+| `RUNTRACE_UI_PREVIEW` | Optional preview target used by the route-state browser test. |
 
 ## State machines
 
