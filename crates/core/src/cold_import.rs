@@ -2,7 +2,7 @@
 use super::{Publication, TABLES, segment_name};
 use crate::{
     privacy::hash,
-    storage::{Incoming, RECORD_COLUMNS, RecordValues, content_digest, id, now},
+    storage::{Incoming, RECORD_COLUMNS, RecordValues, Store, content_digest, id, now},
 };
 use anyhow::{Result, bail, ensure};
 use duckdb::{
@@ -34,6 +34,8 @@ use std::{
 
 const ROW_GROUP_ROWS: usize = 2048;
 const RESERVATION_BATCHES: usize = 32;
+const COMMIT_BATCHES: usize = 4;
+const COMMIT_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct PreparedRecord {
     pub row: Incoming,
@@ -63,11 +65,16 @@ impl PreparedRecord {
     }
 }
 
-pub(crate) struct ImportParquet {
+pub(crate) struct ImportParquet<'a> {
+    conn: &'a Connection,
     records: SchemaRef,
     events: SchemaRef,
     lowercase: RefCell<HashMap<char, char>>,
     reservations: VecDeque<[Publication; 2]>,
+    pending: Option<duckdb::Transaction<'a>>,
+    pending_batches: usize,
+    pending_payload_bytes: usize,
+    pub(crate) group_commits: bool,
 }
 
 pub(super) struct PreparedParquet {
@@ -77,12 +84,13 @@ pub(super) struct PreparedParquet {
     events_schema: SchemaRef,
 }
 
-impl ImportParquet {
-    pub fn open(conn: &Connection) -> Result<Self> {
+impl<'a> ImportParquet<'a> {
+    pub fn open(conn: &'a Connection) -> Result<Self> {
         fn schema(conn: &Connection, sql: &str) -> Result<SchemaRef> {
             Ok(conn.prepare(sql)?.stream_arrow([])?.get_schema())
         }
         Ok(Self {
+            conn,
             records: schema(
                 conn,
                 &format!("SELECT {RECORD_COLUMNS} FROM records LIMIT 0"),
@@ -90,19 +98,73 @@ impl ImportParquet {
             events: schema(conn, "SELECT * FROM events LIMIT 0")?,
             lowercase: Default::default(),
             reservations: VecDeque::new(),
+            pending: None,
+            pending_batches: 0,
+            pending_payload_bytes: 0,
+            group_commits: false,
         })
+    }
+
+    pub(crate) fn flush(&mut self, store: &Store) -> Result<()> {
+        if let Some(transaction) = self.pending.take() {
+            let started = Instant::now();
+            store.commit_read_model(transaction)?;
+            tracing::trace!(
+                target: "runtrace_import_profile",
+                operation = "initial_commit_group",
+                batches = self.pending_batches,
+                elapsed_us = started.elapsed().as_micros() as u64,
+            );
+            self.pending_batches = 0;
+            self.pending_payload_bytes = 0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard_pending(&mut self) -> bool {
+        let pending = self.pending.take().is_some() || self.pending_batches != 0;
+        self.pending_batches = 0;
+        self.pending_payload_bytes = 0;
+        pending
+    }
+
+    pub(super) fn flush_for_batch(&mut self, store: &Store, payload_bytes: usize) -> Result<()> {
+        if self.pending_payload_bytes.saturating_add(payload_bytes) > COMMIT_PAYLOAD_BYTES {
+            self.flush(store)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_batch(&mut self) -> Result<()> {
+        if self.pending.is_none() {
+            self.pending = Some(self.conn.unchecked_transaction()?);
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_batch(&mut self, store: &Store, payload_bytes: usize) -> Result<()> {
+        self.pending_batches += 1;
+        self.pending_payload_bytes = self.pending_payload_bytes.saturating_add(payload_bytes);
+        if self.pending_batches >= COMMIT_BATCHES
+            || self.pending_payload_bytes >= COMMIT_PAYLOAD_BYTES
+        {
+            self.flush(store)?;
+        }
+        Ok(())
     }
 
     pub(super) fn reserve(
         &mut self,
-        conn: &Connection,
+        store: &Store,
         directory: &Path,
         offline_stream: bool,
     ) -> Result<[Publication; 2]> {
         if self.reservations.is_empty() {
+            // Reservations must survive a failed or interrupted publication.
+            self.flush(store)?;
             // File names are cheap to hold. Durably reserve a window at once
             // so each data batch needs only its publication commit.
-            let intent = conn.unchecked_transaction()?;
+            let intent = store.conn.unchecked_transaction()?;
             let count = if offline_stream {
                 RESERVATION_BATCHES
             } else {
@@ -130,7 +192,7 @@ impl ImportParquet {
             .expect("reserved import paths"))
     }
 
-    pub(super) fn invalidate_reservations(&mut self) {
+    pub(crate) fn invalidate_reservations(&mut self) {
         self.reservations.clear();
     }
 
@@ -269,7 +331,7 @@ impl PreparedParquet {
 
 pub(super) fn write_hot(
     conn: &Connection,
-    parquet: &ImportParquet,
+    parquet: &ImportParquet<'_>,
     instance: &str,
     rows: &[PreparedRecord],
 ) -> Result<()> {

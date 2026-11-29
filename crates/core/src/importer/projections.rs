@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Row, params_from_iter};
 use std::{
-    collections::HashMap,
     sync::mpsc::sync_channel,
     time::{Duration, Instant},
 };
@@ -88,25 +87,24 @@ impl Projection<'_> {
                                 .into_iter()
                                 .chain(ids.map(Some))
                                 .chain(std::iter::repeat_n(None, RANGE_ROWS - range.len()));
-                            let tids: HashMap<_, _> =
-                                range.iter().map(|&(tid, id)| (id, tid)).collect();
-                            let mut result = HashMap::with_capacity(range.len());
+                            let mut ordered = [const { None }; RANGE_ROWS];
                             let mut rows = stmt.query(params_from_iter(args))?;
                             while let Some(row) = rows.next()? {
                                 let id = row.get::<_, i64>(rowid_column)?;
+                                let index = range
+                                    .iter()
+                                    .position(|&(_, wanted)| wanted == id)
+                                    .context("Unexpected SQLite row outside planned range")?;
                                 let mapped = profile.then(Instant::now);
-                                result.insert(id, map(tids[&id], row)?);
+                                ordered[index] = Some(map(range[index].0, row)?);
                                 if let Some(mapped) = mapped {
                                     normalize += mapped.elapsed();
                                 }
                             }
-                            let ordered = range
-                                .iter()
-                                .map(|(_, id)| {
-                                    result
-                                        .remove(id)
-                                        .context("Missing SQLite row in pinned source")
-                                })
+                            let ordered = ordered
+                                .into_iter()
+                                .take(range.len())
+                                .map(|row| row.context("Missing SQLite row in pinned source"))
                                 .collect::<Result<Vec<_>>>()?;
                             count += ordered.len();
                             let sending = profile.then(Instant::now);
