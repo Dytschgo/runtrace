@@ -1,4 +1,4 @@
-"""Qualify two native warnings and restart deduplication on neutral quota data.
+"""Qualify a native forecast warning and restart deduplication on neutral quota data.
 
 --native actually displays Windows notifications. No installed database is opened.
 """
@@ -58,7 +58,8 @@ with tempfile.TemporaryDirectory(prefix='runtrace-notify-') as directory:
         finally:
             if conn: dll.duckdb_disconnect(ctypes.byref(conn))
             dll.duckdb_close(ctypes.byref(db))
-    seed(80)
+    seed(90, -31 * 60)
+    seed(98)
     settings.write_text(config.replace('notifications = true', 'notifications = false'))
     disabled = command(['quota-notify'])
     assert disabled['state'] == 'disabled' and disabled['shown'] == 0
@@ -69,10 +70,7 @@ with tempfile.TemporaryDirectory(prefix='runtrace-notify-') as directory:
         assert first['shown'] == 1 and first['failed'] == 0, first
         repeated = command(['quota-notify'])
         assert repeated['shown'] == 0 and repeated['failed'] == 0, repeated
-        seed(95, 1)
-        second = command(['quota-notify'])
-        assert second['shown'] == 1 and second['failed'] == 0, second
         restarted = command(['quota-notify'])
         assert restarted['shown'] == 0 and restarted['failed'] == 0, restarted
-        result.update({'windows_display_acknowledgements': 2, 'thresholds': [20, 5], 'separate_process_restart_deduplication': True})
+        result.update({'windows_display_acknowledgements': 1, 'separate_process_restart_deduplication': True})
     print(json.dumps(result), flush=True)

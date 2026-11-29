@@ -74,13 +74,19 @@ The observer reads only paired sleep/wake timestamps from Windows Power-Troubles
 
 ## Windows warnings
 
-`[quota] notifications = true` is the default. Set it to `false` to disable native warnings independently of quota checks. After quota collection, each fresh, unexpired window warns once at **20% remaining** and once at **5%**. Readings over 20 minutes old are not used for new warnings. `runtrace quota-notify` checks the latest stored readings without collecting source data. `quota/notifications` reports enabled/disabled/unsupported state, display failures and the last check time.
+`[quota] notifications = true` is the default. Set it to `false` to disable native warnings independently of quota checks. A window can display one **“At this pace you will hit the limit at HH:MM”** warning in local time. A recent reading and sustained observed growth must support a crossing within two hours and before reset. Readings over 20 minutes old cannot trigger a warning. `runtrace quota-notify` checks the latest stored readings. `quota/notifications` reports delivery state, display failures and the last check time.
 
-Claims are stored in DuckDB before calling Windows, keyed by provider, window, normalized reset instant and threshold. Restarting cannot repeat the claim. This is at-most-once delivery: a crash between claim and display can lose a warning. Failed or unconfirmed claims remain visible while that window is current and are not retried, preserving the no-repeat rule. Windows policy can suppress notifications; Runtrace reports missing display confirmation rather than claiming success. Platforms other than Windows report unsupported.
+Runtrace stores the claim in DuckDB before calling Windows, keyed by provider, window kind and normalized reset instant. The previous 20% and 5% claims also suppress delivery for their windows after an upgrade. A crash between claiming and displaying can lose a warning. Runtrace reports failed or unconfirmed claims during subsequent eligible checks and does not retry them. Platforms other than Windows report unsupported.
 
 The helper uses Windows Forms `NotifyIcon` and waits for `BalloonTipShown`, then keeps the icon alive briefly. Reference: [Microsoft NotifyIcon documentation](https://learn.microsoft.com/en-us/dotnet/api/system.windows.forms.notifyicon).
 
-`python scripts/verify_quota_notifications.py --exe target/debug/runtrace.exe --native` passed with neutral data in a fresh temporary database: **two Windows display acknowledgements**, thresholds **20 and 5**, config-off and separate-process restart deduplication. The test never opens the installed database. Core regressions also cover exact boundaries, new reset windows, stale/expired/invalid readings and failed delivery. `--native` deliberately displays the two test notifications; omit it to check config-off only.
+`python scripts/verify_quota_notifications.py --exe target/debug/runtrace.exe --native` checks display acknowledgment, config-off and separate-process restart deduplication in a temporary database. Omit `--native` to check config-off without displaying a test notification. The core tests cover stale, expired and invalid readings, a new reset, delivery failure and deduplication after reopening the database.
+
+## Server forecast
+
+Both quota endpoints and their MCP tools expose a `forecast` object on each numeric, active window with sufficient inputs. Each point estimates used percentage at one hour, three hours or reset, with the time and a heuristic low/high range. The object also gives the projected limit time in UTC, the warning support flag, the method, and the number and span of readings. The [dashboard contract](dashboard-contract.md#quota-forecast) defines the fields.
+
+The model combines damped growth over the past hour with a weighted median from comparable completed windows of the same provider, kind and duration. It uses at most 32 completed windows from the previous 28 days. Near a limit, sustained growth can raise the projection and support a warning. Each projection starts at the observed peak, stops at reset, and is capped at 100% used. Capture gaps and abrupt workload changes can reduce accuracy. The [quota replay](../scripts/hcd/quota/README.md) measures forecasts and alert dispatch against frozen exports.
 
 ## Projection check — 2026-11-17
 

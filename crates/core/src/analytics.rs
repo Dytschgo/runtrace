@@ -134,7 +134,8 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         &f.status,
     ];
     // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
-    let now = crate::storage::now_sql();
+    let clock = crate::storage::clock();
+    let now = clock.timestamp_micros();
     let rows=match name{
  // Session-log hours are not provider turns, so they are never counted as records here.
  "overview"=>s.rows(&format!("SELECT json_object('kind',kind,'count',count(*))::VARCHAR FROM records WHERE {filter} AND NOT (kind='model_turn' AND capture_source IS NOT DISTINCT FROM 'session_logs') GROUP BY kind ORDER BY kind"),&args)?,
@@ -180,12 +181,12 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     return Ok(result);
  },
  // The latest reading per provider and window. Once its reset has passed, what is left is unknown until the next reading.
- "quota/current"=>s.rows(&format!("SELECT json_object('provider',provider,'window',window_kind,'used_percentage',used_percent,'remaining_percentage',CASE WHEN runtrace_time_us(reset_at)>{now} THEN 100-used_percent END,'reset_at',reset_at,'reset_passed',runtrace_time_us(reset_at)<={now},'window_minutes',window_minutes,'sampled_at',sampled_at,'plan',plan,'source',source,'capture_quality','partial')::VARCHAR FROM (SELECT *,row_number() OVER (PARTITION BY provider,window_kind ORDER BY sampled_at DESC) rn FROM quota_samples) WHERE rn=1 ORDER BY provider,window_kind"),&[])?,
+ "quota/current"=>current_quota(s,clock)?,
  // One row per window that reset or will reset. The last reading before a reset is the most that is known to have been used.
  "quota/windows"=>window_coverage(s,s.rows(&format!("WITH w AS (SELECT provider,window_kind,reset_at,max(used_percent) peak,arg_max(used_percent,sampled_at) last_used,min(sampled_at) first_at,max(sampled_at) last_at,count(*) n,any_value(window_minutes) window_minutes,list(sampled_at ORDER BY sampled_at) times FROM quota_samples GROUP BY provider,window_kind,reset_at), e AS (SELECT *, runtrace_time_us(reset_at)<={now} OR EXISTS (SELECT 1 FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) ended, CASE WHEN runtrace_time_us(reset_at)>{now} THEN (SELECT min(later.first_at) FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) END ended_early_at FROM w) SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'ended',ended,'ended_early_at',ended_early_at,'peak_used_percentage',peak,'unused_percentage_before_reset',CASE WHEN ended THEN 100-last_used END,'first_sample_at',first_at,'last_sample_at',last_at,'samples',n,'window_minutes',window_minutes,'sample_times',times,'limit_hits',(SELECT count(*) FROM quota_events x WHERE x.provider=e.provider AND x.reset_at=e.reset_at))::VARCHAR FROM e ORDER BY reset_at DESC LIMIT 200"),&[])?)?,
  "quota/notifications"=>s.setting("quota:notifications").map(|v|serde_json::from_str(&v)).transpose()?.into_iter().collect(),
  // What T3 last heard from every harness about its limits, as read on the last sync.
- "quota/live"=>live_quota(s),
+ "quota/live"=>live_quota(s,clock)?,
  // Every time a provider refused work for a reached limit, grouped by the reset it was waiting for.
  "quota/resets"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'first_hit_at',min(happened_at),'last_hit_at',max(happened_at),'hits',count(*),'capture_quality','partial')::VARCHAR FROM quota_events GROUP BY provider,window_kind,reset_at ORDER BY min(happened_at) DESC LIMIT 200",&[])?,
  "quota/samples"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'sampled_at',sampled_at,'used_percentage',used_percent,'reset_at',reset_at)::VARCHAR FROM quota_samples WHERE (? IS NULL OR runtrace_time_us(sampled_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(sampled_at)<=runtrace_time_us(?)) ORDER BY sampled_at",&[&f.since,&f.since,&f.until,&f.until])?,
@@ -408,22 +409,46 @@ fn window_coverage(s: &Store, rows: Vec<Value>) -> Result<Vec<Value>> {
         .collect())
 }
 
+fn current_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Value>> {
+    let now = clock.timestamp_micros();
+    let mut rows = s.rows(&format!("SELECT json_object('provider',provider,'window',window_kind,'used_percentage',used_percent,'remaining_percentage',CASE WHEN runtrace_time_us(reset_at)>{now} THEN 100-used_percent END,'reset_at',reset_at,'reset_passed',runtrace_time_us(reset_at)<={now},'window_minutes',window_minutes,'sampled_at',sampled_at,'plan',plan,'source',source,'capture_quality','partial')::VARCHAR FROM (SELECT *,row_number() OVER (PARTITION BY provider,window_kind ORDER BY sampled_at DESC) rn FROM quota_samples) WHERE rn=1 ORDER BY provider,window_kind"),&[])?;
+    if !rows.is_empty() {
+        let history = crate::quota_forecast::History::load(s, clock)?;
+        for row in &mut rows {
+            let provider = row["provider"].as_str().unwrap_or_default().to_string();
+            let sampled = row["sampled_at"]
+                .as_str()
+                .and_then(crate::storage::parse_time);
+            history.enrich(row, &provider, sampled, clock)?;
+        }
+    }
+    Ok(rows)
+}
+
 /// The live snapshot the collector keeps, one row per harness, each carrying when it was read.
-fn live_quota(s: &Store) -> Vec<Value> {
+fn live_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Value>> {
     let Some(v) = s
         .setting(crate::quota_sources::LIVE)
         .and_then(|v| serde_json::from_str::<Value>(&v).ok())
     else {
-        return vec![];
+        return Ok(vec![]);
     };
-    v["harnesses"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .cloned()
-        .map(|mut h| {
-            h["read_at"] = v["read_at"].clone();
-            h
-        })
-        .collect()
+    let mut rows = v["harnesses"].as_array().cloned().unwrap_or_default();
+    if !rows.is_empty() {
+        let history = crate::quota_forecast::History::load(s, clock)?;
+        for harness in &mut rows {
+            harness["read_at"] = v["read_at"].clone();
+            let provider = harness["quota_key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let sampled = harness["checked_at"]
+                .as_str()
+                .and_then(crate::storage::parse_time);
+            for row in harness["windows"].as_array_mut().into_iter().flatten() {
+                history.enrich(row, &provider, sampled, clock)?;
+            }
+        }
+    }
+    Ok(rows)
 }

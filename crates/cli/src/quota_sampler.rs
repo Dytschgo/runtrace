@@ -125,7 +125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn readings_and_both_warnings_advance_during_an_uncommitted_import() {
+    async fn readings_and_forecast_warning_advance_during_an_uncommitted_import() {
         let (temp, config, store) = setup();
         let writer = store.try_clone().unwrap();
         writer
@@ -147,30 +147,43 @@ mod tests {
         let home = temp.path().join("neutral-home");
         let cache = temp.path().join("caches");
         std::fs::create_dir_all(&cache).unwrap();
-        let used = Arc::new(AtomicUsize::new(80));
+        let used = Arc::new(AtomicUsize::new(98));
         let amount = used.clone();
         let delivered = Arc::new(Mutex::new(Vec::new()));
         let sink = delivered.clone();
-        let reset = (clock() + chrono::Duration::hours(1)).to_rfc3339();
+        let last_dispatched = Arc::new(AtomicUsize::new(0));
+        let observed = last_dispatched.clone();
+        let reset = (clock() + chrono::Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:00Z")
+            .to_string();
+        let baseline = (clock() - chrono::Duration::minutes(31)).to_rfc3339();
+        store.conn.execute(
+            "INSERT INTO quota_samples VALUES ('neutral','five_hour',?,90,?,300,NULL,'fixture')",
+            [&baseline, &reset],
+        ).unwrap();
         let (status, task) = spawn(config, store.try_clone().unwrap(), move |_, sample| {
             let now = clock();
             std::fs::write(cache.join("neutral.json"), json!({"driver":"synthetic","instanceId":"neutral","enabled":true,"usageLimits":{"checkedAt":now.to_rfc3339(),"windows":[{"id":"five_hour","usedPercent":amount.load(Ordering::SeqCst),"resetsAt":reset,"windowDurationMins":300}]}}).to_string())?;
             quota_sources::collect_from(sample, &home, Some(&cache))?;
             let readings = analytics::query(sample, "quota/current", &Default::default())?;
-            quota_alerts::dispatch(
+            let report = quota_alerts::dispatch(
                 sample,
                 true,
-                now.timestamp_millis(),
+                clock().timestamp_millis(),
                 readings["data"].as_array().unwrap(),
                 |alert| {
-                    sink.lock().unwrap().push(alert.threshold);
+                    sink.lock().unwrap().push(alert.limit_hit_at);
                     Ok(())
                 },
-            )
+            )?;
+            if let Some(current) = readings["data"][0]["used_percentage"].as_f64() {
+                observed.store(current as usize, Ordering::SeqCst);
+            }
+            Ok(report)
         });
-        until(|| *delivered.lock().unwrap() == [20]).await;
-        used.store(95, Ordering::SeqCst);
-        until(|| *delivered.lock().unwrap() == [20, 5]).await;
+        until(|| delivered.lock().unwrap().len() == 1).await;
+        used.store(99, Ordering::SeqCst);
+        until(|| last_dispatched.load(Ordering::SeqCst) == 99).await;
         assert!(
             !import.is_finished(),
             "Import completed before quota advanced"
@@ -179,8 +192,14 @@ mod tests {
             serde_json::from_str(&store.setting(quota_sources::LIVE).unwrap()).unwrap();
         assert_eq!(
             live["harnesses"][0]["windows"][0]["used_percentage"].as_f64(),
-            Some(95.0)
+            Some(99.0)
         );
+        let live = analytics::query(&store, "quota/live", &Default::default()).unwrap();
+        let forecast = &live["data"][0]["windows"][0]["forecast"];
+        assert_eq!(forecast["current_used_percentage"], 99.0);
+        assert_eq!(forecast["at_3h"]["used_percentage"], 100.0);
+        assert!(forecast["limit_hit_at"].is_string());
+        assert_eq!(delivered.lock().unwrap().len(), 1);
         assert!(status.lock().unwrap().last_successful_refresh_at.is_some());
         release_tx.send(()).unwrap();
         import.join().unwrap();
