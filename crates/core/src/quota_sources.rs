@@ -742,6 +742,9 @@ pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<
     })();
     result?;
     s.set(OFFSETS, &serde_json::to_string(&offsets)?)?;
+    if s.analytics_ready() && (w.samples > 0 || w.events > 0) {
+        crate::quota::refresh_windows(s)?;
+    }
     transaction.commit()?;
     Ok(json!({"samples_added": w.samples, "events_added": w.events}))
 }

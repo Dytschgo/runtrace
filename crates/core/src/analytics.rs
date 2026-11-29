@@ -203,6 +203,8 @@ fn record_scope<'a>(
 }
 
 pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
+    let span = tracing::trace_span!("analytics_query", route = name);
+    let _entered = span.enter();
     f.validate()?;
     ensure!(
         f.cursor.is_none() || supports_cursor(name),
@@ -237,6 +239,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         "quota/notifications" => &[],
         "quota/current" | "quota/live" | "quota/samples" => &["quota_samples"],
         "quota/resets" => &["quota_events"],
+        "quota/windows" if s.analytics_ready() => &[],
         "quota/windows" => &["quota_samples", "quota_events"],
         _ => &["records"],
     };
@@ -326,7 +329,6 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let filter = filter.as_str();
     // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
     let clock = crate::storage::clock();
-    let now = clock.timestamp_micros();
     let expiry = (name == "usage/tools")
         .then(|| (clock - chrono::Duration::days(s.content_retention_days)).timestamp_micros());
     let bucket_input = use_rollups.then(|| crate::rollups::scoped(filter, since, until, expiry));
@@ -374,8 +376,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     if let Some(ref until)=until { orphan_filter.push_str(" AND at_us<=?"); orphan_args.push(until); }
  }
  let orphans:i64=if use_rollups && f.model.is_none() && f.provider.is_none() && since.is_none() && until.is_none() {
-   s.conn.query_row(&format!("SELECT coalesce(sum(n),0)::BIGINT FROM (SELECT * FROM analytics_threads WHERE {filter}) r
-       WHERE NOT EXISTS(SELECT 1 FROM analytics_records t WHERE t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id)"),orphan_args.as_slice(),|r|r.get(0))?
+   s.conn.query_row(&format!("SELECT coalesce(sum(n),0)::BIGINT FROM analytics_threads WHERE orphaned AND {filter}"),orphan_args.as_slice(),|r|r.get(0))?
  } else { s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM {orphan_scope} WHERE {orphan_filter}) r
    WHERE r.thread_id<>'' AND r.kind<>'thread' AND NOT EXISTS(
       SELECT 1 FROM {index} t WHERE t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id
@@ -388,7 +389,11 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  return Ok(report);},
  "storage"=>{
     if f.instance.is_none() && f.status.is_none() {return s.logical_stats();}
-    let mut result=s.scoped_stats(filter,&args)?;
+    let mut result=if scope.materialized && f.status.is_none() && args.len()==1 {
+      s.summary_stats(f.instance.as_deref())?
+    } else {
+      s.scoped_stats(filter,&args)?
+    };
     result["scope_reason"]=json!("Logical records match the selected machine and run status. File sizes, archive segments, maintenance and event-history totals remain installation-wide across all machines and run statuses.");
     result["physical_scope"]=json!("installation");
     return Ok(result);
@@ -396,13 +401,13 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  // The latest reading per provider and window. Once its reset has passed, what is left is unknown until the next reading.
  "quota/current"=>current_quota(s,clock)?,
  // One row per window that reset or will reset. The last reading before a reset is the most that is known to have been used.
- "quota/windows"=>window_coverage(s,s.rows(&format!("WITH w AS (SELECT provider,window_kind,reset_at,max(used_percent) peak,arg_max(used_percent,sampled_at) last_used,min(sampled_at) first_at,max(sampled_at) last_at,count(*) n,arg_min(window_minutes,sampled_at) window_minutes,list(sampled_at ORDER BY sampled_at) times FROM quota_samples GROUP BY provider,window_kind,reset_at), e AS (SELECT *, runtrace_time_us(reset_at)<={now} OR EXISTS (SELECT 1 FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) ended, CASE WHEN runtrace_time_us(reset_at)>{now} THEN (SELECT min(later.first_at) FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) END ended_early_at FROM w) SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'ended',ended,'ended_early_at',ended_early_at,'peak_used_percentage',peak,'unused_percentage_before_reset',CASE WHEN ended THEN 100-last_used END,'first_sample_at',first_at,'last_sample_at',last_at,'samples',n,'window_minutes',window_minutes,'sample_times',times,'limit_hits',(SELECT count(*) FROM quota_events x WHERE x.provider=e.provider AND x.reset_at=e.reset_at))::VARCHAR FROM e ORDER BY reset_at DESC,provider,window_kind LIMIT 200"),&[])?)?,
+ "quota/windows"=>quota_windows(s, clock)?,
  "quota/notifications"=>s.setting("quota:notifications").map(|v|serde_json::from_str(&v)).transpose()?.into_iter().collect(),
  // What T3 last heard from every harness about its limits, as read on the last sync.
  "quota/live"=>live_quota(s,clock)?,
  // Every time a provider refused work for a reached limit, grouped by the reset it was waiting for.
- "quota/resets"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'first_hit_at',min(happened_at),'last_hit_at',max(happened_at),'hits',count(*),'capture_quality','partial')::VARCHAR FROM quota_events GROUP BY provider,window_kind,reset_at ORDER BY min(happened_at) DESC,provider,window_kind,reset_at LIMIT 200",&[])?,
- "quota/samples"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'sampled_at',sampled_at,'used_percentage',used_percent,'reset_at',reset_at)::VARCHAR FROM quota_samples WHERE (? IS NULL OR runtrace_time_us(sampled_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(sampled_at)<=runtrace_time_us(?)) ORDER BY sampled_at,provider,window_kind",&[&f.since,&f.since,&f.until,&f.until])?,
+ "quota/resets"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'first_hit_at',min(happened_at),'last_hit_at',max(happened_at),'hits',count(*),'capture_quality','partial')::VARCHAR FROM quota_events GROUP BY provider,window_kind,reset_at ORDER BY min(happened_at) DESC NULLS LAST,provider,window_kind NULLS LAST,reset_at NULLS LAST LIMIT 200",&[])?,
+ "quota/samples"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'sampled_at',sampled_at,'used_percentage',used_percent,'reset_at',reset_at)::VARCHAR FROM quota_samples WHERE (? IS NULL OR runtrace_time_us(sampled_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(sampled_at)<=runtrace_time_us(?)) ORDER BY sampled_at,provider,window_kind,reset_at NULLS LAST",&[&f.since,&f.since,&f.until,&f.until])?,
  "projects"|"threads"|"tool-calls"|"agents"|"model-turns"|"search"|"timeline"=>{
     let timeline_kind=if name=="timeline"{f.kind.clone().unwrap_or_default()}else{String::new()};
     let kind=match name{"projects"=>"project","threads"=>"thread","tool-calls"=>"tool","agents"=>"agent","model-turns"=>"model_turn",_=>timeline_kind.as_str()};
@@ -411,7 +416,6 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let full=f.include_content.unwrap_or(name=="timeline");
     let pattern=f.q.as_ref().map(|q|format!("%{q}%"));
     let mut a=args.clone();
-    a.extend([&kind as &dyn duckdb::ToSql,&kind,&f.id,&f.id,&f.id,&pattern,&pattern]);
     let projection=if full {
       "data".to_string()
     } else {
@@ -427,7 +431,19 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let lean_turn=kind=="model_turn" && f.shape.as_deref()==Some("lean");
     let fields=if lean_turn {lean} else {full_fields};
     let read=|sql:&str,args:&[&dyn duckdb::ToSql]| if full && !lean_turn {full_record_rows(s,sql,args)} else {s.rows(sql,args)};
-    let mut predicate=format!("{filter} AND (?='' OR kind=?) AND (? IS NULL OR source_id=? OR thread_id=?) AND (? IS NULL OR search_text LIKE lower(?))");
+    let mut predicate=filter.to_string();
+    if !kind.is_empty() {
+      predicate.push_str(" AND kind=?");
+      a.push(&kind);
+    }
+    if let Some(id) = &f.id && !scope.materialized {
+      predicate.push_str(" AND (source_id=? OR thread_id=?)");
+      a.extend([id as &dyn duckdb::ToSql,id]);
+    }
+    if let Some(pattern) = &pattern {
+      predicate.push_str(" AND search_text LIKE lower(?)");
+      a.push(pattern);
+    }
     let signature=if scope.materialized { f.q.as_deref().and_then(crate::search_index::needle) } else { None };
     if let Some(ref signature)=signature {
       predicate.push_str(" AND (search_signature & CAST(? AS UHUGEINT))=CAST(? AS UHUGEINT)");
@@ -443,7 +459,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     if let Some(id)=f.id.as_ref().filter(|_| scope.materialized) {
         // DuckDB can use each single-column index independently.
         page_source="(SELECT * FROM records WHERE source_id=? UNION ALL
-            SELECT * FROM records WHERE thread_id=? AND source_id<>?)".to_string();
+            SELECT * FROM records WHERE thread_id=? AND source_id IS DISTINCT FROM ?)".to_string();
         a.splice(..0,[id as &dyn duckdb::ToSql,id,id]);
     }
     if !scope.materialized && f.status.is_none() && f.harness.is_none() && f.id.is_none()
@@ -464,26 +480,41 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
             page_source=native;
         }
     }
-    a.extend([&limit as &dyn duckdb::ToSql,&offset]);
+    let indexed_search=scope.materialized && name=="search" && pattern.is_some() && f.id.is_none();
     // Measured narrow late-fetch helps small tool pages. Large IN lists force
     // costly random reads. Bulk pages materialize narrow IDs, then join once;
     // this keeps large JSON out of the offset TopN memory at the shared budget.
-    if scope.materialized && full && !lean_turn {
-      let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
-      let ids:Vec<String>=s.conn.prepare(&sql)?.query_map(a.as_slice(),|r|r.get(0))?.collect::<duckdb::Result<_>>()?;
+    if indexed_search || (scope.materialized && full && !lean_turn) {
+      let ids:Vec<String>=if indexed_search {
+        crate::search_index::page(&s.conn,&predicate,&a,signature.as_deref(),(since,until),(limit,offset))?
+      } else {
+        a.extend([&limit as &dyn duckdb::ToSql,&offset]);
+        let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
+        s.conn.prepare(&sql)?.query_map(a.as_slice(),|r|r.get(0))?.collect::<duckdb::Result<_>>()?
+      };
       if ids.is_empty() { vec![] } else {
-        let raw=crate::cold::source_for(&s.conn,"records",s.content_retention_days,&crate::cold::RecordScope {ids:&ids,..Default::default()})?;
+        let (source, order)=if full {
+          (crate::cold::source_for(&s.conn,"records",s.content_retention_days,&crate::cold::RecordScope {ids:&ids,..Default::default()})?,
+           "ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id")
+        } else {
+          ("records".to_string(),"ORDER BY at_us DESC NULLS LAST,id")
+        };
         let placeholders=std::iter::repeat_n("?",ids.len()).collect::<Vec<_>>().join(",");
-        let selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
-        let selection=format!("SELECT * FROM {raw} WHERE id IN ({placeholders})");
-        let order="ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id";
+        let mut selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
+        let selection=format!("SELECT * FROM {source} WHERE id IN ({placeholders})");
         if with_turn_cost {
-          read(&format!("WITH cost_input AS ({selection}), {} SELECT {fields} FROM costed {order}",crate::read_model::cost_ctes(s)),&selected)?
+          selected.extend_from_within(..);
+          read(&format!("WITH cost_input AS ({selection}), costed AS (
+             SELECT i.*,c.* EXCLUDE(id,payload_hash) FROM cost_input i LEFT JOIN (
+               SELECT * FROM analytics_costs WHERE id IN ({placeholders})
+             ) c USING(id,payload_hash)) SELECT {fields} FROM costed {order}"),&selected)?
         } else {
           read(&format!("SELECT {fields} FROM ({selection}) page {order}"),&selected)?
         }
       }
-    } else if name=="tool-calls" && limit<=100 {
+    } else {
+      a.extend([&limit as &dyn duckdb::ToSql,&offset]);
+      if name=="tool-calls" && limit<=100 {
       let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
       let ids:Vec<String>=s.conn.prepare(&sql)?.query_map(a.as_slice(),|r|r.get(0))?.collect::<duckdb::Result<_>>()?;
       if ids.is_empty() { vec![] } else {
@@ -500,6 +531,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
       read(&format!("WITH cost_input AS (SELECT * FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?), {} SELECT {fields} FROM costed ORDER BY {time_key} DESC NULLS LAST,id",crate::read_model::cost_ctes(s)),&a)?
     } else {
       read(&format!("SELECT {fields} FROM (SELECT * FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY {time_key} DESC NULLS LAST,id"),&a)?
+      }
     }
  },
  _=>anyhow::bail!("Unknown analytics operation")};
@@ -575,7 +607,6 @@ fn add_cost_totals(
         .collect();
     let keys = serde_json::to_string(&keys)?;
     let mut params = args.to_vec();
-    params.push(&keys);
     let summary_source = if s.analytics_ready()
         && f.since.is_none()
         && f.until.is_none()
@@ -583,22 +614,35 @@ fn add_cost_totals(
         && f.status.is_none()
     {
         match name {
-            "threads" => Some(format!(
-                "SELECT * FROM analytics_thread_hours WHERE {filter}"
+            "threads" => Some(("analytics_thread_costs", "thread_id", "true")),
+            "projects" => Some((
+                "analytics_hours",
+                "project_id",
+                "kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'",
             )),
-            "projects" => Some(format!("SELECT * FROM analytics_hours WHERE {filter}")),
             _ => None,
         }
     } else {
         None
     };
-    let sql = if let Some(input) = summary_source.as_deref() {
+    let single_id = (rows.len() == 1)
+        .then(|| rows[0]["source_id"].as_str())
+        .flatten();
+    let sql = if let Some((table, dimension, kind_filter)) = summary_source {
+        let point = if let Some(ref id) = single_id {
+            params.push(id);
+            format!(" AND {dimension}=?")
+        } else {
+            String::new()
+        };
         format!(
-            "WITH h AS ({input})
-            SELECT json_object('key', {key_sql}::VARCHAR, 'total', {})::VARCHAR FROM h
-            WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'
-              AND {key_sql}::VARCHAR IN (SELECT unnest(json_extract(?,'$[*]'))::VARCHAR)
-            GROUP BY {key_sql}",
+            "WITH h AS (SELECT * FROM {table} WHERE {kind_filter} AND {filter}{point}), selected AS (
+               SELECT json_extract_string(k,'$[0]') wanted_instance,json_extract_string(k,'$[1]') identity
+               FROM unnest(json_extract(?,'$[*]')) page(k)
+             )
+             SELECT json_object('key', {key_sql}::VARCHAR, 'total', {})::VARCHAR FROM h
+             SEMI JOIN selected ON h.instance_id=selected.wanted_instance AND h.{dimension}=selected.identity
+             GROUP BY h.instance_id,h.{dimension}",
             cost::bucket_totals_json()
         )
     } else {
@@ -613,6 +657,7 @@ fn add_cost_totals(
             cost::totals_json()
         )
     };
+    params.push(&keys);
     let totals = s.rows(&sql, &params)?;
     let mut by_key: std::collections::HashMap<_, _> = totals
         .into_iter()
@@ -645,8 +690,7 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
         && f.status.is_none()
     {
         format!(
-            "SELECT {}::VARCHAR FROM analytics_thread_hours WHERE {filter} AND thread_id=?
-            AND kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'",
+            "SELECT {}::VARCHAR FROM analytics_thread_costs WHERE {filter} AND thread_id=?",
             cost::bucket_totals_json()
         )
     } else {
@@ -728,6 +772,7 @@ SELECT json_object('tools',tools,'provider_turns',provider_turns,
 // vector. Read bounded full documents as strings and assemble the API envelope
 // one row at a time, preserving null-token and ciphertext-exclusion semantics.
 fn full_record_rows(s: &Store, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
+    let started = std::time::Instant::now();
     let mut stmt = s.conn.prepare(sql)?;
     let rows = stmt.query_map(args, |r| {
         Ok((
@@ -737,8 +782,7 @@ fn full_record_rows(s: &Store, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result
             r.get::<_, Option<String>>(3)?,
         ))
     })?;
-    rows.map(|row| {
-        let (metadata, data, tokens, status) = row?;
+    crate::storage::decode_rows(rows, started, |(metadata, data, tokens, status)| {
         let mut metadata: Value = serde_json::from_str(&metadata)?;
         let mut data: Value = serde_json::from_str(data.as_deref().unwrap_or("null"))?;
         if !data.is_object() {
@@ -760,7 +804,6 @@ fn full_record_rows(s: &Store, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result
         metadata["data"] = data;
         Ok(metadata)
     })
-    .collect()
 }
 
 /// Readings no further apart than this, starting and ending this close to a window's edges, watched the whole window.
@@ -768,7 +811,36 @@ const COVERED_GAP_MS: i64 = crate::quota::MAX_READING_GAP_MS;
 
 /// A finished window is complete when its readings cover it from start to end, so the last one before the reset is close
 /// to what was really left. Anything less is partial: more may have been used between readings.
-fn window_coverage(s: &Store, rows: Vec<Value>) -> Result<Vec<Value>> {
+fn quota_windows(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Value>> {
+    let now = clock.timestamp_micros();
+    let source = if s.analytics_ready() {
+        "analytics_quota_windows".to_string()
+    } else {
+        format!(
+            "({})",
+            crate::quota::window_counts("quota_samples", "quota_events")
+        )
+    };
+    let rows = s.rows(
+        &format!(
+            "WITH windows AS (
+           SELECT *,runtrace_time_us(reset_at)<={now} OR next_window_at IS NOT NULL ended,
+             CASE WHEN runtrace_time_us(reset_at)>{now} THEN next_window_at END ended_early_at
+           FROM {source} ORDER BY reset_at DESC NULLS LAST,provider,window_kind LIMIT 200
+         )
+         SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,
+            'ended',ended,'ended_early_at',ended_early_at,'peak_used_percentage',peak,
+            'unused_percentage_before_reset',CASE WHEN ended THEN 100-last_used END,
+            'first_sample_at',first_at,'last_sample_at',last_at,'samples',n,
+            'window_minutes',window_minutes,'sample_times',times,'limit_hits',limit_hits)::VARCHAR
+         FROM windows ORDER BY reset_at DESC NULLS LAST,provider,window_kind"
+        ),
+        &[],
+    )?;
+    window_coverage(s, rows, clock.timestamp_millis())
+}
+
+fn window_coverage(s: &Store, rows: Vec<Value>, now: i64) -> Result<Vec<Value>> {
     let power: Value = s
         .setting("quota:power")
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -806,7 +878,7 @@ fn window_coverage(s: &Store, rows: Vec<Value>) -> Result<Vec<Value>> {
                         if r["ended"] == true {
                             end
                         } else {
-                            end.min(crate::storage::clock().timestamp_millis())
+                            end.min(now)
                         },
                         sleep,
                     )
@@ -824,11 +896,9 @@ fn window_coverage(s: &Store, rows: Vec<Value>) -> Result<Vec<Value>> {
             }
             let complete = r["ended"] == true
                 && start.zip(end).is_some_and(|(start, end)| {
-                    let samples: Vec<crate::quota::Sample> = r["sample_times"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(ms)
+                    let samples: Vec<crate::quota::Sample> = times
+                        .iter()
+                        .copied()
                         .map(|at| crate::quota::Sample {
                             sampled_at: at,
                             reset_at: end,

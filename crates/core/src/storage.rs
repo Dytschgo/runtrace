@@ -45,6 +45,32 @@ fn mark_migration(conn: &Connection, version: i32) -> Result<()> {
 pub fn id(instance: &str, kind: &str, source: &str) -> String {
     hash(&format!("{instance}\0{kind}\0{source}"))
 }
+
+pub(crate) fn decode_rows<T>(
+    rows: impl Iterator<Item = duckdb::Result<T>>,
+    started: std::time::Instant,
+    mut decode: impl FnMut(T) -> Result<Value>,
+) -> Result<Vec<Value>> {
+    if !tracing::enabled!(tracing::Level::TRACE) {
+        return rows.map(|row| decode(row?)).collect();
+    }
+    let mut json = std::time::Duration::ZERO;
+    let mut values = Vec::new();
+    for row in rows {
+        let row = row?;
+        let decoding = std::time::Instant::now();
+        values.push(decode(row)?);
+        json += decoding.elapsed();
+    }
+    tracing::trace!(
+        sql_and_fetch_us = (started.elapsed() - json).as_micros() as u64,
+        json_decode_us = json.as_micros() as u64,
+        rows = values.len(),
+        "analytics statement"
+    );
+    Ok(values)
+}
+
 impl Store {
     pub fn open(c: &Config) -> Result<Self> {
         if let Some(p) = std::path::Path::new(&c.storage.duckdb_path).parent() {
@@ -178,7 +204,9 @@ impl Store {
     }
     /// Build the dashboard read model before opening the service's reader pool.
     pub fn enable_analytics(&self) -> Result<()> {
-        if !self.analytics_ready() {
+        if self.analytics_ready() {
+            crate::quota::refresh_windows(self)?;
+        } else {
             crate::read_model::initialize(self)?;
             self.analytics_ready.set(true);
         }
@@ -573,17 +601,29 @@ impl Store {
         Ok(changed.len())
     }
     pub fn rows(&self, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
+        let started = std::time::Instant::now();
         let mut stmt = self.conn.prepare(sql)?;
         let mapped = stmt.query_map(args, |r| r.get::<_, String>(0))?;
-        mapped.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        decode_rows(mapped, started, |row| Ok(serde_json::from_str(&row)?))
     }
     pub fn stats(&self) -> Result<Value> {
         let read = self.try_clone()?;
-        let _snapshot = crate::cold::read_selected(&read, &["records"], &Default::default())?;
+        let _snapshot = crate::cold::read_selected(
+            &read,
+            &["records"],
+            &crate::cold::RecordScope {
+                materialized: read.analytics_ready(),
+                ..Default::default()
+            },
+        )?;
         read.logical_stats()
     }
     pub(crate) fn logical_stats(&self) -> Result<Value> {
-        self.scoped_stats("true", &[])
+        if self.analytics_ready() {
+            self.summary_stats(None)
+        } else {
+            self.scoped_stats("true", &[])
+        }
     }
 
     pub(crate) fn retain_record_content(&self, days: i64) -> Result<()> {
@@ -597,15 +637,36 @@ impl Store {
         Ok(())
     }
     pub(crate) fn scoped_stats(&self, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Value> {
-        let mut metrics = self.rows(&format!(
-            "SELECT CASE WHEN grouping(kind)=0 THEN json_object('table',kind,'rows',count(*))
-                    ELSE json_object('redacted_content_characters',coalesce(sum(redacted_characters),0),
-                         'normalized_json_characters',coalesce(sum(json_characters),0),
-                         'oldest_at',min(occurred_at) FILTER(WHERE kind<>'instance'),
-                         'newest_at',max(occurred_at) FILTER(WHERE kind<>'instance')) END::VARCHAR
-             FROM records WHERE {filter} GROUP BY GROUPING SETS ((kind),())
+        self.storage_stats(
+            &format!("SELECT kind,count(*) n,sum(redacted_characters) chars,
+                sum(json_characters) json_chars,min(occurred_at) oldest_at,max(occurred_at) newest_at
+                FROM records WHERE {filter} GROUP BY kind"),
+            args,
+        )
+    }
+    pub(crate) fn summary_stats(&self, instance: Option<&str>) -> Result<Value> {
+        let cutoff =
+            (clock() - chrono::Duration::days(self.content_retention_days)).timestamp_micros();
+        let input = crate::rollups::storage_input(cutoff, instance);
+        if let Some(instance) = instance {
+            self.storage_stats(&input, &[&instance, &instance])
+        } else {
+            self.storage_stats(&input, &[])
+        }
+    }
+    fn storage_stats(&self, input: &str, args: &[&dyn duckdb::ToSql]) -> Result<Value> {
+        let mut metrics = self.rows(
+            &format!(
+                "SELECT CASE WHEN grouping(kind)=0 THEN json_object('table',kind,'rows',sum(n))
+                    ELSE json_object('redacted_content_characters',coalesce(sum(chars),0),
+                         'normalized_json_characters',coalesce(sum(json_chars),0),
+                         'oldest_at',min(oldest_at) FILTER(WHERE kind<>'instance'),
+                         'newest_at',max(newest_at) FILTER(WHERE kind<>'instance')) END::VARCHAR
+             FROM ({input}) grouped_records GROUP BY GROUPING SETS ((kind),())
              ORDER BY grouping(kind),kind"
-        ), args)?;
+            ),
+            args,
+        )?;
         let mut report = metrics.pop().expect("grand total is always returned");
         let db_bytes = self
             .conn

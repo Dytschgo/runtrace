@@ -394,12 +394,13 @@ def main():
     parser.add_argument("--phases", type=int, default=20)
     parser.add_argument("--minutes", type=float, default=45)
     parser.add_argument("--threads", type=int, default=100_000)
+    parser.add_argument("--fixture", type=Path, help="Use a prepared fixture directory inside this task's scratch root")
     parser.add_argument("--exe", type=Path)
     args = parser.parse_args()
     if args.phases < 1 or not 0 < args.minutes <= 45:
         parser.error("Use at least one phase and a run limit of at most 45 minutes")
     root = scratch()
-    source = store_path(root, args.threads)
+    source = inside(root, args.fixture) if args.fixture else store_path(root, args.threads)
     fixture = read_json(inside(source, source / "fixture.json"))
     if fixture["native_compaction"] is None:
         parser.error("Finish the fixture with generate.py compact first")

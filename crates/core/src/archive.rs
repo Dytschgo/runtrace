@@ -276,6 +276,7 @@ pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
         crate::storage::hydrate_search(&s.conn)?;
         if s.analytics_ready() {
             crate::read_model::rebuild(s)?;
+            crate::quota::refresh_windows(s)?;
         } else {
             crate::read_model::invalidate(s)?;
         }

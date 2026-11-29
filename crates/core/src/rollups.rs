@@ -4,21 +4,20 @@ use crate::{analytics::Filter, storage::Store};
 use anyhow::Result;
 use serde_json::Value;
 
-const HOUR: i64 = 3_600_000_000;
+pub(crate) const HOUR: i64 = 3_600_000_000;
 const COORDINATES: &str = "bucket,instance_id,project_id";
 
 pub(crate) fn bucket_sql() -> String {
     format!("at_us // {HOUR}")
 }
 
-fn summarize(predicate: &str, expiry: Option<i64>, per_thread: bool) -> String {
-    let thread = if per_thread { "thread_id," } else { "" };
+fn summarize(predicate: &str, expiry: Option<i64>) -> String {
     let chars = expiry.map_or_else(
         || "redacted_characters".to_string(),
         |at| format!("CASE WHEN at_us<{at} THEN NULL ELSE redacted_characters END"),
     );
     format!(
-        "SELECT bucket,hour_key,kind,instance_id,project_id,{thread}model,provider_family,
+        "SELECT bucket,hour_key,kind,instance_id,project_id,model,provider_family,
             capture_source,capture_quality,status,tool_name,tool_category,
             cost_status,request_reconciliation,count(*) n,
             sum(input_tokens) FILTER (WHERE kind='model_turn') input_tokens,
@@ -46,14 +45,25 @@ fn summarize(predicate: &str, expiry: Option<i64>, per_thread: bool) -> String {
 pub(crate) fn rebuild(s: &Store) -> Result<()> {
     s.conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS analytics_hours;
-         CREATE TABLE analytics_hours AS {} ORDER BY kind,bucket,project_id;
+         CREATE TABLE analytics_hours AS {} ORDER BY kind,bucket,project_id",
+        summarize("true", None),
+    ))?;
+    rebuild_record_counters(s)
+}
+
+pub(crate) fn rebuild_record_counters(s: &Store) -> Result<()> {
+    s.conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS analytics_threads;
+         CREATE TABLE analytics_threads AS {} ORDER BY instance_id,project_id,thread_id;
+         DROP TABLE IF EXISTS analytics_storage;
+         CREATE TABLE analytics_storage AS {} ORDER BY bucket,instance_id,project_id,kind;
          DROP TABLE IF EXISTS analytics_thread_hours;
-         CREATE TABLE analytics_thread_hours AS {} ORDER BY kind,instance_id,thread_id,bucket;
-         DROP TABLE IF EXISTS analytics_threads;
-         CREATE TABLE analytics_threads AS {} ORDER BY instance_id,project_id,thread_id",
-        summarize("true", None, false),
-        summarize("true", None, true),
-        summarize_threads("true"),
+         DROP TABLE IF EXISTS analytics_thread_costs;
+         CREATE TABLE analytics_thread_costs AS {} ORDER BY thread_id,instance_id;
+         CREATE INDEX analytics_thread_cost_id ON analytics_thread_costs(thread_id)",
+        summarize_threads("true", "true"),
+        summarize_storage("true"),
+        summarize_thread_costs("true"),
     ))?;
     Ok(())
 }
@@ -68,12 +78,15 @@ pub(crate) fn start_refresh(conn: &duckdb::Connection) -> Result<()> {
          CREATE TEMP TABLE IF NOT EXISTS analytics_dirty_threads AS
            SELECT instance_id,thread_id FROM analytics_records LIMIT 0;
          DELETE FROM analytics_dirty_threads;
-         INSERT INTO analytics_dirty_threads SELECT DISTINCT instance_id,thread_id
-           FROM analytics_records WHERE id IN (SELECT id FROM analytics_changes)
-           AND nullif(thread_id,'') IS NOT NULL"
+         {DIRTY_THREADS}"
     ))?;
     Ok(())
 }
+
+const DIRTY_THREADS: &str = "INSERT INTO analytics_dirty_threads
+    SELECT DISTINCT instance_id,CASE WHEN kind='thread' THEN source_id ELSE thread_id END
+    FROM analytics_records WHERE id IN (SELECT id FROM analytics_changes)
+    AND (CASE WHEN kind='thread' THEN source_id ELSE thread_id END) IS NOT NULL";
 
 pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Result<()> {
     let on = "a.bucket IS NOT DISTINCT FROM d.bucket
@@ -81,30 +94,86 @@ pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Resul
     let dirty = format!("EXISTS(SELECT 1 FROM analytics_dirty_hours d WHERE {on})");
     let dirty_thread =
         "(instance_id,thread_id) IN (SELECT (instance_id,thread_id) FROM analytics_dirty_threads)";
+    let dirty_metadata =
+        "(instance_id,source_id) IN (SELECT (instance_id,thread_id) FROM analytics_dirty_threads)";
     conn.execute_batch(&format!(
         "INSERT INTO analytics_dirty_hours SELECT DISTINCT {COORDINATES}
            FROM analytics_records WHERE {repriced};
          DELETE FROM analytics_hours a WHERE {dirty};
          INSERT INTO analytics_hours {};
-         DELETE FROM analytics_thread_hours a WHERE {dirty};
-         INSERT INTO analytics_thread_hours {};
-         INSERT INTO analytics_dirty_threads SELECT DISTINCT instance_id,thread_id
-           FROM analytics_records WHERE id IN (SELECT id FROM analytics_changes)
-           AND nullif(thread_id,'') IS NOT NULL;
+         DELETE FROM analytics_storage a WHERE {dirty};
+         INSERT INTO analytics_storage {};
+         {DIRTY_THREADS};
          DELETE FROM analytics_threads WHERE {dirty_thread};
-         INSERT INTO analytics_threads {}",
-        summarize(&dirty.replace("a.", "r."), None, false),
-        summarize(&dirty.replace("a.", "r."), None, true),
-        summarize_threads(dirty_thread),
+         INSERT INTO analytics_threads {};
+         INSERT INTO analytics_dirty_threads SELECT DISTINCT instance_id,thread_id
+           FROM analytics_records WHERE kind='model_turn' AND ({repriced});
+         DELETE FROM analytics_thread_costs WHERE {dirty_thread};
+         INSERT INTO analytics_thread_costs {}",
+        summarize(&dirty.replace("a.", "r."), None),
+        summarize_storage(&dirty.replace("a.", "r.")),
+        summarize_threads(dirty_thread, dirty_metadata),
+        summarize_thread_costs(dirty_thread),
     ))?;
     Ok(())
 }
 
-fn summarize_threads(predicate: &str) -> String {
+fn summarize_thread_costs(predicate: &str) -> String {
     format!(
-        "SELECT instance_id,project_id,thread_id,count(*) n,max(at_us) last_activity_us
-        FROM analytics_records WHERE nullif(thread_id,'') IS NOT NULL AND kind<>'thread'
-        AND {predicate} GROUP BY ALL"
+        "SELECT instance_id,project_id,thread_id,model,provider_family,cost_status,count(*) n,
+            sum(units_total) units_total,sum(units_input) units_input,
+            sum(units_cached_input) units_cached_input,sum(units_cache_write) units_cache_write,
+            sum(units_output) units_output,sum(units_reasoning) units_reasoning
+         FROM analytics_records LEFT JOIN analytics_costs USING(id,payload_hash)
+         WHERE ({TURN}) AND thread_id IS NOT NULL AND {predicate} GROUP BY ALL"
+    )
+}
+
+fn summarize_threads(predicate: &str, metadata: &str) -> String {
+    format!(
+        "WITH members AS (
+           SELECT instance_id,project_id,thread_id,count(*) n,max(at_us) last_activity_us
+           FROM analytics_records WHERE nullif(thread_id,'') IS NOT NULL AND kind<>'thread'
+           AND {predicate} GROUP BY ALL
+         ), metadata AS (
+           SELECT DISTINCT instance_id,source_id AS thread_id, true present
+           FROM analytics_records WHERE kind='thread' AND {metadata}
+         )
+         SELECT members.*,present IS NULL AS orphaned FROM members LEFT JOIN metadata USING(instance_id,thread_id)"
+    )
+}
+
+fn summarize_storage(predicate: &str) -> String {
+    format!(
+        "SELECT {COORDINATES},kind,count(*) n,sum(redacted_characters) chars,
+            sum(json_characters) json_chars,sum(expired_json_characters) expired_chars,
+            bit_or(search_signature) search_bits,
+            min(occurred_at) oldest_at,max(occurred_at) newest_at
+         FROM analytics_records r WHERE {predicate} GROUP BY ALL"
+    )
+}
+
+pub(crate) fn storage_input(cutoff: i64, instance: Option<&str>) -> String {
+    let bucket = cutoff / HOUR;
+    let scope = if instance.is_some() {
+        "instance_id=?"
+    } else {
+        "true"
+    };
+    format!(
+        "SELECT kind,n,CASE WHEN bucket<{bucket} AND kind IN ('prompt','answer','tool','agent')
+                    THEN NULL ELSE chars END AS chars,
+                CASE WHEN bucket<{bucket} AND kind IN ('prompt','answer','tool','agent')
+                    THEN expired_chars ELSE json_chars END AS json_chars,oldest_at,newest_at
+         FROM analytics_storage WHERE {scope} AND bucket IS DISTINCT FROM {bucket}
+         UNION ALL
+         SELECT kind,count(*) n,
+                sum(CASE WHEN at_us<{cutoff} AND kind IN ('prompt','answer','tool','agent')
+                    THEN NULL ELSE redacted_characters END),
+                sum(CASE WHEN at_us<{cutoff} AND kind IN ('prompt','answer','tool','agent')
+                    THEN expired_json_characters ELSE json_characters END),
+                min(occurred_at),max(occurred_at)
+         FROM analytics_records WHERE bucket={bucket} AND {scope} GROUP BY kind"
     )
 }
 
@@ -162,7 +231,6 @@ pub(crate) fn scoped(
     let boundary = summarize(
         &format!("bucket IN ({edges}) AND {}", raw.join(" AND ")),
         expiry,
-        false,
     );
     format!("SELECT {columns} FROM analytics_hours WHERE {middle} AND (bucket IS NULL OR bucket NOT IN ({edges}))
              UNION ALL SELECT * FROM ({boundary}) edges WHERE {filters}")

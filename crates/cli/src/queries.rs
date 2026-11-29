@@ -3,6 +3,7 @@ use axum::body::Bytes;
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use t3ui_core::{
     analytics::{self, Filter},
@@ -12,7 +13,7 @@ use tokio::sync::Semaphore;
 
 // Each query has its own connection and snapshot. Bound concurrent heavy
 // scans so they share the existing DuckDB budget with the collector.
-const READERS: usize = 2;
+const MAX_READERS: usize = 4;
 const CACHE_ENTRIES: usize = 128;
 const CACHE_VALUE_BYTES: usize = 64 * 1024;
 
@@ -44,29 +45,37 @@ impl Drop for Reader<'_> {
 impl Queries {
     pub fn new(store: Store) -> Result<Self> {
         let revision = store.analytics_revision();
-        let mut stores = (1..READERS)
+        let readers =
+            std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_READERS));
+        let mut stores = (1..readers)
             .map(|_| store.try_clone())
             .collect::<Result<Vec<_>>>()?;
         stores.push(store);
         Ok(Self {
             stores: Mutex::new(stores),
-            permits: Arc::new(Semaphore::new(READERS)),
+            permits: Arc::new(Semaphore::new(readers)),
             revision,
             cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub async fn get(self: Arc<Self>, name: String, filter: Filter) -> Result<Bytes> {
-        let revision = self.revision.current();
+        let received = Instant::now();
         let key = cache_key(&name, &filter);
         if let Some(key) = &key
             && let Some(entry) = self.cache.lock().unwrap().get_mut(key)
-            && self.revision.reusable(entry.revision, &name, &filter)
+            && let Some(revision) = self
+                .revision
+                .reusable_through(entry.revision, &name, &filter)
         {
             entry.revision = revision;
+            tracing::debug!(operation = "analytics", route = %name, cache = "hit",
+                queue_us = 0, query_us = 0, encode_us = 0,
+                total_us = received.elapsed().as_micros() as u64);
             return Ok(entry.bytes.clone());
         }
         let permit = self.permits.clone().acquire_owned().await?;
+        let admitted = Instant::now();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let reader = Reader {
@@ -74,17 +83,25 @@ impl Queries {
                 store: self.stores.lock().unwrap().pop(),
             };
             let store = reader.store.as_ref().expect("permit reserves a reader");
-            let started = std::time::Instant::now();
+            let revision = key.as_ref().and_then(|_| self.revision.try_current());
+            let started = Instant::now();
             let result = analytics::query(store, &name, &filter)?;
+            let queried = Instant::now();
+            let bytes = Bytes::from(serde_json::to_vec(&result)?);
             tracing::debug!(
                 operation = "analytics",
                 route = %name,
-                elapsed_ms = started.elapsed().as_millis()
+                cache = if key.is_some() { "miss" } else { "bypass" },
+                queue_us = (admitted - received).as_micros() as u64,
+                worker_us = (started - admitted).as_micros() as u64,
+                query_us = (queried - started).as_micros() as u64,
+                encode_us = queried.elapsed().as_micros() as u64,
+                total_us = received.elapsed().as_micros() as u64,
             );
-            let bytes = Bytes::from(serde_json::to_vec(&result)?);
             if let Some(key) = key
                 && bytes.len() <= CACHE_VALUE_BYTES
-                && self.revision.reusable(revision, &name, &filter)
+                && let Some(revision) = revision
+                && let Some(revision) = self.revision.reusable_through(revision, &name, &filter)
             {
                 let mut cache = self.cache.lock().unwrap();
                 if cache.len() >= CACHE_ENTRIES

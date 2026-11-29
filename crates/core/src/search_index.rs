@@ -1,6 +1,7 @@
 //! A necessary-condition filter for substring search over redacted text.
 //! Every trigram sets a bit. A hit is always checked with the original LIKE
 //! predicate because unrelated trigrams can share bits or appear out of order.
+use anyhow::Result;
 use duckdb::{
     Connection,
     core::{DataChunkHandle, LogicalTypeId},
@@ -9,6 +10,88 @@ use duckdb::{
     vscalar::{ScalarFunctionSignature, VScalar},
     vtab::arrow::WritableVector,
 };
+
+/// The block index stores the union of the signatures in each hour. Search
+/// only opens a range whose signature can contain the term, and always checks
+/// the actual text. Block order is the same as record order, including nulls.
+pub(crate) fn page(
+    conn: &Connection,
+    predicate: &str,
+    args: &[&dyn duckdb::ToSql],
+    signature: Option<&str>,
+    bounds: (Option<i64>, Option<i64>),
+    page: (u32, u32),
+) -> Result<Vec<String>> {
+    let (limit, mut offset) = page;
+    let (first, last) = (
+        bounds.0.map(|at| at / crate::rollups::HOUR),
+        bounds.1.map(|at| at / crate::rollups::HOUR),
+    );
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT bucket FROM analytics_storage WHERE search_bits IS NOT NULL
+         AND (? IS NULL OR (search_bits & CAST(? AS UHUGEINT))=CAST(? AS UHUGEINT))
+         AND (? IS NULL OR bucket>=?) AND (? IS NULL OR bucket<=?)
+         ORDER BY bucket DESC NULLS LAST",
+    )?;
+    let buckets: Vec<Option<i64>> = stmt
+        .query_map(
+            duckdb::params![signature, signature, signature, first, first, last, last],
+            |row| row.get(0),
+        )?
+        .collect::<duckdb::Result<_>>()?;
+    let mut ids = Vec::new();
+    // Use larger ranges once the newest hours have been tried. This limits
+    // query setup for sparse terms while keeping the common first page small.
+    let mut start = 0;
+    let mut width = 4;
+    while start < buckets.len() && ids.len() < limit as usize {
+        let end = (start + width).min(buckets.len());
+        let chunk = &buckets[start..end];
+        let numeric = chunk
+            .iter()
+            .flatten()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let range = match (
+            chunk.first().copied().flatten(),
+            chunk.last().copied().flatten(),
+        ) {
+            (Some(high), Some(low)) => {
+                format!("bucket BETWEEN {low} AND {high} AND bucket IN ({numeric})")
+            }
+            (Some(_), None) => format!("bucket IN ({numeric}) OR bucket IS NULL"),
+            _ => "bucket IS NULL".to_string(),
+        };
+        let filter = format!("FROM records WHERE ({range}) AND {predicate}");
+        let count = if offset > 0 {
+            conn.query_row(&format!("SELECT count(*) {filter}"), args, |row| {
+                row.get::<_, u64>(0)
+            })?
+        } else {
+            1
+        };
+        if count > u64::from(offset) {
+            let remaining = limit - ids.len() as u32;
+            let mut params = args.to_vec();
+            params.extend([&remaining as &dyn duckdb::ToSql, &offset]);
+            for id in conn
+                .prepare(&format!(
+                    "SELECT id {filter} ORDER BY at_us DESC NULLS LAST,id LIMIT ? OFFSET ?"
+                ))?
+                .query_map(params.as_slice(), |row| row.get(0))?
+            {
+                ids.push(id?);
+            }
+            offset = 0;
+        } else {
+            offset -= count as u32;
+        }
+        start = end;
+        width = 64;
+    }
+    Ok(ids)
+}
 
 fn signature(text: &[u8]) -> u128 {
     text.windows(3).fold(0, |bits, gram| {

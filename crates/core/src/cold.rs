@@ -436,17 +436,18 @@ pub(crate) fn source_for(
             same("c", "l")
         )
     };
-    let (selected_cold, selected_hot) = if ids.is_empty() {
-        (String::new(), String::new())
+    let (selected_cold, selected_hot, selected_replacements) = if ids.is_empty() {
+        (String::new(), String::new(), String::new())
     } else {
         (
             format!("AND c.id IN ({ids})"),
             format!("WHERE id IN ({ids})"),
+            format!("AND h.id IN ({ids})"),
         )
     };
     Ok(format!(
         "(WITH cold_raw AS NOT MATERIALIZED ({raw}) SELECT {projection} FROM cold_raw c {join}
-         WHERE NOT EXISTS(SELECT 1 FROM {native} h WHERE {}) {purge} {selected_cold}
+         WHERE NOT EXISTS(SELECT 1 FROM {native} h WHERE {} {selected_replacements}) {purge} {selected_cold}
          UNION ALL SELECT * FROM {native} {selected_hot})",
         same("c", "h")
     ))
@@ -476,13 +477,20 @@ pub(crate) fn read_selected<'a>(
     tables: &[&str],
     scope: &RecordScope<'_>,
 ) -> Result<ReadSnapshot<'a>> {
+    let started = std::time::Instant::now();
     let files = s.archive_files.read()?;
+    let locked = std::time::Instant::now();
     s.conn.execute_batch("BEGIN")?;
     let guard = ReadSnapshot {
         conn: &s.conn,
         _files: files,
     };
     install_selected(s, tables, scope)?;
+    tracing::trace!(
+        archive_wait_us = (locked - started).as_micros() as u64,
+        snapshot_setup_us = locked.elapsed().as_micros() as u64,
+        "analytics snapshot"
+    );
     Ok(guard)
 }
 pub(crate) fn install_views(s: &Store) -> Result<Vec<&'static str>> {
