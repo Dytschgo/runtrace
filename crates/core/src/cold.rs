@@ -526,7 +526,7 @@ fn install_selected(
 
 pub(crate) fn backfill_record_bounds(conn: &Connection) -> Result<()> {
     conn.execute_batch(include_str!(
-        "../../../migrations/010_cold_record_bounds.sql"
+        "../../../migrations/012_cold_record_bounds.sql"
     ))?;
     let missing: Vec<(i64, String)> = conn.prepare(
         "SELECT generation,path FROM cold_segments m WHERE table_name='records'
