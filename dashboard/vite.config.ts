@@ -49,8 +49,51 @@ function preloadFonts(): Plugin {
   };
 }
 
+/** Which file under src/pages each lazily loaded page lives in (App.tsx). The Overview ships with the app. */
+const PAGE_FILES: Record<string, string> = {
+  Activity: 'ActivityPage', Models: 'Models', Harnesses: 'Harnesses', Projects: 'Projects', Cost: 'Cost', Threads: 'Threads',
+  'Agent Trees': 'AgentTrees', 'Tool Calls': 'ToolCalls', 'Quota and Resets': 'Quota', Storage: 'Storage', 'Data Quality': 'DataQuality',
+  Settings: 'Settings', Search: 'SearchPage',
+};
+
+/**
+ * Inlines early.js at the top of index.html with the code files each page needs, so the opened page's code and first
+ * data are asked for while the app itself downloads, instead of one after the other.
+ */
+function earlyData(): Plugin {
+  return {
+    name: 'runtrace-early-data',
+    apply: 'build',
+    transformIndexHtml: {
+      order: 'post',
+      handler(_html, ctx) {
+        const bundle = ctx.bundle ?? {};
+        const chunks = Object.values(bundle).filter((c) => c.type === 'chunk');
+        const entry = chunks.find((c) => c.type === 'chunk' && c.isEntry);
+        const shipped = new Set(entry && entry.type === 'chunk' ? [entry.fileName, ...entry.imports] : []);
+        const map: Record<string, string[]> = {};
+        for (const [page, file] of Object.entries(PAGE_FILES)) {
+          const chunk = chunks.find((c) => c.type === 'chunk' && c.facadeModuleId?.replaceAll('\\', '/').endsWith(`/src/pages/${file}.tsx`));
+          if (!chunk || chunk.type !== 'chunk') continue;
+          const files = new Set<string>();
+          const walk = (name: string) => {
+            if (files.has(name) || shipped.has(name)) return;
+            files.add(name);
+            const c = bundle[name];
+            if (c && c.type === 'chunk') c.imports.forEach(walk);
+          };
+          walk(chunk.fileName);
+          map[page] = [...files].map((f) => `/${f}`);
+        }
+        const code = fs.readFileSync(path.resolve(__dirname, 'early.js'), 'utf8');
+        return [{ tag: 'script', children: `window.__rtChunks=${JSON.stringify(map)};\n${code}`, injectTo: 'head-prepend' as const }];
+      },
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), precompress(), preloadFonts()],
+  plugins: [react(), precompress(), preloadFonts(), earlyData()],
   build: {
     chunkSizeWarningLimit: 700,
     rollupOptions: {

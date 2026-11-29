@@ -1,6 +1,7 @@
 import { ModelName } from '../components/model';
 import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { StackedDays, type StackSeries, Legend } from '../components/charts';
+import { StackedDays } from '../components/bars';
+import { Legend, type StackSeries } from '../components/legend';
 import { DataTable, type Column } from '../components/DataTable';
 import { Async, ChartPanel, NoRecords, NotYetPage, PageHeader, Panel, RankedBars, Segmented, SelectField, SkeletonRows, Unknown } from '../components/ui';
 import { stackByDay, weeklyWhenLong, type DayStack } from '../lib/analytics';

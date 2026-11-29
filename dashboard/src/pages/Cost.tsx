@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { ChevronRight, ExternalLink } from 'lucide-react';
-import { StackedDays } from '../components/charts';
+import { StackedDays } from '../components/bars';
 import { DataTable, type Column } from '../components/DataTable';
 import { ModelName } from '../components/model';
 import { AppLink, Async, ChartPanel, DisclosurePanel, NotLoaded, NotYetPage, PageHeader, Panel, plural, RankedBars, ShareStrip, Skeleton, SkeletonRows, Stat, StatRow, Unknown } from '../components/ui';

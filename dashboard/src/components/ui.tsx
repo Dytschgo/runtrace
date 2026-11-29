@@ -278,7 +278,8 @@ export function Stat({ label, value, sub, tone }: { label: string; value: ReactN
       <dt>{label}</dt>
       <dd>
         <span className="stat-value">{value}</span>
-        {sub && <small>{sub}</small>}
+        {/* Always a line, so a figure whose note arrives later does not grow the row. */}
+        <small>{sub || ' '}</small>
       </dd>
     </div>
   );

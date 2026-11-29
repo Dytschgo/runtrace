@@ -2,7 +2,7 @@ import { hasTurnUsage } from '../lib/entities';
 import { ModelName } from '../components/model';
 import { useMemo, useState } from 'react';
 import { ChevronRight, Folder } from 'lucide-react';
-import { ActivityChart } from '../components/charts';
+import { ActivityChart } from '../components/lazyCharts';
 import { DataTable, type Column } from '../components/DataTable';
 import { TokenFacts } from '../components/tokens';
 import { AppLink, Async, ChartPanel, EmptyState, NoRecords, NotLoaded, PageHeader, Panel, plural, RankedBars, ShareStrip, Skeleton, Sparkline, SkeletonRows, Stat, StatRow, Tag, Tokens, Unknown, NotYetPage } from '../components/ui';
@@ -165,6 +165,7 @@ export default function Projects() {
       )}
       {list.length > 0 && (loading || (hasTokens && rows.some((r) => (r.tokens ?? 0) > 0))) && (
         <Panel title="Share of reported tokens" className="share-panel">
+          {loading && <div className="share-slot skeleton" role="status" aria-label="Loading the share of tokens" />}
           {!loading && <ShareStrip label="Tokens by project" legend={8} note={rows.some((r) => r.atLeast) ? 'Some projects are lower bounds (≥ below)' : undefined} items={rows.map((r) => ({ key: r.id, text: r.name, label: r.name, value: r.tokens ?? 0, color: projectColor(r.id), dashed: dashedIds.has(r.id), href: hrefPatch({ project: r.id }) }))} />}
         </Panel>
       )}

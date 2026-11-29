@@ -175,7 +175,14 @@ export function TimeSlider() {
     return d;
   }, [slots, max]);
 
-  if (hourly.isPending) return <div className="ts ts-loading"><div className="skeleton ts-skeleton" role="status" aria-label="Loading time range" /></div>;
+  // The placeholder has the slider's own rows and sizes, so the page below does not move when the track arrives.
+  if (hourly.isPending) return (
+    <div className="ts ts-placeholder" role="status" aria-label="Loading time range">
+      <div className="ts-read" aria-hidden="true"><b>&nbsp;</b></div>
+      <div className="ts-zoom" aria-hidden="true"><span className="icon-btn" /><span className="icon-btn" /><span className="icon-btn" /></div>
+      <div className="ts-rail skeleton" aria-hidden="true" />
+    </div>
+  );
   if (hourly.isError) return <div className="ts ts-loading"><span className="fine">Time track unavailable. The presets still work.</span> <button type="button" className="link-btn" onClick={() => hourly.refetch()}>Retry</button></div>;
   if (n < 2) return null;
 

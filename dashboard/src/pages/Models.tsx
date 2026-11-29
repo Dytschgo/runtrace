@@ -1,6 +1,8 @@
 import { useMemo } from 'react';
 import { modelIcon } from '../lib/icons';
-import { OTHER_COLOR, seriesColor, StackedDays, type StackSeries } from '../components/charts';
+import { StackedDays } from '../components/bars';
+import type { StackSeries } from '../components/legend';
+import { OTHER_COLOR, seriesColor } from '../lib/modelColors';
 import { DataTable, type Column } from '../components/DataTable';
 import { CHART_MODELS, MixBar, MixKey, TokenFacts, useTokenStack } from '../components/tokens';
 import { ModelName } from '../components/model';

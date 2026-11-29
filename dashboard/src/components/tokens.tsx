@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { stackByDay, type TokenSummary } from '../lib/analytics';
 import type { TurnRow } from '../lib/entities';
 import { fmtCompact, fmtInt, fmtPct, isKnown, localParts } from '../lib/format';
-import type { StackSeries } from './charts';
+import type { StackSeries } from './legend';
 import { OTHER_COLOR, seriesColor } from '../lib/modelColors';
 import { CoverageBar, Hint, Unknown } from './ui';
 

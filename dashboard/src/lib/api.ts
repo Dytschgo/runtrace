@@ -9,12 +9,29 @@ export class ApiError extends Error {
   }
 }
 
+declare global { interface Window { __rtEarly?: Record<string, Promise<Response>> } }
+
+/** How long after the page opened an answer read ahead is still fresh enough to use. */
+const EARLY_FRESH_MS = 20_000;
+
+/**
+ * Early data: index.html asks for the opened page's first reads before the app has loaded (dashboard/early.js). Each
+ * answer is taken once, by its exact URL, while the page is new; anything else is fetched as usual.
+ */
+export function takeEarly(url: string): Promise<Response> | null {
+  const early = typeof window === 'undefined' ? undefined : window.__rtEarly;
+  const answer = early?.[url];
+  if (!answer) return null;
+  delete early[url];
+  return performance.now() < EARLY_FRESH_MS ? answer : null;
+}
+
 export async function getJson<T>(route: string, params?: URLSearchParams, signal?: AbortSignal): Promise<T> {
   const qs = params?.toString();
   const url = `/api/v1/${route}${qs ? `?${qs}` : ''}`;
   let res: Response;
   try {
-    res = await fetch(url, { signal, headers: { Accept: 'application/json' } });
+    res = await (takeEarly(url) ?? fetch(url, { signal, headers: { Accept: 'application/json' } }));
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
     throw new ApiError('offline', 'The local analytics service is not responding.');

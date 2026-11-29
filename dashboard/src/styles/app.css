@@ -61,6 +61,7 @@
 .ts-zoom { display: flex; align-items: center; }
 .ts-loading { grid-template-columns: minmax(0, 1fr); }
 .ts-skeleton { block-size: 2.1rem; }
+.ts-placeholder .ts-rail { cursor: default; }
 .ts-read { display: flex; align-items: baseline; gap: 0.45rem; white-space: nowrap; min-inline-size: 8.4rem; }
 .ts-read b { color: var(--ink-1); font-size: var(--text-sm); font-weight: 560; letter-spacing: -0.01em; }
 .ts-read span { color: var(--ink-3); font-size: var(--text-xs); }
@@ -1279,3 +1280,27 @@ th { text-transform: none; letter-spacing: 0; }
 @media (max-width: 560px) {
   .collector-notice { inset-block-end: 0.5rem; padding: 0.45rem 2.3rem 0.45rem 0.7rem; gap: 0.1rem 0.6rem; font-size: var(--text-xs); }
 }
+/* Placeholders sized like what replaces them, so nothing below moves when it arrives. */
+.share-slot { block-size: 2.4rem; }
+@container (width < 34rem) { .share-slot { block-size: 4.9rem; } }
+.dq-verdict-wrap { min-block-size: 6rem; }
+.eff-slot { block-size: 11.8rem; }
+@container (width < 34rem) { .eff-slot { block-size: 19.2rem; } .share-slot { block-size: 6.6rem; } }
+/* A lead computed from data is often a line longer than the one shown while it loads; on a phone two lines are held. */
+@media (max-width: 760px) { .page-head p { min-block-size: calc(2 * 1.5em); } }
+/* Two lines held for a note that wraps on a phone, so the row does not grow when the numbers arrive. */
+.eff-sub-slot { display: inline-block; min-block-size: 1.5em; }
+@container (width < 34rem) { .eff-sub-slot { min-block-size: 3em; } }
+.activity-slot { block-size: 294px; }
+@media (max-width: 760px) { .activity-slot { block-size: 559px; } }
+
+/* Daily bars in plain SVG (components/bars.tsx). */
+.bars { position: relative; }
+.bars-y { position: absolute; inset-block: 0; inset-inline-start: 0; }
+.bars-y span { position: absolute; inset-inline-end: 6px; translate: 0 -50%; color: var(--ink-3); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.bars-plot { position: absolute; inset-block-start: 0; overflow: visible; touch-action: pan-y; }
+.bars-grid { stroke: var(--line); }
+.bars-base { stroke: var(--line-strong); }
+.bars-x { fill: var(--ink-3); font-size: 11px; }
+.bars-hover { fill: var(--wash); }
+.bars-tip { position: absolute; inset-block-start: 0; pointer-events: none; z-index: 5; }
