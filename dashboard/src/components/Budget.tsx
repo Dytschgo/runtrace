@@ -187,15 +187,15 @@ function HeadroomCheck({ providers }: { providers: string[] }) {
             <h3>{d.allowed ? <CircleCheck size={15} aria-hidden="true" /> : <TriangleAlert size={15} aria-hidden="true" />}{d.allowed ? 'This estimate fits' : 'This estimate would be refused'}</h3>
             {d.reason && <p className="fine">{d.reason}</p>}
             {d.constraints?.length ? (
-              <div className="table-scroll" tabIndex={0} role="region" aria-label="Headroom by limit">
+              <div className="table-scroll card-table" tabIndex={0} role="region" aria-label="Headroom by limit">
                 <table>
                   <thead><tr><th scope="col">Limit</th><th scope="col" className="num">Set at</th><th scope="col" className="num">Headroom now</th><th scope="col" className="num">Left after this estimate</th></tr></thead>
                   <tbody>{d.constraints.map((c, i) => (
                     <tr key={i}>
                       <td>{describe(c)}{c.problem && <small className="fine" style={{ display: 'block' }}>{c.problem}</small>}</td>
-                      <td className="num">{amount(c.resource, c.limit)}</td>
-                      <td className="num" title="What the limit leaves after usage, open reservations and, for quota, the forecast at the reset.">{c.headroom === null ? <Unknown label="Unknown" why={c.problem ?? 'Not measured.'} /> : <span className={c.headroom < 0 ? 'status status-crit' : undefined}>{amount(c.resource, c.headroom)}</span>}</td>
-                      <td className="num" title="Headroom minus the estimate with its margin. Below zero, the estimate is refused.">{c.remaining === null ? <Unknown label="Unknown" why={c.problem ?? 'Not measured.'} /> : <span className={c.remaining < 0 ? 'status status-crit' : undefined}>{amount(c.resource, c.remaining)}</span>}</td>
+                      <td className="num" data-label="Set at">{amount(c.resource, c.limit)}</td>
+                      <td className="num" data-label="Headroom now" title="What the limit leaves after usage, open reservations and, for quota, the forecast at the reset.">{c.headroom === null ? <Unknown label="Unknown" why={c.problem ?? 'Not measured.'} /> : <span className={c.headroom < 0 ? 'status status-crit' : undefined}>{amount(c.resource, c.headroom)}</span>}</td>
+                      <td className="num" data-label="Left after this estimate" title="Headroom minus the estimate with its margin. Below zero, the estimate is refused.">{c.remaining === null ? <Unknown label="Unknown" why={c.problem ?? 'Not measured.'} /> : <span className={c.remaining < 0 ? 'status status-crit' : undefined}>{amount(c.resource, c.remaining)}</span>}</td>
                     </tr>
                   ))}</tbody>
                 </table>
