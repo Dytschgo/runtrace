@@ -4,7 +4,7 @@ use rand::RngCore;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 pub fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
@@ -31,48 +31,61 @@ pub struct Protected {
 }
 static ATOMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9_+/=-]{32,}\b").unwrap());
 pub fn redact(s: &str) -> (String, usize, Vec<String>) {
-    let mut out = s.to_owned();
+    let mut out = Cow::Borrowed(s);
     let mut count = 0;
     let mut categories = vec![];
     for (name, re) in PATTERNS.iter() {
-        let n = re.find_iter(&out).count();
-        if n > 0 {
-            count += n;
+        let mut matches = re.find_iter(&out).peekable();
+        if matches.peek().is_some() {
+            let replacement = format!("[REDACTED:{name}]");
+            let mut replaced = String::with_capacity(out.len());
+            let mut end = 0;
+            for hit in matches {
+                replaced.push_str(&out[end..hit.start()]);
+                replaced.push_str(&replacement);
+                end = hit.end();
+                count += 1;
+            }
+            replaced.push_str(&out[end..]);
             categories.push(name.to_string());
-            out = re
-                .replace_all(&out, format!("[REDACTED:{name}]"))
-                .into_owned();
+            out = Cow::Owned(replaced);
         }
     }
     // Conservatively remove long high-entropy atoms, including opaque session tokens.
-    let atoms = &*ATOMS;
-    out = atoms
-        .replace_all(&out, |cap: &regex::Captures| {
-            let x = &cap[0];
-            let mut freq = [0f64; 256];
-            for b in x.bytes() {
-                freq[b as usize] += 1.;
-            }
-            let entropy: f64 = freq
-                .iter()
-                .filter(|v| **v > 0.)
-                .map(|v| {
-                    let p = v / x.len() as f64;
-                    -p * p.log2()
-                })
-                .sum();
-            if entropy > 4.3 {
-                count += 1;
-                categories.push("high_entropy".into());
-                "[REDACTED:high_entropy]".to_string()
-            } else {
-                x.to_string()
-            }
-        })
-        .into_owned();
+    let mut replaced = None;
+    let mut end = 0;
+    for hit in ATOMS.find_iter(&out) {
+        let x = hit.as_str();
+        // ATOMS matches ASCII only. Keep the original histogram order and
+        // floating-point calculation so borderline classifications stay stable.
+        let mut freq = [0f64; 128];
+        for b in x.bytes() {
+            freq[b as usize] += 1.;
+        }
+        let entropy: f64 = freq
+            .iter()
+            .filter(|v| **v > 0.)
+            .map(|v| {
+                let p = v / x.len() as f64;
+                -p * p.log2()
+            })
+            .sum();
+        if entropy > 4.3 {
+            let replaced = replaced.get_or_insert_with(|| String::with_capacity(out.len()));
+            replaced.push_str(&out[end..hit.start()]);
+            replaced.push_str("[REDACTED:high_entropy]");
+            end = hit.end();
+            count += 1;
+        }
+    }
+    if let Some(mut replaced) = replaced {
+        replaced.push_str(&out[end..]);
+        out = Cow::Owned(replaced);
+        categories.push("high_entropy".into());
+    }
     categories.sort();
     categories.dedup();
-    (out, count, categories)
+    (out.into_owned(), count, categories)
 }
 pub fn key(create: bool) -> Result<[u8; 32]> {
     let entry = keyring::Entry::new("t3-usage-intelligence", "content-key-v1")?;

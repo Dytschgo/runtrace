@@ -1808,6 +1808,50 @@ fn deferring_between_projects_preserves_commits_and_catches_up() {
 }
 
 #[test]
+fn full_import_refreshes_thread_snapshot_after_source_changes() {
+    let (_tmp, c) = fixture();
+    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    let date = "2026-01-01T00:00:00Z";
+    source
+        .execute(
+            "INSERT INTO projection_projects VALUES ('z','Later',?,?,NULL)",
+            [date, date],
+        )
+        .unwrap();
+    let s = Store::open(&c).unwrap();
+    let mut checks = 0;
+    let report = importer::import_while(&c, &s, &Options::default(), || {
+        checks += 1;
+        if checks == 3 {
+            let thread = json!({"id":"late","projectId":"z","title":"Late thread",
+                                "createdAt":date,"updatedAt":date});
+            source
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,'z')",
+                    rusqlite::params![thread.to_string(), date],
+                )
+                .unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(report["projects_synced"], 2);
+    let threads: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM records WHERE kind='thread' AND project_id='z'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(threads, 1);
+    assert_eq!(
+        importer::import(&c, &s, &Options::default()).unwrap()["changed"],
+        0
+    );
+}
+
+#[test]
 fn one_failed_project_does_not_block_other_project_discovery() {
     let (_tmp, c) = fixture();
     let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();

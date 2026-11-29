@@ -348,6 +348,39 @@ fn compact_selected(
     let archive_directory = std::path::absolute(&c.storage.archive_path)?;
     std::fs::create_dir_all(&archive_directory)?;
     crate::storage::retain_content(&s.conn, c.storage.content_retention_days)?;
+    if matches!(selection, Selection::Batch(_)) {
+        // The importer has already committed this bounded batch and its
+        // pending intent. Register all of its verified files in one commit.
+        // A crash before that commit leaves the hot rows and intent available
+        // for recovery, including when some files have already been renamed.
+        let mut files = Vec::new();
+        s.conn
+            .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
+        let report = compact_segments(
+            c,
+            s,
+            selection,
+            &archive_directory,
+            &mut hook,
+            Some(&mut files),
+        );
+        let paths = files
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .collect::<Vec<_>>();
+        return finish_publication(&s.conn, report, &paths, &mut hook);
+    }
+    compact_segments(c, s, selection, &archive_directory, &mut hook, None)
+}
+
+fn compact_segments(
+    c: &Config,
+    s: &Store,
+    selection: Selection<'_>,
+    archive_directory: &std::path::Path,
+    hook: &mut impl FnMut(&str) -> Result<()>,
+    mut batch_files: Option<&mut Vec<std::path::PathBuf>>,
+) -> Result<Value> {
     let cutoff = match selection {
         Selection::Age(at) => Some(at),
         Selection::Batch(_) => None,
@@ -411,8 +444,12 @@ fn compact_selected(
             ));
             let temporary = final_path.with_extension("parquet.tmp");
             let file = temporary.to_string_lossy().replace('\\', "/");
-            s.conn
-                .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
+            if let Some(files) = batch_files.as_deref_mut() {
+                files.extend([temporary.clone(), final_path.clone()]);
+            } else {
+                s.conn
+                    .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
+            }
             let result = (|| {
                 // Membership filters can change scan order. Sort this bounded
                 // slice to match the exact verifier's physical-row sequence.
@@ -469,40 +506,52 @@ fn compact_selected(
                 hook("before_commit")?;
                 Ok::<_, anyhow::Error>(count)
             })();
-            let result = result.and_then(|count| {
-                s.conn.execute_batch("COMMIT")?;
-                hook("after_commit")?;
-                Ok(count)
-            });
-            match result {
-                Ok(count) => {
-                    moved += count;
-                    segments += 1;
-                }
-                Err(error) => {
-                    // COMMIT can fail after the engine has already ended the
-                    // transaction. Establish a fresh snapshot before deciding
-                    // whether its files are still unregistered.
-                    let rollback = s.conn.execute_batch("ROLLBACK");
-                    if let Err(cleanup) = remove_uncommitted_files(
-                        &s.conn,
-                        &[temporary.as_path(), final_path.as_path()],
-                    ) {
-                        return Err(error.context(format!(
-                            "Publication file cleanup deferred: {cleanup:#}; initial rollback: {}",
-                            rollback
-                                .err()
-                                .map_or_else(|| "confirmed".into(), |e| e.to_string())
-                        )));
-                    }
-                    return Err(error);
-                }
-            }
+            let count = if batch_files.is_some() {
+                result?
+            } else {
+                finish_publication(
+                    &s.conn,
+                    result,
+                    &[temporary.as_path(), final_path.as_path()],
+                    hook,
+                )?
+            };
+            moved += count;
+            segments += 1;
         }
     }
     Ok(
         json!({"moved_rows":moved,"segments":segments,"cutoff_epoch_us":cutoff,"copy_verified":true,"restore_verified":true}),
     )
+}
+
+fn finish_publication<T>(
+    conn: &Connection,
+    result: Result<T>,
+    paths: &[&std::path::Path],
+    hook: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<T> {
+    let result = result.and_then(|value| {
+        conn.execute_batch("COMMIT")?;
+        hook("after_commit")?;
+        Ok(value)
+    });
+    if result.is_err() {
+        // COMMIT can fail after making files durable. Establish a fresh
+        // snapshot before deciding whether the files are still unregistered.
+        let rollback = conn.execute_batch("ROLLBACK");
+        if let Err(cleanup) = remove_uncommitted_files(conn, paths) {
+            return result.with_context(|| {
+                format!(
+                    "Publication file cleanup deferred: {cleanup:#}; initial rollback: {}",
+                    rollback
+                        .err()
+                        .map_or_else(|| "confirmed".into(), |e| e.to_string())
+                )
+            });
+        }
+    }
+    result
 }
 
 /// After a rollback attempt, establish and close an independent read snapshot.
@@ -617,6 +666,61 @@ pub fn maintain_due(c: &Config, s: &Store) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_offline_batch_rolls_back_earlier_segment_registration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut c: Config = toml::from_str(include_str!("../../../config/default.toml")).unwrap();
+        c.storage.duckdb_path = tmp.path().join("test.duckdb").to_string_lossy().into();
+        let archive = tmp.path().join("archive");
+        c.storage.archive_path = archive.to_string_lossy().into();
+        let s = Store::open(&c).unwrap();
+        let at = now();
+        s.put(
+            "local",
+            "tool",
+            "synthetic",
+            "project",
+            "thread",
+            "run",
+            &at,
+            &at,
+            "partial",
+            "fixture",
+            json!({"content_redacted":"synthetic"}),
+        )
+        .unwrap();
+        let ids = [crate::storage::id("local", "tool", "synthetic")];
+        let mut segments = 0;
+        let result = compact_selected(&c, &s, Selection::Batch(&ids), |stage| {
+            if stage == "before_commit" {
+                segments += 1;
+                ensure!(segments < 2, "Simulated failure after the second segment");
+            }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(segments, 2);
+        assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 0);
+        let counts = s
+            .conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM records), (SELECT count(*) FROM events),
+                    (SELECT count(*) FROM cold_segments)",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(counts, (1, 1, 0));
+        assert_eq!(spill_committed(&c, &s, &ids).unwrap()["moved_rows"], 2);
+        assert_eq!(verify(&s).unwrap()["verified_cold_segments"], 2);
+    }
     #[test]
     fn quota_sampling_commits_while_cold_publication_is_uncommitted() {
         let temp = tempfile::tempdir().unwrap();

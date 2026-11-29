@@ -250,6 +250,14 @@ impl Store {
     /// set-based statements instead of a round trip each, which is what makes reading another computer fast.
     /// The caller owns the transaction. Returns how many records changed.
     pub fn put_many(&self, instance: &str, incoming: Vec<Incoming>) -> Result<usize> {
+        Ok(self.put_many_changed(instance, incoming)?.len())
+    }
+
+    pub(crate) fn put_many_changed(
+        &self,
+        instance: &str,
+        incoming: Vec<Incoming>,
+    ) -> Result<Vec<String>> {
         struct Ready {
             key: String,
             digest: String,
@@ -271,25 +279,24 @@ impl Store {
             }
         }
         if ready.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
-        // Keys are hex digests, so they can be listed literally.
-        anyhow::ensure!(
-            ready
-                .iter()
-                .all(|r| r.key.bytes().all(|b| b.is_ascii_hexdigit())),
-            "Record ids must be hex digests"
-        );
-        let keys = ready
-            .iter()
-            .map(|r| format!("('{}')", r.key))
-            .collect::<Vec<_>>()
-            .join(",");
+        self.conn
+            .execute_batch("CREATE OR REPLACE TEMP TABLE put_many_keys(id VARCHAR)")?;
+        {
+            let mut keys = self.conn.appender("put_many_keys")?;
+            for row in &ready {
+                keys.append_row(params![row.key])?;
+            }
+            keys.flush()?;
+        }
         let mut old = std::collections::HashMap::new();
         {
-            let mut stmt = self.conn.prepare(&format!(
-                "WITH k(id) AS (VALUES {keys}) SELECT r.id,r.payload_hash,r.source_updated_at FROM records r JOIN k USING(id) UNION ALL SELECT c.id,c.payload_hash,c.source_updated_at FROM cold_record_keys c JOIN k USING(id) WHERE NOT EXISTS(SELECT 1 FROM records h WHERE h.id=c.id)"
-            ))?;
+            let mut stmt = self.conn.prepare(
+                "SELECT r.id,r.payload_hash,r.source_updated_at FROM records r JOIN put_many_keys USING(id)
+                 UNION ALL SELECT c.id,c.payload_hash,c.source_updated_at FROM cold_record_keys c JOIN put_many_keys USING(id)
+                 WHERE NOT EXISTS(SELECT 1 FROM records h WHERE h.id=c.id)"
+            )?;
             for row in stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -300,6 +307,7 @@ impl Store {
                 old.insert(k, v);
             }
         }
+        self.conn.execute_batch("DROP TABLE put_many_keys")?;
         let mut changed = Vec::new();
         for r in ready {
             match old.get(&r.key) {
@@ -319,7 +327,7 @@ impl Store {
             }
         }
         if changed.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS put_many_stage AS SELECT id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,CAST(data AS VARCHAR) AS data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc FROM records LIMIT 0; DELETE FROM put_many_stage")?;
         let captured = now();
@@ -389,24 +397,51 @@ impl Store {
             ",search_text,",
             ",lower(json_extract_string(data,'$.content_redacted')),",
         );
+        let conflict = if old.is_empty() {
+            String::new()
+        } else {
+            format!(" ON CONFLICT(id) DO UPDATE SET {RECORD_UPDATE}")
+        };
         self.conn.execute_batch(&format!(
-            "INSERT INTO records ({columns}) SELECT {selected} FROM put_many_stage ON CONFLICT(id) DO UPDATE SET {RECORD_UPDATE}"
+            "INSERT INTO records ({columns}) SELECT {selected} FROM put_many_stage{conflict}"
         ))?;
-        // The same event identity `put` gives: a hash of the record id and its digest.
-        let events: Vec<(String, String)> = changed
-            .iter()
-            .map(|r| (hash(&format!("{}:{}", r.key, r.digest)), r.key.clone()))
-            .collect();
-        self.conn.execute_batch("CREATE TEMP TABLE IF NOT EXISTS put_many_events(event_id VARCHAR, id VARCHAR); DELETE FROM put_many_events")?;
-        {
-            let mut appender = self.conn.appender("put_many_events")?;
-            for (event_id, key) in &events {
-                appender.append_row(params![event_id, key])?;
-            }
-            appender.flush()?;
+        // Keep the same event identity as `put`, including a re-observation
+        // of content that already has an event in cold storage.
+        self.conn.execute_batch(
+            "INSERT INTO events
+             SELECT s.event_id,s.id,s.kind||'.observed',s.occurred_at,s.captured_at,s.payload_hash,s.instance_id,s.project_id,s.thread_id,s.capture_quality,s.capture_source,s.source_version,s.source_updated_at
+             FROM (SELECT *,sha256(id||':'||payload_hash) AS event_id FROM put_many_stage) s
+             WHERE NOT EXISTS(SELECT 1 FROM cold_event_keys c WHERE c.event_id=s.event_id)
+             ON CONFLICT DO NOTHING;
+             DELETE FROM put_many_stage",
+        )?;
+        Ok(changed.into_iter().map(|r| r.key).collect())
+    }
+
+    pub(crate) fn save_revisions(
+        &self,
+        instance: &str,
+        revisions: std::collections::HashMap<(&'static str, String), String>,
+    ) -> Result<()> {
+        if revisions.is_empty() {
+            return Ok(());
         }
-        self.conn.execute_batch("INSERT INTO events SELECT e.event_id,s.id,s.kind||'.observed',s.occurred_at,s.captured_at,s.payload_hash,s.instance_id,s.project_id,s.thread_id,s.capture_quality,s.capture_source,s.source_version,s.source_updated_at FROM put_many_stage s JOIN put_many_events e USING(id) WHERE NOT EXISTS(SELECT 1 FROM cold_event_keys c WHERE c.event_id=e.event_id) ON CONFLICT DO NOTHING; DELETE FROM put_many_stage; DELETE FROM put_many_events")?;
-        Ok(changed.len())
+        self.conn.execute_batch(
+            "CREATE OR REPLACE TEMP TABLE import_revisions(kind VARCHAR, source_id VARCHAR, revision VARCHAR)",
+        )?;
+        let mut appender = self.conn.appender("import_revisions")?;
+        for ((kind, source), revision) in &revisions {
+            appender.append_row(params![kind, source, revision])?;
+        }
+        appender.flush()?;
+        drop(appender);
+        self.conn.execute(
+            "INSERT INTO source_revisions SELECT ?,kind,source_id,revision FROM import_revisions
+             ON CONFLICT(instance_id,kind,source_id) DO UPDATE SET revision=excluded.revision",
+            [instance],
+        )?;
+        self.conn.execute_batch("DROP TABLE import_revisions")?;
+        Ok(())
     }
     pub fn rows(&self, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
         let mut stmt = self.conn.prepare(sql)?;
