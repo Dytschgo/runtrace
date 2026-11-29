@@ -18,7 +18,7 @@ pub fn run(c: &Config, s: &Store) -> Result<Value> {
         quota_alerts::dispatch(
             s,
             true,
-            now.timestamp_millis(),
+            clock().timestamp_millis(),
             readings["data"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -62,10 +62,14 @@ try {
   while([DateTime]::UtcNow -lt $until) {[System.Windows.Forms.Application]::DoEvents();[Threading.Thread]::Sleep(50)}
 } finally {$notice.Dispose()}
 "#;
-    let title = format!("Runtrace quota: {}% warning", alert.threshold);
+    let title = "Runtrace quota forecast";
+    let time = alert
+        .limit_hit_at
+        .with_timezone(&chrono::Local)
+        .format("%H:%M");
     let body = format!(
-        "{} / {}: {:.1}% left. Reset: {}",
-        alert.provider, alert.window, alert.remaining_percentage, alert.reset_at
+        "{} / {}: At this pace you will hit the limit at {}. {:.1}% left.",
+        alert.provider, alert.window, time, alert.remaining_percentage
     );
     let mut child = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])

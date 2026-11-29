@@ -1,8 +1,6 @@
-import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { forecast } from './forecast.mjs';
+import { replayNative } from './forecast.mjs';
 
 const MINUTE = 60_000;
 const HORIZON = 180 * MINUTE;
@@ -41,7 +39,7 @@ function splitWindows(samples, summaries) {
     const key = keyOf(row, resetAt);
     if (!Number.isFinite(row.used_percentage)) throw new Error('Invalid quota percentage');
     if (!groups.has(key)) groups.set(key, { key, resetAt, readings: [] });
-    groups.get(key).readings.push({ at, used: row.used_percentage, resetAt, row });
+    groups.get(key).readings.push({ at, used: row.used_percentage });
   }
 
   const eligible = [];
@@ -66,18 +64,14 @@ function splitWindows(samples, summaries) {
   }
   eligible.sort((a, b) => a.startAt - b.startAt || (a.key < b.key ? -1 : Number(a.key > b.key)));
   const tuningCount = Math.floor(eligible.length * 0.4);
-  return { exportAt, groupCount: groups.size, tuningCount, test: eligible.slice(tuningCount) };
+  return { exportAt, groupCount: groups.size, tuningCount, eligible };
 }
 
-function forecastErrors(window) {
-  const { startAt, resetAt, minutes, provider, kind } = window;
-  const context = { startAt, resetAt, minutes, provider, kind };
-  const readings = window.readings.map(({ at, used }) => ({ at, used, resetAt }));
+function forecastTargets({ startAt, resetAt, readings }) {
   let lastKnown = 0;
+  let peak = 0;
   let closest = 0;
-  let targetPoints = 0;
-  const errors = [];
-  let abstained = 0;
+  const targets = [];
   for (let now = startAt + STEP; now + HORIZON <= resetAt; now += STEP) {
     const target = now + HORIZON;
     while (closest + 1 < readings.length && readings[closest + 1].at < target) closest++;
@@ -87,19 +81,13 @@ function forecastErrors(window) {
       : readings[closest];
     if (Math.abs(actual.at - target) > TOLERANCE) continue;
 
-    targetPoints++;
-    while (lastKnown < readings.length && readings[lastKnown].at <= now) lastKnown++;
-    const prefix = readings.slice(0, lastKnown);
-    let predicted = forecast(context, prefix, now, target);
-    // An abstention still leaves the user looking at the current reading, so it is scored as "no change":
-    // the latest observed usage (0 before the first reading). Abstaining can never lower the error.
-    if (predicted === null) {
-      abstained++;
-      predicted = prefix.length ? prefix.reduce((peak, reading) => Math.max(peak, reading.used), 0) : 0;
+    while (lastKnown < readings.length && readings[lastKnown].at <= now) {
+      peak = Math.max(peak, readings[lastKnown].used);
+      lastKnown++;
     }
-    errors.push(Math.abs(predicted - actual.used));
+    targets.push({ now, target, actual: actual.used, noChange: peak, beforeFirstReading: lastKnown === 0 });
   }
-  return { window, targetPoints, errors, abstained };
+  return targets;
 }
 
 function mean(values) {
@@ -121,6 +109,7 @@ function forecastStats(results) {
     contributing_windows: windowMeans.length,
     target_points: results.reduce((total, result) => total + result.targetPoints, 0),
     forecast_points: points.length,
+    target_points_before_first_reading: results.reduce((total, result) => total + result.beforeFirstReading, 0),
     abstained_points_scored_as_no_change: results.reduce((total, result) => total + result.abstained, 0),
     window_mean_mae_pp: mean(windowMeans),
     window_median_mae_pp: median(windowMeans),
@@ -129,8 +118,18 @@ function forecastStats(results) {
   };
 }
 
-function forecastMetrics(test) {
-  const results = test.map(forecastErrors);
+function forecastMetrics(windows, targets, predictions) {
+  const results = windows.map((window, index) => {
+    let abstained = 0;
+    let beforeFirstReading = 0;
+    const errors = targets[index].map((target, point) => {
+      if (target.beforeFirstReading) beforeFirstReading++;
+      const predicted = predictions[index][point];
+      if (predicted === null) abstained++;
+      return Math.abs((predicted ?? target.noChange) - target.actual);
+    });
+    return { window, targetPoints: errors.length, errors, abstained, beforeFirstReading };
+  });
   const groups = new Map();
   for (const result of results) {
     const key = JSON.stringify([result.window.provider, result.window.kind]);
@@ -149,43 +148,12 @@ function forecastMetrics(test) {
   };
 }
 
-function replayWarnings(test) {
-  const cwd = fileURLToPath(new URL('../../../', import.meta.url));
-  const example = 'hcd-quota-warnings';
-  const build = spawnSync('cargo', [
-    'build', '--locked', '--workspace', '--example', example, '--message-format=json-render-diagnostics',
-  ], {
-    cwd,
-    encoding: 'utf8',
-    stdio: ['ignore', 'pipe', 'inherit'],
-    maxBuffer: 8 * 1024 * 1024,
-  });
-  if (build.error) throw build.error;
-  if (build.status !== 0) throw new Error('Native quota warning replay failed to build');
-  const executable = build.stdout.trim().split('\n').map((line) => JSON.parse(line))
-    .find((message) => message.reason === 'compiler-artifact' && message.target.name === example)?.executable;
-  if (!executable) throw new Error('Cargo did not report the quota replay executable');
-
-  const replay = spawnSync(executable, [], {
-    cwd,
-    input: JSON.stringify(test.map(({ readings }) => readings.map(({ row }) => row))),
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'inherit'],
-  });
-  if (replay.error) throw replay.error;
-  if (replay.status !== 0) throw new Error('Native quota warning replay failed');
-  const firstWarnings = JSON.parse(replay.stdout);
-  if (!Array.isArray(firstWarnings) || firstWarnings.length !== test.length
-    || firstWarnings.some((at) => at !== null && !Number.isSafeInteger(at))) {
-    throw new Error('Unexpected result from native quota warning replay');
-  }
-  return firstWarnings;
-}
-
 function warningMetrics(test, firstWarnings) {
   let limitWindows = 0;
   let successes = 0;
   let falseAlarms = 0;
+  let late = 0;
+  let noSampleWithLead = 0;
   let samplesAndEvents = 0;
   let samplesOnly = 0;
   let eventsOnly = 0;
@@ -195,6 +163,8 @@ function warningMetrics(test, firstWarnings) {
     if (firstLimit) {
       limitWindows++;
       if (warningAt !== null && firstLimit.at - warningAt >= MIN_WARNING_LEAD) successes++;
+      else if (warningAt !== null) late++;
+      if (firstLimit.at - window.readings[0].at < MIN_WARNING_LEAD) noSampleWithLead++;
       if (window.limitHits > 0) samplesAndEvents++;
       else samplesOnly++;
     } else {
@@ -211,6 +181,8 @@ function warningMetrics(test, firstWarnings) {
     limit_windows: limitWindows,
     meets_minimum_limit_windows: limitWindows >= 10,
     successful_windows: successes,
+    late_warnings: late,
+    limit_windows_without_a_sample_with_lead: noSampleWithLead,
     success_share: successShare,
     false_alarms: falseAlarms,
     replayed_weeks: weeks,
@@ -230,24 +202,32 @@ function score(fraction) {
   return Math.max(1, Math.min(10, 1 + 9 * fraction));
 }
 
-const [samplesPath, windowsPath, ...extra] = process.argv.slice(2);
-if (!samplesPath || !windowsPath || extra.length) {
-  throw new Error('Usage: node scripts/hcd/quota/replay.mjs SAMPLES_JSON WINDOWS_JSON');
+const [samplesPath, windowsPath, option, split = 'test', ...extra] = process.argv.slice(2);
+if (!samplesPath || !windowsPath || extra.length || (option && option !== '--split')
+  || (option && process.argv.length !== 6) || !['tuning', 'test'].includes(split)) {
+  throw new Error('Usage: node scripts/hcd/quota/replay.mjs SAMPLES_JSON WINDOWS_JSON [--split tuning|test]');
 }
 const samples = readExport(samplesPath);
 const summaries = readExport(windowsPath);
-const { exportAt, groupCount, tuningCount, test } = splitWindows(samples.data, summaries.data);
-const m5 = forecastMetrics(test);
-const m6 = warningMetrics(test, replayWarnings(test));
+const { exportAt, groupCount, tuningCount, eligible } = splitWindows(samples.data, summaries.data);
+const history = split === 'tuning' ? eligible.slice(0, tuningCount) : eligible;
+const first = split === 'tuning' ? 0 : tuningCount;
+const evaluated = history.slice(first);
+const targets = evaluated.map(forecastTargets);
+const { predictions, first_warnings } = replayNative(history, first, targets);
+const m5 = forecastMetrics(evaluated, targets, predictions);
+const m6 = warningMetrics(evaluated, first_warnings);
 console.log(JSON.stringify({
+  split,
   samples_sha256: samples.sha256,
   windows_sha256: summaries.sha256,
   export_time: new Date(exportAt).toISOString(),
   samples: samples.data.length,
   grouped_windows: groupCount,
-  eligible_windows: tuningCount + test.length,
+  eligible_windows: eligible.length,
   tuning_windows: tuningCount,
-  test_windows: test.length,
+  test_windows: eligible.length - tuningCount,
+  evaluated_windows: evaluated.length,
   m5,
   m6,
 }, null, 2));

@@ -10,6 +10,7 @@ pub mod privacy;
 pub mod quota;
 pub mod quota_alerts;
 pub mod quota_checks;
+pub mod quota_forecast;
 pub mod quota_sources;
 pub mod session_logs;
 pub mod storage;
