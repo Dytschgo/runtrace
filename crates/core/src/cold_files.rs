@@ -495,6 +495,10 @@ pub(super) fn retire_superseded(
             params![path, digest],
         )?;
         txn.execute("DELETE FROM cold_segments WHERE generation=?", [generation])?;
+        txn.execute(
+            "DELETE FROM cold_record_bounds WHERE generation=?",
+            [generation],
+        )?;
     }
     hook("before_retire_commit")?;
     txn.commit()?;

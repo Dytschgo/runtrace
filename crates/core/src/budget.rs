@@ -860,7 +860,7 @@ impl Budget {
                 AND json_extract_string(s.payload,'{actual_path}') IS NOT NULL
             WHERE ? IS NULL OR provider=? OR provider IS NULL"
         );
-        let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("records"))?;
+        let _snapshot = crate::cold::read_snapshot_for(&self.reader, "records")?;
         let (recorded, unknown, estimated): (Option<f64>, i64, i64) =
             self.reader.conn.prepare_cached(&sql)?.query_row(
                 params![
@@ -1005,7 +1005,7 @@ impl Budget {
                 ))
             })
             .collect();
-        let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("quota_samples"))?;
+        let _snapshot = crate::cold::read_snapshot_for(&self.reader, "quota_samples")?;
         let live = crate::analytics::live_quota_for(&self.reader, now, Some(provider), &reported)?;
         let latest = live
             .iter()

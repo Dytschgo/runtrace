@@ -335,6 +335,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                         )?;
                     }
                     s.conn.execute_batch("COMMIT")?;
+                    s.analytics_committed();
                     transaction_active.set(false);
                     if o.archive_batches {
                         resume_pending_spill(c, s, &pending_spill_key)?;
@@ -940,6 +941,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     if transaction_active.get() {
         if result.is_ok() {
             s.conn.execute_batch("COMMIT")?;
+            s.analytics_committed();
         } else if let Err(error) = s.conn.execute_batch("ROLLBACK") {
             // Preserve the initiating error if a failed commit/checkpoint has
             // already invalidated the transaction or connection.

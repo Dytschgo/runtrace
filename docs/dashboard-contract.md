@@ -22,6 +22,8 @@ Current production API is loopback port4310. Test API can run port4311 against a
 | `method` | `recent_pace_and_window_history`. |
 | `coverage` | `samples`, UTC `first_sample_at` and `last_sample_at`, and the count of completed `historical_windows` used. |
 
+The band is a heuristic range of plausible scenarios. The entire `forecast` is null when the window is expired or the data needed to project it is unavailable. Convert usage to remaining with `100 - used_percentage` and reverse the band endpoints.
+
 ## Spend budgets
 
 `GET /api/v1/budget` returns the effective policy. `PUT /api/v1/budget` replaces it with a validated JSON policy persisted in the local database. A `[budget]` TOML table and repeated `[[budget.limits]]` entries provide startup defaults. Once saved through the API, the stored policy takes precedence. An empty `limits` array uses the built-in quota ceilings alone.
@@ -63,8 +65,6 @@ For providers with one reported window, the forecast omits the recent-pace contr
 Budget endpoints return JSON objects directly. A valid check returns HTTP 200, including on denial. Read `allowed`, `reason`, `constraints`, `binding_constraint`, `quota` with reading ages and forecasts, `spend_data_age_seconds`, `suggested_smaller_estimate`, `reservation_id` and `expires_at`. A missing measurement leaves headroom null. A negative `remaining` shows how far a padded estimate is over the limit. Invalid input returns 4xx and unavailable accounting returns 503.
 
 An allowed estimate holds budget until settlement or expiry, including across service restarts. Successful reports replace holds with actuals and repeated identical settlements are idempotent. A linked import with the same provider and thread contributes the greater of the reported and observed amounts within the same accounting period. Unlinked reports and imported turns count separately. Runtrace retains ledger entries for lifetime budgets and idempotency. Native database backups and snapshot format 5 retain the ledger.
-
-The band is a heuristic range of plausible scenarios. The entire `forecast` is null when the window is expired or the data needed to project it is unavailable. Convert usage to remaining with `100 - used_percentage` and reverse the band endpoints.
 
 ## Model turn cost
 
@@ -143,3 +143,10 @@ paged list of turn costs, related tool calls, and runs with retry counts. The
 thread ID appears on multiple machines. Rows relate through `run_id` and,
 where captured, `provider_turn_id` and `attempt_ordinal`. Tool cost is null
 because the source supplies tool metadata and status without billing.
+
+## List pagination
+
+`projects`, `threads`, `agents`, `tool-calls`, `model-turns`, `search` and
+`timeline` accept `cursor=start` for the first keyset page. Reuse the same
+filters and pass the returned `next_cursor` for the next page. A null cursor
+marks the end. A cursor cannot be combined with a nonzero offset.
