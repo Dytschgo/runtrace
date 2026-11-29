@@ -4,7 +4,7 @@ import { isTypingTarget } from '../lib/keys';
 import { useIsFetching, useQueryClient } from '@tanstack/react-query';
 import {
   Activity, CalendarDays, CircleGauge, Cpu, Database, Filter, FolderKanban, Keyboard, LayoutDashboard, MessagesSquare,
-  Network, RefreshCw, Scale, Search, Settings as SettingsIcon, ShieldCheck, Wrench, X, Folder } from 'lucide-react';
+  Network, RefreshCw, Coins, Scale, Search, Settings as SettingsIcon, ShieldCheck, Wrench, X, Folder } from 'lucide-react';
 import { useCollectorReadiness, useFilters, useHealth, useLatestRecord, useMinute, useModels, useProjects, useQuota, useThreads, useUsage } from '../lib/data';
 import { collectionNotice } from '../lib/collection';
 import { QUOTA_LOW } from '../lib/quota';
@@ -24,6 +24,7 @@ const NAV: { page: PageName; icon: ReactNode; gap?: boolean }[] = [
   { page: 'Models', icon: <Cpu size={16} /> },
   { page: 'Harnesses', icon: <Scale size={16} /> },
   { page: 'Projects', icon: <FolderKanban size={16} /> },
+  { page: 'Cost', icon: <Coins size={16} /> },
   { page: 'Threads', icon: <MessagesSquare size={16} />, gap: true },
   { page: 'Agent Trees', icon: <Network size={16} /> },
   { page: 'Tool Calls', icon: <Wrench size={16} /> },
@@ -277,6 +278,10 @@ export function Shell({ children }: { children: ReactNode }) {
   const readiness = useCollectorReadiness();
   const now = useMinute();
   const notice = collectionNotice(readiness.data?.collector, readiness.data?.poll_seconds, now);
+  // Hidden for this state until it changes, so a new problem is still shown.
+  const noticeKey = readiness.isError ? 'unavailable' : notice ? `${notice.state}|${notice.title}` : '';
+  const [dismissed, setDismissed] = useState<string | null>(() => { try { return sessionStorage.getItem('runtrace.noticeHidden'); } catch { return null; } });
+  useEffect(() => { try { if (dismissed) sessionStorage.setItem('runtrace.noticeHidden', dismissed); } catch { /* only a convenience */ } }, [dismissed]);
   const searchRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const [help, setHelp] = useState(false);
@@ -339,12 +344,14 @@ export function Shell({ children }: { children: ReactNode }) {
             <button type="button" className="link-btn" onClick={() => health.refetch()}>Check again</button>
           </div>
         )}
-        {!health.isError && (notice || readiness.isError) && <div className="collector-notice" role="status">
+        {/* It floats over the foot of the window rather than pushing the page down when it arrives after the page drew. */}
+        {!health.isError && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
           <strong>{readiness.isError ? 'Collection status is unavailable.' : notice?.title}</strong>
           <span>{readiness.isError ? 'The service is reachable, but its collector status could not be read.' : notice?.detail}</span>
           {notice?.lastSync && <span>Last successful read {fmtDateTime(notice.lastSync, timezone)}.</span>}
           <AppLink href={hrefPage('Data Quality')}>Collection details</AppLink>
           <button type="button" className="link-btn" onClick={() => readiness.refetch()}>Check again</button>
+          <button type="button" className="icon-btn collector-close" aria-label="Hide this notice" title="Hide this notice" onClick={() => setDismissed(noticeKey)}><X size={14} aria-hidden="true" /></button>
         </div>}
         <div className="page" key={page}>{children}</div>
       </main>

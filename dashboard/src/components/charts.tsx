@@ -9,9 +9,9 @@ export { OTHER_COLOR, seriesColor };
 const axisTick = { fill: 'var(--ink-3)', fontSize: 11 };
 
 interface TipPayload { name?: string; value?: number; color?: string; payload?: Record<string, unknown> }
-function ChartTip({ active, payload, title, unit, compact }: { active?: boolean; payload?: readonly TipPayload[]; title?: (p: Record<string, unknown>) => string; unit?: string; compact?: boolean }) {
+function ChartTip({ active, payload, title, unit, compact, format }: { active?: boolean; payload?: readonly TipPayload[]; title?: (p: Record<string, unknown>) => string; unit?: string; compact?: boolean; format?: (n: number) => string }) {
   if (!active || !payload?.length) return null;
-  const show = compact ? fmtCompact : fmtInt;
+  const show = format ?? (compact ? fmtCompact : fmtInt);
   const row = payload[0].payload ?? {};
   const items = payload.filter((p) => (p.value ?? 0) > 0);
   const total = payload.reduce((s, p) => s + (p.value ?? 0), 0);
@@ -73,7 +73,7 @@ export function ColumnChart({ points, tz, height = 200, unit = 'prompts' }: { po
 
 export interface StackSeries { key: string; label: string; color: string; hatched?: boolean }
 
-export function StackedDays({ rows, series, height = 240, compactValues, legendFirstOnTop, legendByTotal }: { rows: DayStack[]; series: StackSeries[]; height?: number; compactValues?: boolean; legendFirstOnTop?: boolean; legendByTotal?: boolean }) {
+export function StackedDays({ rows, series, height = 240, compactValues, legendFirstOnTop, legendByTotal, format }: { rows: DayStack[]; series: StackSeries[]; height?: number; compactValues?: boolean; legendFirstOnTop?: boolean; legendByTotal?: boolean; format?: (n: number) => string }) {
   const totals = new Map(series.map((s) => [s.key, rows.reduce((t, r) => t + Number(r[s.key] ?? 0), 0)]));
   const legend = legendFirstOnTop ? [...series].reverse() : legendByTotal ? [...series].sort((a, b) => (totals.get(b.key) ?? 0) - (totals.get(a.key) ?? 0)) : series;
   return (
@@ -84,8 +84,8 @@ export function StackedDays({ rows, series, height = 240, compactValues, legendF
             <defs><pattern id="stack-hatch" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(135)"><rect width="5" height="5" fill="oklch(0.2 0 none)" /><rect width="1.2" height="5" fill="oklch(0.6 0 none)" /></pattern></defs>
             <CartesianGrid stroke="var(--line)" vertical={false} />
             <XAxis dataKey="label" minTickGap={24} tick={axisTick} axisLine={{ stroke: 'var(--line-strong)' }} tickLine={false} />
-            <YAxis allowDecimals={false} width={36} tick={axisTick} axisLine={false} tickLine={false} tickFormatter={fmtCompact} />
-            <Tooltip cursor={{ fill: 'var(--wash)' }} content={<ChartTip compact={compactValues} title={(p) => String(p.label)} />} isAnimationActive={false} />
+            <YAxis allowDecimals={!!format} width={format ? 44 : 36} tick={axisTick} axisLine={false} tickLine={false} tickFormatter={format ?? fmtCompact} />
+            <Tooltip cursor={{ fill: 'var(--wash)' }} content={<ChartTip compact={compactValues} format={format} title={(p) => String(p.label)} />} isAnimationActive={false} />
             {series.map((s) => (
               <Bar key={s.key} dataKey={s.key} name={s.label} stackId="a" fill={s.hatched ? 'url(#stack-hatch)' : s.color} fillOpacity={s.hatched ? 1 : 0} stroke={s.hatched ? 'var(--line-strong)' : s.color} strokeWidth={2} maxBarSize={28} isAnimationActive={false} />
             ))}

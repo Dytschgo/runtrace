@@ -93,6 +93,8 @@ export const ROUTE_FILTERS: Record<string, FilterKey[]> = {
   agents: ['project', 'instance'],
   'tool-calls': ['project', 'model', 'instance', 'time'],
   'model-turns': ['project', 'model', 'instance', 'time'],
+  'cost/coverage': ['project', 'model', 'instance', 'time'],
+  'cost/thread': ['instance'],
   'usage/projects': ['instance', 'time'],
   'usage/machines': ['project', 'time'],
   'usage/tools': ['project', 'model', 'provider', 'harness', 'instance', 'time'],

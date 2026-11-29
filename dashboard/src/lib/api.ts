@@ -151,3 +151,25 @@ export function toCsv(headers: string[], rows: (string | number | null | undefin
   };
   return [headers, ...rows].map((r) => r.map(cell).join(',')).join('\r\n');
 }
+
+/**
+ * Sends JSON to a route that changes something (the budget routes). A refusal the service explains (4xx with an error
+ * message) is passed on in its own words, because the person can fix it.
+ */
+export async function sendJson<T>(method: 'PUT' | 'POST', route: string, body: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/v1/${route}`, { method, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+  } catch {
+    throw new ApiError('offline', 'The local analytics service is not responding.');
+  }
+  let json: unknown = null;
+  try { json = await res.json(); } catch { /* the status says enough */ }
+  if (!res.ok) {
+    const message = (json as { error?: { message?: string } } | null)?.error?.message ?? (json as { reason?: string } | null)?.reason;
+    if (res.status === 403) throw new ApiError('forbidden', 'The service only accepts changes from its own dashboard on this computer.', 403);
+    if (res.status >= 400 && res.status < 500) throw new ApiError('invalid', message ?? `The service refused this (HTTP ${res.status}).`, res.status);
+    throw new ApiError('server', message ?? `The service could not do this (HTTP ${res.status}).`, res.status);
+  }
+  return json as T;
+}

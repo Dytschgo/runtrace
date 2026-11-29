@@ -423,3 +423,42 @@ export function useToolHours(f: Filters, enabled = true) {
     queryFn: ({ signal }) => scanHourly<ToolHour>(params, signal, 'usage/tool-hours'),
   });
 }
+
+/** The overview's provider-turn row: cost totals, their parts and how many turns each pricing status covers. */
+export function useCostOverview(f: Filters) {
+  const params = apiParams('overview', f);
+  return useQuery({
+    queryKey: ['overview-raw', params.toString()],
+    placeholderData: keepPreviousData,
+    refetchInterval: liveEvery(f),
+    queryFn: async ({ signal }) => (await getJson<Envelope<KindCount & Record<string, unknown>>>('overview', params, signal)).data?.find((r) => r.kind === 'model_turn') ?? null,
+  });
+}
+
+/** Every provider turn in scope counted by pricing status, including the ones with no usage or no model. */
+export function useCostCoverage(f: Filters) {
+  const params = apiParams('cost/coverage', f);
+  return useQuery({
+    queryKey: ['cost/coverage', params.toString()],
+    placeholderData: keepPreviousData,
+    refetchInterval: liveEvery(f),
+    queryFn: async ({ signal }) => (await getJson<Envelope<{ cost_status: string; count: number }>>('cost/coverage', params, signal)).data ?? [],
+  });
+}
+
+export interface PriceRate { model: string; provider: string; effective_from: string; retrieved_at?: string; source?: string; usd_per_million: Record<string, number>; long_context?: { min_input_tokens: number; usd_per_million: Record<string, number> } }
+export interface PriceCatalog { version?: string; currency?: string; rates?: PriceRate[]; billing?: Record<string, unknown> }
+/** The versioned price catalog the service values turns with. It changes only with a release, so it is read once. */
+export function usePrices(enabled = true) {
+  return useQuery({ queryKey: ['cost/prices'], enabled, staleTime: Infinity, queryFn: ({ signal }) => getJson<PriceCatalog>('cost/prices', undefined, signal) });
+}
+
+/** What one thread cost: its turns, tool calls and runs with attempts, newest first, and a summary of the whole thread. */
+export function useThreadCost(id: string, f: Pick<Filters, 'instance'>, enabled = true) {
+  const params = apiParams('cost/thread', f, { limit: 500 });
+  return useQuery({
+    queryKey: ['thread-cost', id, params.toString()],
+    enabled,
+    queryFn: ({ signal }) => getJson<import('./cost').ThreadCost>(`threads/${encodeURIComponent(id)}/cost`, params, signal),
+  });
+}

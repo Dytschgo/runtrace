@@ -44,11 +44,14 @@ export function Hint({ children, label = 'How to read this' }: { children: React
   const id = useId();
   const [open, setOpen] = useState(false);
   // Hover and keyboard focus open it; a tap toggles it, so touch screens can read it too.
+  // The text sits beside the button rather than inside it, so the button's name never has to match what it shows.
   return (
-    <span className="hint" tabIndex={0} role="button" aria-label={label} aria-describedby={id} aria-expanded={open} data-open={open ? 'true' : undefined}
-      onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen((o) => !o); }} onBlur={() => setOpen(false)}
-      onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}>
-      <Info size={13} aria-hidden="true" />
+    <span className="hint" data-open={open ? 'true' : undefined}>
+      <span className="hint-btn" tabIndex={0} role="button" aria-label={label} aria-describedby={id} aria-expanded={open}
+        onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen((o) => !o); }} onBlur={() => setOpen(false)}
+        onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen((o) => !o); } }}>
+        <Info size={13} aria-hidden="true" />
+      </span>
       <span className="hint-pop" role="tooltip" id={id}>{children}</span>
     </span>
   );

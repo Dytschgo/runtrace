@@ -15,7 +15,7 @@ const KIND_LABEL: Record<string, string> = { tool: 'Tool calls', answer: 'Answer
 
 const GAPS: [string, string][] = [
   ['Model calls', 'Tokens are reported per provider turn, and one turn can contain several model calls. Calls stay null and turns are never counted as calls.'],
-  ['Cost', 'Pricing is not captured, so no cost is derived from tokens.'],
+  ['Billed cost', 'Turns are priced at public API list rates from a versioned catalog (the Cost page). What a subscription or plan actually charged is not recorded, and turns with missing usage or no public rate stay unpriced.'],
   ['Historical quota', 'No snapshots were found. Past unused capacity cannot be reconstructed.'],
   ['Older messages', 'Migrated messages with no provably terminal run are excluded and counted in completed import-quality reports.'],
   ['Streaming content', 'Active message chunks are deliberately not stored.'],

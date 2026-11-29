@@ -503,7 +503,7 @@ export default function Overview() {
         <span className="gap-title">Not captured</span>
         {!models.isPending && !hasTokens && <GapCell label="Complete token total" why="No complete provider-turn total is recorded in this view." />}
         {!callsKnown && <GapCell label="Model calls" why="A provider turn can contain several model calls. Only turns are recorded." />}
-        <GapCell label="Cost" why="Pricing is not captured, so no cost is derived from tokens." />
+        <GapCell label="Billed cost" why="Runtrace estimates cost at public API list prices (see Cost). Subscription charges and plan discounts are not recorded." />
         {!turnsLoading && !resolvedKnown && <GapCell label="Resolved model" why="Only the requested model is recorded." />}
         {quotaKnown || quota.isPending ? null : <GapCell label="Quota" why="No quota snapshots exist, and past capacity cannot be reconstructed." />}
         <AppLink className="gaps-link" href={hrefPage('Data Quality')}>What is captured <ArrowUpRight size={13} aria-hidden="true" /></AppLink>
