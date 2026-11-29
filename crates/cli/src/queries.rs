@@ -13,7 +13,7 @@ use tokio::sync::Semaphore;
 
 // Each query has its own connection and snapshot. Bound concurrent heavy
 // scans so they share the existing DuckDB budget with the collector.
-const MAX_READERS: usize = 4;
+const MAX_READERS: usize = 5;
 const CACHE_ENTRIES: usize = 128;
 const CACHE_VALUE_BYTES: usize = 64 * 1024;
 
@@ -140,6 +140,7 @@ fn cache_key(name: &str, filter: &Filter) -> Option<(String, Filter)> {
             | "usage/tool-summary"
             | "usage/tool-hours"
             | "usage/efficiency"
+            | "data-quality/fields"
             | "cost/coverage"
     ) {
         return None;

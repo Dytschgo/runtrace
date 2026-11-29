@@ -365,7 +365,7 @@ pub(crate) fn record_view(s: &Store) -> Result<()> {
             ELSE preview_doc END AS preview_doc,
           CASE WHEN expired THEN NULL ELSE redacted_characters END AS redacted_characters,
           CASE WHEN expired THEN expired_json_characters ELSE json_characters END AS json_characters
-        ) FROM (SELECT *,
+        ) FROM (SELECT *,rowid AS analytics_page_row,
             kind IN ('prompt','answer','tool','agent') AND at_us<{cutoff} AS expired
             FROM analytics_records)"
     ))?;
@@ -633,6 +633,9 @@ mod tests {
                             .then(|| "thread-1".into()),
                         q: (route == "search").then(|| "pearl".into()),
                         include_content: (route == "search" || route == "timeline").then_some(true),
+                        limit: (bounded
+                            && matches!(route, "threads" | "model-turns" | "tool-calls"))
+                        .then_some(1000),
                         ..Filter::default()
                     };
                     let expected = analytics::query(raw, route, &f).unwrap();
@@ -640,6 +643,18 @@ mod tests {
                         .unwrap_or_else(|error| panic!("{route} (bounded={bounded}): {error}"));
                     assert_eq!(expected, actual, "{route} (bounded={bounded})");
                 }
+            }
+            let completed = Filter {
+                status: Some("completed".into()),
+                project: Some("project-1".into()),
+                ..Filter::default()
+            };
+            for route in ["data-quality", "threads", "tool-calls", "usage/tools"] {
+                assert_eq!(
+                    analytics::query(raw, route, &completed).unwrap(),
+                    analytics::query(optimized, route, &completed).unwrap(),
+                    "{route} (completed)"
+                );
             }
         };
         assert_equivalent(&raw, &store);

@@ -80,6 +80,13 @@ pub(crate) fn quoted_catalog(conn: &Connection) -> Result<String> {
 /// One multi-file reader keeps the plan independent of segment count.
 /// Generation still comes from the reader transaction's committed manifest.
 fn raw_segments(files: &[(i64, String)]) -> Result<String> {
+    if let [(generation, path)] = files {
+        return Ok(format!(
+            "SELECT *, {generation}::BIGINT AS _cold_generation
+             FROM read_parquet({},hive_partitioning=false)",
+            literal(path)
+        ));
+    }
     let mut paths = Vec::with_capacity(files.len());
     let mut generations = Vec::with_capacity(files.len());
     for (generation, path) in files {
@@ -368,6 +375,13 @@ pub(crate) fn source_for(
         raw_segments(&files)?
     };
     let native_index = format!("{catalog}.main.{}", ident(index(spec)));
+    // Keep generation predicates above the selected key lookup so DuckDB
+    // can use the native single-column index to resolve a bounded page.
+    let native_index = if ids.is_empty() {
+        native_index
+    } else {
+        format!("(SELECT * FROM {native_index} WHERE id IN ({ids}) OFFSET 0)")
+    };
     let mut index_filter = String::new();
     if name == "records" {
         if scope.since.is_some()
@@ -386,9 +400,6 @@ pub(crate) fn source_for(
         if let Some(id) = scope.identity {
             let id = literal(id);
             index_filter.push_str(&format!(" AND (l.source_id={id} OR l.thread_id={id})"));
-        }
-        if !ids.is_empty() {
-            index_filter.push_str(&format!(" AND l.id IN ({ids})"));
         }
     }
     let same = |left: &str, right: &str| {
@@ -444,23 +455,22 @@ pub(crate) fn source_for(
             same("c", "l")
         )
     };
-    let (selected_cold, selected_hot, selected_replacements) = if ids.is_empty() {
-        (String::new(), String::new(), String::new())
+    let (selected_cold, selected_native) = if ids.is_empty() {
+        (String::new(), native)
     } else {
         (
             format!("AND c.id IN ({ids})"),
-            format!("WHERE id IN ({ids})"),
-            format!("AND h.id IN ({ids})"),
+            format!("(SELECT * FROM {native} WHERE id IN ({ids}) OFFSET 0)"),
         )
     };
     let hot = if scope.cold_generations.is_some() {
         String::new()
     } else {
-        format!(" UNION ALL SELECT * FROM {native} {selected_hot}")
+        format!(" UNION ALL SELECT * FROM {selected_native}")
     };
     Ok(format!(
         "(WITH cold_raw AS NOT MATERIALIZED ({raw}) SELECT {projection} FROM cold_raw c {join}
-         WHERE NOT EXISTS(SELECT 1 FROM {native} h WHERE {} {selected_replacements}) {purge} {selected_cold}
+         WHERE NOT EXISTS(SELECT 1 FROM {selected_native} h WHERE {}) {purge} {selected_cold}
          {hot})",
         same("c", "h")
     ))

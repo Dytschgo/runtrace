@@ -834,17 +834,12 @@ impl Store {
             .path()
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len());
-        let segments: Vec<String> = self
+        let segments: Vec<(String, String)> = self
             .conn
-            .prepare("SELECT path FROM cold_segments")?
-            .query_map([], |r| r.get(0))?
+            .prepare("SELECT path,sha256 FROM cold_segments ORDER BY generation")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<duckdb::Result<_>>()?;
-        let archive_bytes = segments
-            .iter()
-            .map(|p| std::fs::metadata(p).map(|m| m.len()))
-            .collect::<std::io::Result<Vec<_>>>()?
-            .into_iter()
-            .sum::<u64>();
+        let archive_bytes = self.archive_files.registered_bytes(&segments)?;
         report["rows"] = json!(metrics);
         report["events"] = json!(crate::cold::event_count(self)?);
         report["duckdb_bytes"] = json!(db_bytes);

@@ -294,7 +294,14 @@ fn cost_fields(aggregate: bool, predicate: Option<&str>) -> String {
 
 pub(crate) fn turn_json() -> String {
     format!(
-        "CASE WHEN kind='model_turn' THEN json_object({},'cost_status',cost_status,
+        "CASE WHEN kind='model_turn' THEN json_object({}) END",
+        turn_fields()
+    )
+}
+
+pub(crate) fn turn_fields() -> String {
+    format!(
+        "{},'cost_status',cost_status,
           'price_version',{},'price_model',price_model,'price_effective_from',price_effective_from,
           'price_tier',CASE WHEN cost_status='local' THEN 'local' WHEN units_total IS NOT NULL THEN
             coalesce(request_tier,CASE WHEN use_long THEN 'long' ELSE 'standard' END) END,
@@ -302,7 +309,7 @@ pub(crate) fn turn_json() -> String {
             request_units IS NULL AND coalesce(use_long,false) END,
           'cache_write_ttl_minutes',CASE WHEN units_total IS NOT NULL AND infer_ttl THEN CASE WHEN assume_1h THEN 60 ELSE 5 END END,
           'cache_write_ttl_is_estimated',CASE WHEN units_total IS NOT NULL AND infer_ttl THEN NOT ttl_supported END,
-          'request_reconciliation',request_reconciliation,'request_pricing_used',request_units IS NOT NULL) END",
+          'request_reconciliation',request_reconciliation,'request_pricing_used',request_units IS NOT NULL",
         cost_fields(false, None),
         literal(catalog()["version"].as_str().expect("catalog version"))
     )
