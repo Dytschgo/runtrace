@@ -8,6 +8,22 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod request_usage;
+
+pub fn collect_request_usage(c: &crate::config::Config, s: &Store) -> Result<usize> {
+    if crate::importer::pause_path(c).exists() || c.capture.default_policy == "disabled" {
+        return Ok(0);
+    }
+    request_usage::collect(
+        s,
+        &c.source.instance_id,
+        &dirs::home_dir().context("No user home for agent session logs")?,
+        std::path::Path::new(&c.source.sqlite_path),
+    )
+}
+
+pub(crate) use request_usage::audit as request_cost_audit;
+
 pub const SOURCE: &str = "session_logs";
 
 /// Encodes a folder the way Claude names its log folders: every character that is not a letter or digit becomes a dash.

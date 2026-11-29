@@ -92,6 +92,8 @@ impl Store {
         conn.execute_batch(include_str!(
             "../../../migrations/009_archive_file_cleanup.sql"
         ))?;
+        conn.execute_batch(include_str!("../../../migrations/010_request_cost.sql"))?;
+        mark_migration(&conn, 10)?;
         let store = Self {
             conn,
             content_retention_days: c.storage.content_retention_days,
@@ -547,6 +549,9 @@ impl Store {
                 .execute(params![record_id, purged_at])?;
             self.conn
                 .prepare_cached("DELETE FROM records WHERE id=?")?
+                .execute([record_id])?;
+            self.conn
+                .prepare_cached("DELETE FROM request_cost_evidence WHERE turn_id=?")?
                 .execute([record_id])?;
             self.conn
                 .prepare_cached("DELETE FROM events WHERE entity_id=?")?

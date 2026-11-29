@@ -86,6 +86,8 @@ enum Command {
     },
     /// Reads the quota the coding agents recorded since last time, as the collector does on every sync.
     QuotaCollect,
+    /// Refresh per-request billing evidence from local agent session logs.
+    CollectRequestUsage,
     /// Send due native quota warnings from the latest stored readings.
     QuotaNotify,
     /// One-time import from a Runtrace 1.x database.
@@ -389,6 +391,10 @@ async fn main() -> Result<()> {
         Command::QuotaCollect => {
             println!("{}", refresh_quota(&c, &s)?);
         }
+        Command::CollectRequestUsage => println!(
+            "{}",
+            json!({"request_records_read":t3ui_core::session_logs::collect_request_usage(&c, &s)?})
+        ),
         Command::QuotaNotify => println!("{}", quota_notify::run(&c, &s)?),
         Command::ImportLegacy { source, .. } => {
             println!("{}", t3ui_core::legacy::import_v1(&c, Some(&s), &source)?);
@@ -858,7 +864,10 @@ async fn api(
         );
     }
     let parts: Vec<_> = path.split('/').collect();
-    let name = if parts.len() >= 2
+    let name = if let ["threads", id, "cost"] = parts.as_slice() {
+        f.id = Some((*id).into());
+        "cost/thread"
+    } else if parts.len() >= 2
         && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
     {
         f.id = Some(parts[1].into());
