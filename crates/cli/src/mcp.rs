@@ -19,6 +19,8 @@ pub const TOOLS: &[(&str, &str)] = &[
     ("list_threads", "threads"),
     ("get_thread", "threads"),
     ("get_thread_timeline", "timeline"),
+    ("thread_cost", "cost/thread"),
+    ("list_model_turns", "model-turns"),
     ("get_agent_tree", "agents"),
     ("list_tool_calls", "tool-calls"),
     ("search_conversations", "search"),
@@ -93,7 +95,16 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().map(|(n,_)|json!({"name":n,"description":"Read-only redacted T3 usage. Missing telemetry is null. Up to 500 rows.","inputSchema":schema()})).collect::<Vec<_>>()})
+            json!({"tools":TOOLS.iter().map(|(n,_)| {
+                let mut input = schema();
+                let description = if *n == "thread_cost" {
+                    input["required"] = json!(["id"]);
+                    "Estimated model token costs for a thread, with model turns, tools and run retries. Supply the thread id."
+                } else {
+                    "Read-only redacted T3 usage. Missing telemetry is null. Up to 500 rows."
+                };
+                json!({"name":n,"description":description,"inputSchema":input})
+            }).collect::<Vec<_>>()})
         }
         "tools/call" => {
             let op = TOOLS
@@ -158,6 +169,14 @@ mod tests {
     #[test]
     fn strict_schema() {
         assert_eq!(super::schema()["additionalProperties"], false);
-        assert_eq!(super::TOOLS.len(), 21);
+        assert_eq!(super::TOOLS.len(), 23);
+        let listed = super::dispatch(None, "", &super::json!({"method":"tools/list"})).unwrap();
+        let thread_cost = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "thread_cost")
+            .unwrap();
+        assert_eq!(thread_cost["inputSchema"]["required"], super::json!(["id"]));
     }
 }

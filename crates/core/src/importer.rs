@@ -513,7 +513,14 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
         }
         // Persisted run summaries own their attempt data. Release the source
         // payloads before messages and tools can trigger further cold spills.
-        drop(attempts);
+        let attempt_ordinals: HashMap<_, _> = attempts
+            .into_values()
+            .flatten()
+            .filter_map(|a| {
+                let turn = a["providerTurnId"].as_str().filter(|id| !id.is_empty())?;
+                Some((turn.to_owned(), a["attemptOrdinal"].as_u64()?))
+            })
+            .collect();
         let mut message_meta=source.prepare("SELECT message_id,updated_at,run_id FROM orchestration_v2_projection_messages WHERE thread_id=? ORDER BY created_at,message_id")?;
         let mut message_payload = source.prepare(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?",
@@ -633,10 +640,14 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     let thread_model = t
                         .pointer("/modelSelection/model")
                         .filter(|m| m.as_str().is_some_and(|s| !s.is_empty()));
+                    let requested = run
+                        .and_then(|r| r.pointer("/modelSelection/model"))
+                        .filter(|m| m.as_str().is_some_and(|s| !s.trim().is_empty()));
                     let fallback = if run.is_none() { thread_model } else { None };
+                    let attempt_ordinal = attempt_ordinals.get(&source_id);
                     // The thread's model only joins the revision when it is used, so every other turn keeps its cache.
                     let revision = privacy::hash(&format!(
-                        "provider_turn1:{version}:{policy}:{rid}:{raw}:{}{}",
+                        "provider_turn2:{version}:{policy}:{rid}:{raw}:{}{}:{attempt_ordinal:?}",
                         run.map(Value::to_string).unwrap_or_default(),
                         fallback
                             .map(|m| format!(":thread-model:{m}"))
@@ -658,17 +669,23 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     data["provider"] = run
                         .map(|r| r["providerInstanceId"].clone())
                         .unwrap_or(Value::Null);
-                    data["requested_model"] = run
-                        .and_then(|r| r.pointer("/modelSelection/model"))
-                        .or(fallback)
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    data["resolved_model"] = Value::Null;
+                    data["requested_model"] =
+                        requested.or(fallback).cloned().unwrap_or(Value::Null);
+                    let (model, model_source) = turn_model(&v, &usage);
+                    data["resolved_model"] = json!(model);
                     data["status"] = v["status"].clone();
                     data["duration_ms"] = duration_ms(&v);
-                    data["model"] = data["requested_model"].clone();
-                    if fallback.is_some() {
+                    if data["resolved_model"].is_string() {
+                        data["model"] = data["resolved_model"].clone();
+                        data["model_source"] = json!(model_source);
+                    } else {
+                        data["model"] = data["requested_model"].clone();
+                    }
+                    if fallback.is_some() && !data["resolved_model"].is_string() {
                         data["model_source"] = json!("thread");
+                    }
+                    if let Some(ordinal) = attempt_ordinal {
+                        data["attempt_ordinal"] = json!(ordinal);
                     }
                     data["started_at"] = v["startedAt"].clone();
                     data["completed_at"] = v["completedAt"].clone();
@@ -734,8 +751,14 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
             } else {
                 ""
             };
+            let turn_column =
+                if kind == "tool" && column_exists(&source, table, "provider_turn_id")? {
+                    "provider_turn_id"
+                } else {
+                    "NULL"
+                };
             let mut stmt = source.prepare(&format!(
-                "SELECT {id_column},run_id,updated_at FROM {table} WHERE thread_id=?{suffix}"
+                "SELECT {id_column},run_id,updated_at,{turn_column} FROM {table} WHERE thread_id=?{suffix}"
             ))?;
             let mut payload = source.prepare(&format!(
                 "SELECT payload_json FROM {table} WHERE {id_column}=?"
@@ -754,6 +777,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     let source_id: String = row.get(0)?;
                     let rid: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
                     let updated: String = row.get(2)?;
+                    let provider_turn_id: Option<String> = row.get(3)?;
                     let run = run_map.get(&rid);
                     if kind == "tool" && run.is_none_or(|r| !terminal(r)) {
                         continue;
@@ -772,7 +796,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     let revision = if kind == "agent" {
                         privacy::hash(&format!("structured5:delivery2:{revision}"))
                     } else {
-                        privacy::hash(&format!("structured5:{revision}"))
+                        privacy::hash(&format!("structured6:{revision}:{provider_turn_id:?}"))
                     };
                     if o.since.as_deref() != Some("")
                         && revisions.get(&(kind.to_string(), source_id.clone())) == Some(&revision)
@@ -812,6 +836,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                         });
                         data["exit_code"] = v["exitCode"].clone();
                         data["parent_tool_call_id"] = v["parentItemId"].clone();
+                        data["provider_turn_id"] = json!(provider_turn_id);
                     } else {
                         data["agent_type"] = json!(if !text(&v, "childThreadId").is_empty() {
                             "t3_child"
@@ -964,6 +989,13 @@ fn table_exists(c: &rusqlite::Connection, t: &str) -> Result<bool> {
         |r| r.get::<_, i64>(0),
     )? > 0)
 }
+fn column_exists(c: &rusqlite::Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)",
+        [table, column],
+        |row| row.get(0),
+    )?)
+}
 pub fn token_fields(usage: &Value) -> Value {
     let valid = |name: &str| {
         usage
@@ -995,6 +1027,27 @@ pub fn token_fields(usage: &Value) -> Value {
         }
     }
     out
+}
+
+fn turn_model<'a>(turn: &'a Value, usage: &'a Value) -> (Option<&'a str>, &'static str) {
+    fn nonempty(value: &Value) -> Option<&str> {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+    }
+    if let Some(model) = nonempty(&turn["model"]) {
+        return (Some(model), "provider_turn");
+    }
+    // This list is per turn. A provider session's last model can describe a
+    // different turn after a model switch, so it is not historical evidence.
+    if let Some(models) = usage["models"].as_array()
+        && let [model] = models.as_slice()
+        && let Some(model) = nonempty(model)
+    {
+        return (Some(model), "turn_usage");
+    }
+    (None, "unavailable")
 }
 pub fn pause_path(c: &Config) -> std::path::PathBuf {
     std::path::Path::new(&c.storage.duckdb_path).with_extension("capture-paused")
