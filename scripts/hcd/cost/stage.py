@@ -34,14 +34,17 @@ def main():
                      THEN json_extract(p.payload_json,'$.nativeTurnRef.nativeId') END,
                 json_extract(r.payload_json,'$.modelSelection.model'),
                 CASE WHEN r.run_id IS NULL THEN json_extract(t.payload_json,'$.modelSelection.model') END,
-                coalesce(r.provider_instance_id,pt.provider_instance_id,r.provider,pt.provider)
+                coalesce(r.provider_instance_id,pt.provider_instance_id,r.provider,pt.provider),
+                CASE WHEN json_extract(p.payload_json,'$.nativeTurnRef.strength')='strong'
+                          AND json_extract(p.payload_json,'$.nativeTurnRef.driver')='codex'
+                     THEN json_extract(p.payload_json,'$.tokenUsage') END
             FROM {prefix}provider_turns p JOIN {prefix}threads t ON t.thread_id=p.thread_id
             LEFT JOIN {prefix}nodes n ON p.node_id=n.node_id LEFT JOIN {prefix}runs r ON r.run_id=n.run_id
             LEFT JOIN {prefix}provider_threads pt ON pt.provider_thread_id=p.provider_thread_id
             WHERE p.status IN ('completed','failed','interrupted','cancelled','rolled_back')
         """)
         facts = []
-        for row_id, thread, project, start, end, native_thread, raw_model, raw_usage, native_turn, requested, fallback, driver in rows:
+        for row_id, thread, project, start, end, native_thread, raw_model, raw_usage, native_turn, requested, fallback, driver, raw_last in rows:
             usage = json.loads(raw_usage) if raw_usage else {}
             resolved = nonempty(raw_model)
             models = usage.get("models")
@@ -53,6 +56,13 @@ def main():
                 token = usage.get(key)
                 return token if status != "unavailable" and type(token) is int and token >= 0 else None
 
+            last = json.loads(raw_last) if raw_last else {}
+            last_request = dict(
+                input=last.get("inputTokens"), cached=last.get("cachedInputTokens"),
+                output=last.get("outputTokens"), reasoning=last.get("reasoningOutputTokens"),
+                total=last.get("usedTokens"), at=last.get("updatedAt"),
+                multiple_models=isinstance(models, list) and len(models) > 1,
+            ) if last else None
             facts.append(dict(
                 id=str(row_id), thread=thread, project=project or "", started=start or "", completed=end or "",
                 native_thread=native_thread, native_turn=native_turn,
@@ -60,6 +70,7 @@ def main():
                 resolved=resolved, driver=driver, status=status,
                 input=count("inputTokens"), reads=count("cachedInputTokens"), writes=count("cacheCreationTokens"),
                 output=count("outputTokens"), reasoning=count("reasoningTokens"),
+                last_request=last_request,
             ))
         with sqlite3.connect(aliases) as links:
             links.execute(f"CREATE TABLE {prefix}provider_threads (thread_id,provider_thread_id,payload_json)")
@@ -79,7 +90,7 @@ def main():
                     "completed":"VARCHAR","native_thread":"VARCHAR","native_turn":"VARCHAR",
                     "model":"VARCHAR","resolved":"VARCHAR",
                     "driver":"VARCHAR","status":"VARCHAR","input":"BIGINT","reads":"BIGINT",
-                    "writes":"BIGINT","output":"BIGINT","reasoning":"BIGINT"}
+                    "writes":"BIGINT","output":"BIGINT","reasoning":"BIGINT","last_request":"JSON"}
                 ]'), recursive := true)
             )
             INSERT INTO records(id,kind,instance_id,source_id,project_id,thread_id,occurred_at,source_updated_at,
@@ -93,7 +104,7 @@ def main():
                 'started_at',started,'completed_at',completed,
                 'provider',driver,'model',model,'resolved_model',resolved,'usage_status',status,
                 'input_tokens',input,'cached_input_tokens',reads,'cache_write_tokens',writes,
-                'output_tokens',output,'reasoning_tokens',reasoning) AS doc FROM stage)
+                'output_tokens',output,'reasoning_tokens',reasoning,'codex_last_request',last_request) AS doc FROM stage)
         """, [json.dumps(facts), facts_version])
     print(f"Staged {len(facts)} terminal model turns")
 

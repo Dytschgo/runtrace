@@ -199,6 +199,11 @@ pub(crate) fn ctes() -> &'static str {
         coalesce(cached_input_tokens,0)::HUGEINT AS cache_reads,
         coalesce(cache_write_tokens,0)::HUGEINT AS cache_writes,
         coalesce(reasoning_tokens,0)::HUGEINT AS thinking,
+        CASE WHEN k.capture_source='t3_sqlite_v2' AND k.agent_provider='codex' AND p.min_long IS NOT NULL
+             AND (p.ends_us IS NULL OR runtrace_time_us(json_extract_string(k.preview_doc,'$.completed_at'))<p.ends_us)
+          THEN try_cast(json_extract(k.preview_doc,'$.codex_last_request') AS STRUCT(
+            input HUGEINT,cached HUGEINT,output HUGEINT,reasoning HUGEINT,total HUGEINT,\"at\" VARCHAR,multiple_models BOOLEAN))
+          END AS last_request,
         coalesce(hour_tokens*2>=split_tokens,false) AS assume_1h,
         coalesce(hour_tokens*100>=split_tokens*99 OR hour_tokens*100<=split_tokens,false) AS ttl_supported
       FROM price_keys k LEFT JOIN prices p
@@ -212,7 +217,20 @@ pub(crate) fn ctes() -> &'static str {
       SELECT *,
         input_tokens::HUGEINT-cache_reads-cache_writes AS uncached,
         output_tokens::HUGEINT-thinking AS visible_output,
-        input_tokens::HUGEINT>=min_long AS use_long
+        input_tokens::HUGEINT>=min_long AND NOT coalesce(
+          -- Every earlier request has nonnegative input bounded by their sum.
+          -- Validate both the last request and the residual in all billing categories.
+          last_request.input BETWEEN 1 AND min_long-1
+          AND input_tokens::HUGEINT-last_request.input BETWEEN 0 AND min_long-1
+          AND cache_writes=0 AND last_request.cached BETWEEN 0 AND last_request.input
+          AND cache_reads-last_request.cached BETWEEN 0 AND input_tokens::HUGEINT-last_request.input
+          AND last_request.output>=0 AND last_request.reasoning BETWEEN 0 AND last_request.output
+          AND thinking-last_request.reasoning BETWEEN 0 AND output_tokens::HUGEINT-last_request.output
+          AND last_request.total=last_request.input+last_request.output
+          AND NOT last_request.multiple_models
+          AND runtrace_time_us(last_request.at) BETWEEN price_time
+            AND runtrace_time_us(json_extract_string(preview_doc,'$.completed_at'))+1000000,
+          false) AS use_long
       FROM matched_prices
     ),
     cache_duration AS (
@@ -410,7 +428,8 @@ mod tests {
               ('model_turn','qwen3:8b',NULL,'2026-11-20',NULL,NULL,NULL,NULL,NULL,'unavailable','fixture'),
               ('model_turn','grok-4.7',NULL,'2026-11-20',NULL,NULL,NULL,NULL,NULL,'unavailable','fixture'),
               ('model_turn',NULL,NULL,'2026-11-20',40000,10000,0,500,0,'complete','fixture')
-            ), cost_input AS (SELECT *,'' AS id,'' AS payload_hash,'local' AS instance_id,'fixture' AS agent_provider FROM fixture),
+            ), cost_input AS (SELECT *,'' AS id,'' AS payload_hash,'local' AS instance_id,
+                'fixture' AS agent_provider,'{{}}' AS preview_doc FROM fixture),
             {} SELECT {}::VARCHAR FROM costed",
             ctes(),
             turn_json()
@@ -468,6 +487,60 @@ mod tests {
             assert_eq!(sonnet["cache_write_ttl_minutes"], 60);
             assert_eq!(sonnet["cost_status"], expected);
             assert_eq!(sonnet["cache_write_ttl_is_estimated"], five > 1);
+        }
+    }
+
+    #[test]
+    fn codex_last_request_proves_standard_tier_only_below_both_bounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c: config::Config = toml::from_str(&config::default_config(tmp.path())).unwrap();
+        let s = Store::open(&c).unwrap();
+        let at = "2026-11-20T12:00:00Z";
+        let end = "2026-11-20T12:01:00Z";
+        for (id, input, last, last_cached, expected) in [
+            ("bounded", 500_000, 250_000, 30_000, "priced"),
+            ("below_cutoff", 522_000, 250_000, 30_000, "priced"),
+            ("at_cutoff", 522_001, 250_000, 30_000, "estimated_tier"),
+            ("last_long", 500_000, 272_001, 30_000, "estimated_tier"),
+            (
+                "impossible_cache",
+                500_000,
+                250_000,
+                50_001,
+                "estimated_tier",
+            ),
+        ] {
+            s.put(
+                "local",
+                "model_turn",
+                id,
+                "project",
+                "thread",
+                "run",
+                at,
+                end,
+                "partial",
+                "test",
+                json!({"provider":"codex","model":"gpt-6.1-sol","started_at":at,"completed_at":end,
+                    "input_tokens":input,"cached_input_tokens":50_000,"output_tokens":4_000,
+                    "reasoning_tokens":1_000,"usage_status":"complete","usage_scope":"main_agent",
+                    "codex_last_request":{"input":last,"cached":last_cached,"output":2_000,
+                        "reasoning":500,"total":last+2_000,"at":end,"multiple_models":false}}),
+            )
+            .unwrap();
+            let page = analytics::query(&s, "model-turns", &analytics::Filter::default()).unwrap();
+            let result = page["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["source_id"] == id)
+                .unwrap();
+            assert_eq!(result["data"]["cost_status"], expected, "{id}");
+            assert_eq!(result["data"]["request_pricing_used"], false);
+            assert_eq!(
+                result["data"]["price_tier_is_estimated"],
+                expected == "estimated_tier"
+            );
         }
     }
 
