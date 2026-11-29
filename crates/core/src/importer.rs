@@ -1205,7 +1205,7 @@ fn decode_project(
                     let attempt_ordinal = attempt_ordinals.get(&source_id);
                     // The thread's model only joins the revision when it is used, so every other turn keeps its cache.
                     let revision = privacy::hash(&format!(
-                        "provider_turn3:{version}:{policy}:{rid}:{raw}:{}{}:{attempt_ordinal:?}",
+                        "provider_turn4:{version}:{policy}:{rid}:{raw}:{}{}:{attempt_ordinal:?}",
                         run.map(Value::to_string).unwrap_or_default(),
                         fallback
                             .map(|m| format!(":thread-model:{m}"))
@@ -1251,6 +1251,20 @@ fn decode_project(
                     data["provider_thread_id"] = v["providerThreadId"].clone();
                     if text(&v["nativeTurnRef"], "strength") == "strong" {
                         data["native_turn_id"] = v["nativeTurnRef"]["nativeId"].clone();
+                        if text(&v["nativeTurnRef"], "driver") == "codex" {
+                            let last = &v["tokenUsage"];
+                            // The Codex projection carries the latest request's usage
+                            // separately from the sum across all requests in the turn.
+                            data["codex_last_request"] = json!({
+                                "input": last["inputTokens"].as_i64(),
+                                "cached": last["cachedInputTokens"].as_i64(),
+                                "output": last["outputTokens"].as_i64(),
+                                "reasoning": last["reasoningOutputTokens"].as_i64(),
+                                "total": last["usedTokens"].as_i64(),
+                                "at": last["updatedAt"].as_str(),
+                                "multiple_models": usage["models"].as_array().is_some_and(|m| m.len() > 1),
+                            });
+                        }
                     }
                     data["prompt_id"] = run
                         .map(|r| r["userMessageId"].clone())
