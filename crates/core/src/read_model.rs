@@ -1,13 +1,13 @@
 //! Derived SQL tables for the logical record set (hot plus published cold).
 //! Eviction changes the location of a record, so it leaves these tables alone.
 use crate::analytics_revision::ChangedRecord;
-use crate::{analytics, cold, config::Config, cost, rollups, storage::Store};
+use crate::{analytics, cold, config::Config, cost, rollups, search_index, storage::Store};
 use anyhow::{Context, Result};
 use duckdb::{Connection, params};
 
 const VERSION: &str = "analytics:read_model";
 const STREAM: &str = "analytics:import_stream";
-const LAYOUT: &str = "7";
+const LAYOUT: &str = "8";
 const RECORD_INDEXES: [(&str, &str); 3] = [
     ("analytics_record_id", "analytics_records(id)"),
     ("analytics_thread_id", "analytics_records(thread_id)"),
@@ -33,10 +33,17 @@ pub(crate) fn import_stream_current(s: &Store) -> bool {
 
 pub(crate) fn initialize(s: &Store) -> Result<()> {
     let tx = s.conn.unchecked_transaction()?;
-    if s.setting(VERSION).as_deref() == Some(&format!("6:{}", cost::version())) {
-        rollups::rebuild_record_counters(s)?;
-    } else {
-        rebuild(s)?;
+    match s.setting(VERSION).as_deref() {
+        Some(version) if version == format!("7:{}", cost::version()) => {
+            rollups::rebuild_status(&s.conn)?;
+            search_index::rebuild(&s.conn)?;
+        }
+        Some(version) if version == format!("6:{}", cost::version()) => {
+            rollups::rebuild_record_counters(s)?;
+            rollups::rebuild_status(&s.conn)?;
+            search_index::rebuild(&s.conn)?;
+        }
+        _ => rebuild(s)?,
     }
     discard_import(s)?;
     rollups::clear_import(&s.conn)?;
@@ -134,6 +141,8 @@ pub(crate) fn finish_import_rollups(s: &Store) -> Result<()> {
     let started = std::time::Instant::now();
     let tx = s.conn.unchecked_transaction()?;
     rollups::finish_import(&tx).context("Combine streamed rollups")?;
+    rollups::rebuild_status(&tx).context("Build per-status rollups")?;
+    search_index::rebuild(&tx).context("Build search postings")?;
     tx.commit()?;
     trace_import_step("rollups_and_counters", started);
     refresh_import_quota(s)
@@ -260,6 +269,7 @@ fn materialize_import(s: &mut Store, c: &Config) -> Result<()> {
     trace_import_step("turn_prices", started);
     let started = std::time::Instant::now();
     rollups::rebuild(s).context("Calculate initial rollups and counters")?;
+    search_index::rebuild(&s.conn).context("Build search postings")?;
     trace_import_step("rollups_and_counters", started);
     Ok(())
 }
@@ -324,7 +334,8 @@ pub(crate) fn rebuild(s: &Store) -> Result<()> {
         priced("kind='model_turn'"),
         index_sql(COST_INDEX),
     ))?;
-    rollups::rebuild(s)
+    rollups::rebuild(s)?;
+    search_index::rebuild(&s.conn)
 }
 
 fn priced(predicate: &str) -> String {
@@ -355,8 +366,10 @@ pub(crate) fn cost_ctes(s: &Store) -> &'static str {
     }
 }
 
-pub(crate) fn record_view(s: &Store) -> Result<()> {
-    let cutoff = crate::storage::retention_cutoff(s.content_retention_days).timestamp_micros();
+pub(crate) fn record_view(s: &Store, cutoff: Option<i64>) -> Result<()> {
+    let cutoff = cutoff.unwrap_or_else(|| {
+        crate::storage::retention_cutoff(s.content_retention_days).timestamp_micros()
+    });
     s.conn.execute_batch(&format!(
         "CREATE OR REPLACE TEMP VIEW records AS SELECT * EXCLUDE(expired) REPLACE(
           CASE WHEN expired THEN NULL ELSE search_text END AS search_text,
@@ -545,7 +558,7 @@ mod tests {
         let store = Store::open(&config).unwrap();
         let raw = store.try_clone().unwrap();
         let before = clock() - Duration::days(45);
-        let after = before + Duration::minutes(15);
+        let after = before + Duration::hours(2);
         let write = |kind, id, project, at: chrono::DateTime<chrono::Utc>, data: Value| {
             let at = at.to_rfc3339();
             store
@@ -569,6 +582,13 @@ mod tests {
             "project-1",
             before,
             json!({"model":"gpt-5.4","status":"completed","provider":"codex"}),
+        );
+        write(
+            "run",
+            "run-2",
+            "project-1",
+            before,
+            json!({"model":"gpt-5.4","status":"cancelled","provider":"codex"}),
         );
         write(
             "model_turn",
@@ -644,17 +664,29 @@ mod tests {
                     assert_eq!(expected, actual, "{route} (bounded={bounded})");
                 }
             }
-            let completed = Filter {
-                status: Some("completed".into()),
-                project: Some("project-1".into()),
-                ..Filter::default()
-            };
-            for route in ["data-quality", "threads", "tool-calls", "usage/tools"] {
-                assert_eq!(
-                    analytics::query(raw, route, &completed).unwrap(),
-                    analytics::query(optimized, route, &completed).unwrap(),
-                    "{route} (completed)"
-                );
+            for status in ["completed", "failed", "cancelled"] {
+                for since in [None, Some((before + Duration::minutes(5)).to_rfc3339())] {
+                    let bounded = since.is_some();
+                    let scope = Filter {
+                        status: Some(status.into()),
+                        project: Some("project-1".into()),
+                        since,
+                        ..Filter::default()
+                    };
+                    for route in [
+                        "overview",
+                        "data-quality",
+                        "threads",
+                        "tool-calls",
+                        "usage/tools",
+                    ] {
+                        assert_eq!(
+                            analytics::query(raw, route, &scope).unwrap(),
+                            analytics::query(optimized, route, &scope).unwrap(),
+                            "{route} ({status}, bounded={bounded})",
+                        );
+                    }
+                }
             }
         };
         assert_equivalent(&raw, &store);
@@ -664,7 +696,14 @@ mod tests {
                 analytics::query(&store, "search", &filter).unwrap()
             );
         };
-        for term in ["pearl", "a p%rl", "nonexistent", "_"] {
+        for term in [
+            "EAR",
+            "%nou%",
+            "a p%rl",
+            "another%pearl",
+            "nonexistent",
+            "_",
+        ] {
             search(Filter {
                 q: Some(term.into()),
                 limit: Some(1),
@@ -672,7 +711,34 @@ mod tests {
                 ..Filter::default()
             });
         }
+        let mut page = Filter {
+            q: Some("pearl".into()),
+            cursor: Some("start".into()),
+            limit: Some(1),
+            ..Filter::default()
+        };
+        search(page.clone());
+        page.cursor = Some(
+            analytics::query(&raw, "search", &page).unwrap()["next_cursor"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        search(page);
+        search(Filter {
+            q: Some("pearl".into()),
+            offset: Some(300),
+            ..Filter::default()
+        });
         cold::compact(&config, &store).unwrap();
+        assert_equivalent(&raw, &store);
+        write(
+            "run",
+            "run-1",
+            "project-1",
+            clock(),
+            json!({"model":"gpt-5.4","status":"failed","provider":"codex"}),
+        );
         assert_equivalent(&raw, &store);
         write(
             "tool",

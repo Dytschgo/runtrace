@@ -1,6 +1,7 @@
 //! A necessary-condition filter for substring search over redacted text.
 //! Every trigram sets a bit. A hit is always checked with the original LIKE
 //! predicate because unrelated trigrams can share bits or appear out of order.
+use crate::analytics::Filter;
 use anyhow::Result;
 use duckdb::{
     Connection,
@@ -11,6 +12,94 @@ use duckdb::{
     vtab::arrow::WritableVector,
 };
 
+fn postings(filter: &str) -> String {
+    format!(
+        "SELECT bucket,instance_id,project_id,model,provider_family,kind,
+                unnest(list_distinct(regexp_extract_all(search_text,'[a-z0-9]+'))) AS token,
+                struct_pack(at_us := at_us,id := id) AS document
+         FROM analytics_records a WHERE search_text IS NOT NULL AND {filter}"
+    )
+}
+
+fn grouped_postings(filter: &str) -> String {
+    format!(
+        "SELECT bucket,token,instance_id,project_id,model,provider_family,kind,list(document) documents
+         FROM ({}) GROUP BY ALL ORDER BY bucket,token",
+        postings(filter),
+    )
+}
+
+pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_search_postings AS {}",
+        grouped_postings("false"),
+    ))?;
+    // Keep the token expansion bounded to one day at a time during a backfill.
+    let mut groups = conn.prepare(
+        "SELECT min(bucket),max(bucket) FROM analytics_records WHERE search_text IS NOT NULL
+         GROUP BY bucket // 24 ORDER BY min(bucket) NULLS LAST",
+    )?;
+    let groups = groups
+        .query_map([], |row| {
+            Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, Option<i64>>(1)?))
+        })?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    for (first, last) in groups {
+        let filter = first.zip(last).map_or_else(
+            || "bucket IS NULL".to_string(),
+            |(first, last)| format!("bucket BETWEEN {first} AND {last}"),
+        );
+        conn.execute_batch(&format!(
+            "INSERT INTO analytics_search_postings {}",
+            grouped_postings(&filter),
+        ))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn stage(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE OR REPLACE TEMP TABLE analytics_dirty_search AS SELECT DISTINCT bucket
+           FROM analytics_records WHERE search_text IS NOT NULL AND id IN (SELECT id FROM analytics_changes)",
+    )?;
+    Ok(())
+}
+
+pub(crate) fn refresh(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "INSERT INTO analytics_dirty_search SELECT DISTINCT bucket
+         FROM analytics_records WHERE search_text IS NOT NULL AND id IN (SELECT id FROM analytics_changes)",
+    )?;
+    let mut stmt = conn.prepare("SELECT DISTINCT bucket FROM analytics_dirty_search")?;
+    let buckets = stmt
+        .query_map([], |row| row.get::<_, Option<i64>>(0))?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    if !buckets.is_empty() {
+        let filter = if let [Some(bucket)] = buckets.as_slice() {
+            format!("bucket={bucket}")
+        } else {
+            "EXISTS(FROM analytics_dirty_search d WHERE d.bucket IS NOT DISTINCT FROM a.bucket)"
+                .to_string()
+        };
+        conn.execute_batch(&format!(
+            "DELETE FROM analytics_search_postings a WHERE {filter};
+             INSERT INTO analytics_search_postings {}",
+            grouped_postings(&filter),
+        ))?;
+    }
+    Ok(())
+}
+
+// An ASCII word fragment in a LIKE query must occur in one indexed token.
+// The original predicate still checks phrases, wildcards, scopes and expiry.
+fn fragment(query: &str) -> Option<String> {
+    query
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .max_by_key(|part| part.len())
+        .map(str::to_ascii_lowercase)
+}
+
 /// The block index stores the union of the signatures in each hour. Search
 /// only opens a range whose signature can contain the term, and always checks
 /// the actual text. Block order is the same as record order, including nulls.
@@ -18,11 +107,19 @@ pub(crate) fn page(
     conn: &Connection,
     predicate: &str,
     args: &[&dyn duckdb::ToSql],
-    signature: Option<&str>,
+    filters: &Filter,
     bounds: (Option<i64>, Option<i64>),
-    page: (u32, u32),
+    expiry: i64,
 ) -> Result<Vec<String>> {
-    let (limit, mut offset) = page;
+    let query = filters.q.as_deref().expect("search page has a query");
+    let signature = needle(query);
+    let fragment = fragment(query);
+    let exact = filters.harness.is_none()
+        && filters.status.is_none()
+        && fragment
+            .as_deref()
+            .is_some_and(|term| term.eq_ignore_ascii_case(query));
+    let (limit, mut offset) = (filters.limit.unwrap_or(100), filters.offset.unwrap_or(0));
     let (first, last) = (
         bounds.0.map(|at| at / crate::rollups::HOUR),
         bounds.1.map(|at| at / crate::rollups::HOUR),
@@ -65,6 +162,53 @@ pub(crate) fn page(
         };
         let filter = format!("FROM records WHERE ({range}) AND {predicate}");
         let remaining = limit - ids.len() as u32;
+        if let Some(fragment) = &fragment {
+            if exact {
+                // A literal contained in an indexed token is necessarily in
+                // the document. Use the posting dimensions to apply ordinary
+                // scopes and the record time for expiry and pagination.
+                let exact = ExactPage {
+                    filters,
+                    bounds,
+                    expiry,
+                    fragment,
+                };
+                if offset <= 256 {
+                    for id in exact.read(conn, &range, remaining + offset, 0)? {
+                        if offset == 0 {
+                            ids.push(id);
+                        } else {
+                            offset -= 1;
+                        }
+                    }
+                    start = end;
+                    width = 32;
+                    continue;
+                }
+                let matched = exact.read(conn, &range, remaining, offset)?;
+                let skipped = if matched.is_empty() && offset != 0 {
+                    exact.count(conn, &range)?
+                } else {
+                    offset
+                };
+                offset -= skipped;
+                ids.extend(matched);
+                start = end;
+                width = 32;
+                continue;
+            }
+            let mut verify = PostingPage {
+                predicate,
+                args,
+                remaining,
+                offset: &mut offset,
+                ids: &mut ids,
+            };
+            read_postings(conn, &range, fragment, &mut verify)?;
+            start = end;
+            width = 4;
+            continue;
+        }
         // Small offsets fit in the same bounded TopN as the page. Consume
         // them while reading IDs instead of running the LIKE filter twice.
         if offset <= 256 {
@@ -110,6 +254,129 @@ pub(crate) fn page(
         width = 64;
     }
     Ok(ids)
+}
+
+struct ExactPage<'a> {
+    filters: &'a Filter,
+    bounds: (Option<i64>, Option<i64>),
+    expiry: i64,
+    fragment: &'a str,
+}
+
+impl ExactPage<'_> {
+    fn matches(&self, range: &str) -> Result<(String, Vec<&dyn duckdb::ToSql>)> {
+        let f = self.filters;
+        let mut scoped = vec![format!("({range}) AND contains(token,?)")];
+        let mut args = vec![&self.fragment as &dyn duckdb::ToSql];
+        for (dimension, value) in [
+            ("instance_id", &f.instance),
+            ("project_id", &f.project),
+            ("model", &f.model),
+            ("provider_family", &f.provider),
+        ] {
+            if let Some(value) = value {
+                scoped.push(format!("{dimension}=?"));
+                args.push(value);
+            }
+        }
+        let scope = scoped.join(" AND ");
+        let mut conditions = vec![format!(
+            "(kind IN ('prompt','answer','tool','agent') AND at_us<{}) IS NOT TRUE",
+            self.expiry,
+        )];
+        for (op, bound) in [(" >= ", self.bounds.0), (" <= ", self.bounds.1)] {
+            if let Some(bound) = bound {
+                conditions.push(format!("at_us{op}{bound}"));
+            }
+        }
+        if let Some((at, id)) = f.page_boundary()? {
+            // The filter parser permits only hexadecimal cursor IDs.
+            let key = "coalesce(at_us,CAST('-9223372036854775808' AS BIGINT))";
+            conditions.push(format!("({key}<{at} OR ({key}={at} AND id>'{id}'))"));
+        }
+        let condition = conditions.join(" AND ");
+        Ok((format!(
+            "SELECT DISTINCT document.id AS id,document.at_us AS at_us FROM (
+                 SELECT kind,unnest(documents) AS document FROM analytics_search_postings WHERE {scope}
+             ) WHERE {condition}"
+        ), args))
+    }
+
+    fn read(&self, conn: &Connection, range: &str, limit: u32, offset: u32) -> Result<Vec<String>> {
+        let (page, args) = self.matches(range)?;
+        Ok(conn.prepare(&format!(
+            "SELECT id FROM ({page}) ORDER BY at_us DESC NULLS LAST,id LIMIT {limit} OFFSET {offset}"
+        ))?.query_map(args.as_slice(), |r| r.get(0))?.collect::<duckdb::Result<_>>()?)
+    }
+
+    fn count(&self, conn: &Connection, range: &str) -> Result<u32> {
+        let (page, args) = self.matches(range)?;
+        Ok(conn.query_row(
+            &format!("SELECT count(*) FROM ({page})"),
+            args.as_slice(),
+            |r| r.get(0),
+        )?)
+    }
+}
+
+struct PostingPage<'a, 'sql> {
+    predicate: &'sql str,
+    args: &'sql [&'sql dyn duckdb::ToSql],
+    remaining: u32,
+    offset: &'a mut u32,
+    ids: &'a mut Vec<String>,
+}
+
+fn read_postings(
+    conn: &Connection,
+    range: &str,
+    fragment: &str,
+    page: &mut PostingPage<'_, '_>,
+) -> Result<()> {
+    let mut matches = conn.prepare(&format!(
+        "SELECT DISTINCT document.id,document.at_us
+         FROM (SELECT unnest(documents) AS document FROM analytics_search_postings
+               WHERE ({range}) AND contains(token,?))
+         ORDER BY document.at_us DESC NULLS LAST,document.id"
+    ))?;
+    let mut candidates = matches.query_map([fragment], |row| row.get::<_, String>(0))?;
+    while page.remaining > 0 {
+        let batch = candidates
+            .by_ref()
+            .take(256)
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        if batch.is_empty() {
+            break;
+        }
+        let params = std::iter::repeat_n("?", batch.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut args = batch
+            .iter()
+            .map(|id| id as &dyn duckdb::ToSql)
+            .collect::<Vec<_>>();
+        args.extend_from_slice(page.args);
+        // Probe the ID index before checking all secondary filters. No
+        // unrelated record in these time buckets participates in the query.
+        let mut checked = conn.prepare(&format!(
+            "SELECT id FROM (SELECT * FROM records WHERE id IN ({params}) OFFSET 0)
+             WHERE {} ORDER BY at_us DESC NULLS LAST,id",
+            page.predicate,
+        ))?;
+        for id in checked.query_map(args.as_slice(), |row| row.get::<_, String>(0))? {
+            let id = id?;
+            if *page.offset > 0 {
+                *page.offset -= 1;
+            } else {
+                page.ids.push(id);
+                page.remaining -= 1;
+                if page.remaining == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn signature(text: &[u8]) -> u128 {

@@ -279,6 +279,7 @@ pub(crate) struct RecordScope<'a> {
     pub needs_cost_evidence: bool,
     pub materialized: bool,
     pub cold_generations: Option<(i64, i64)>,
+    pub content_cutoff: Option<i64>,
 }
 
 pub(crate) fn source_for(
@@ -291,14 +292,28 @@ pub(crate) fn source_for(
     let catalog = quoted_catalog(conn)?;
     let native = format!("{catalog}.main.{}", ident(name));
     let tombstones = format!("{catalog}.main.tombstones");
-    let mut manifest =
-        "SELECT m.generation,m.path FROM cold_segments m WHERE m.table_name=?".to_string();
     let ids = scope
         .ids
         .iter()
         .map(|id| literal(id))
         .collect::<Vec<_>>()
         .join(",");
+    let index_name = ident(index(spec));
+    let selected_keys = (!ids.is_empty()).then(|| {
+        format!("(SELECT * FROM {catalog}.main.{index_name} WHERE id IN ({ids}) OFFSET 0)")
+    });
+    let mut manifest = if let Some(keys) = selected_keys.as_ref().filter(|_| name == "records") {
+        format!(
+            "SELECT m.generation,m.path,k.first_at,k.last_at,k.null_time FROM cold_segments m
+             JOIN (SELECT generation,min(occurred_at) first_at,max(occurred_at) last_at,
+                        count(*)<>count(occurred_at) null_time FROM {keys} GROUP BY generation) k
+             USING(generation) WHERE m.table_name=?"
+        )
+    } else {
+        "SELECT m.generation,m.path,NULL::VARCHAR,NULL::VARCHAR,false
+         FROM cold_segments m WHERE m.table_name=?"
+            .to_string()
+    };
     if name == "records" {
         if let Some((first, last)) = scope.cold_generations {
             manifest.push_str(&format!(" AND m.generation BETWEEN {first} AND {last}"));
@@ -331,17 +346,29 @@ pub(crate) fn source_for(
                 " AND m.generation IN (SELECT generation FROM cold_record_keys WHERE source_id={id} OR thread_id={id})"
             ));
         }
-        if !ids.is_empty() {
-            manifest.push_str(&format!(
-                " AND m.generation IN (SELECT generation FROM cold_record_keys WHERE id IN ({ids}))"
-            ));
-        }
     }
     manifest.push_str(" ORDER BY m.generation");
-    let files: Vec<(i64, String)> = conn
-        .prepare(&manifest)?
-        .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<duckdb::Result<_>>()?;
+    let mut files: Vec<(i64, String)> = Vec::new();
+    let (mut first, mut last, mut nullable) = (None::<String>, None::<String>, false);
+    for row in conn.prepare(&manifest)?.query_map([name], |r| {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, bool>(4)?,
+        ))
+    })? {
+        let (generation, path, low, high, null_time) = row?;
+        files.push((generation, path));
+        if let Some(low) = low
+            && first.as_ref().is_none_or(|first| low < *first)
+        {
+            first = Some(low);
+        }
+        last = last.max(high);
+        nullable |= null_time;
+    }
     if files.is_empty() {
         return Ok(native);
     }
@@ -364,6 +391,17 @@ pub(crate) fn source_for(
             [],
             |row| row.get(0),
         )?;
+    // Using the stored strings covers mixed UTC offsets. Parquet can prune
+    // row groups before reading the randomly distributed record IDs.
+    let time_range = match (first, last, nullable) {
+        (Some(first), Some(last), false) => format!(
+            " AND c.occurred_at BETWEEN {} AND {}",
+            literal(&first),
+            literal(&last),
+        ),
+        (None, None, true) => " AND c.occurred_at IS NULL".to_string(),
+        _ => String::new(),
+    };
     let raw = if all_indexed {
         let paths = files
             .iter()
@@ -374,14 +412,10 @@ pub(crate) fn source_for(
     } else {
         raw_segments(&files)?
     };
-    let native_index = format!("{catalog}.main.{}", ident(index(spec)));
+    let native_index = format!("{catalog}.main.{index_name}");
     // Keep generation predicates above the selected key lookup so DuckDB
     // can use the native single-column index to resolve a bounded page.
-    let native_index = if ids.is_empty() {
-        native_index
-    } else {
-        format!("(SELECT * FROM {native_index} WHERE id IN ({ids}) OFFSET 0)")
-    };
+    let native_index = selected_keys.unwrap_or(native_index);
     let mut index_filter = String::new();
     if name == "records" {
         if scope.since.is_some()
@@ -411,7 +445,9 @@ pub(crate) fn source_for(
     };
     let expired = format!(
         "c.kind IN ('prompt','answer','tool','agent') AND runtrace_time_us(c.occurred_at)<{}",
-        crate::storage::retention_cutoff(content_days).timestamp_micros()
+        scope
+            .content_cutoff
+            .unwrap_or_else(|| crate::storage::retention_cutoff(content_days).timestamp_micros())
     );
     let cleared =
         "json_merge_patch(c.data,'{\"content_redacted\":null,\"content_ciphertext\":null}')";
@@ -470,7 +506,7 @@ pub(crate) fn source_for(
     };
     Ok(format!(
         "(WITH cold_raw AS NOT MATERIALIZED ({raw}) SELECT {projection} FROM cold_raw c {join}
-         WHERE NOT EXISTS(SELECT 1 FROM {selected_native} h WHERE {}) {purge} {selected_cold}
+         WHERE NOT EXISTS(SELECT 1 FROM {selected_native} h WHERE {}) {purge} {selected_cold} {time_range}
          {hot})",
         same("c", "h")
     ))
@@ -529,12 +565,13 @@ fn install_selected(
     for name in tables {
         let spec = table(name)?;
         if spec.name == "records" && scope.materialized {
-            crate::read_model::record_view(s)?;
+            crate::read_model::record_view(s, scope.content_cutoff)?;
             installed.push(spec.name);
             continue;
         }
         let unpruned = RecordScope {
             facts_only: scope.facts_only,
+            content_cutoff: scope.content_cutoff,
             ..RecordScope::default()
         };
         let scope = if spec.name == "records" && scope.needs_cost_evidence

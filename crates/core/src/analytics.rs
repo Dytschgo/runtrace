@@ -93,7 +93,7 @@ impl Filter {
         Ok(())
     }
 
-    fn page_boundary(&self) -> Result<Option<(i64, &str)>> {
+    pub(crate) fn page_boundary(&self) -> Result<Option<(i64, &str)>> {
         let Some(cursor) = self.cursor.as_deref().filter(|cursor| *cursor != "start") else {
             return Ok(None);
         };
@@ -370,6 +370,10 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     };
     let mut scope = record_scope(name, f, since, until);
     scope.materialized = s.analytics_ready();
+    let clock = crate::storage::clock();
+    let content_cutoff =
+        crate::storage::retention_cutoff_at(clock, s.content_retention_days).timestamp_micros();
+    scope.content_cutoff = Some(content_cutoff);
     let time_key = if scope.materialized {
         "at_us"
     } else {
@@ -452,12 +456,16 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     }
     let filter = conditions.join(" AND ");
     let filter = filter.as_str();
-    // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
-    let clock = crate::storage::clock();
-    let expiry = (name == "usage/tools").then(|| {
-        crate::storage::retention_cutoff_at(clock, s.content_retention_days).timestamp_micros()
+    let expiry = (name == "usage/tools").then_some(content_cutoff);
+    let bucket_input = use_rollups.then(|| {
+        let status = f.status.is_some();
+        let rollup_filter = if status {
+            filter.replace(status_match(name), &crate::rollups::status_filter())
+        } else {
+            filter.to_string()
+        };
+        crate::rollups::scoped(&rollup_filter, since, until, expiry, status)
     });
-    let bucket_input = use_rollups.then(|| crate::rollups::scoped(filter, since, until, expiry));
     if use_rollups && (since.is_some() || until.is_some() || expiry.is_some()) {
         args.extend_from_within(..);
     }
@@ -501,7 +509,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     if let Some(ref since)=since { orphan_filter.push_str(" AND at_us>=?"); orphan_args.push(since); }
     if let Some(ref until)=until { orphan_filter.push_str(" AND at_us<=?"); orphan_args.push(until); }
  }
- let orphans:i64=if use_rollups && f.model.is_none() && f.provider.is_none() && since.is_none() && until.is_none() {
+ let orphans:i64=if use_rollups && f.status.is_none() && f.model.is_none() && f.provider.is_none() && since.is_none() && until.is_none() {
    s.conn.query_row(&format!("SELECT coalesce(sum(n),0)::BIGINT FROM analytics_threads WHERE orphaned AND {filter}"),orphan_args.as_slice(),|r|r.get(0))?
  } else if scope.materialized && !s.conn.query_row(
      "SELECT EXISTS(FROM analytics_threads WHERE orphaned)", [], |r|r.get::<_,bool>(0),
@@ -567,7 +575,13 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let fields=if lean_turn {lean()} else {full_fields};
     let read=|sql:&str,args:&[&dyn duckdb::ToSql]| if full && !lean_turn {full_record_rows(s,sql,args)} else {s.rows(sql,args)};
     let mut predicate=if name=="threads" && f.status.is_some() {
-      filter.replace(STATUS_MATCH,THREAD_RUN_STATUS)
+      let relation=if scope.materialized {
+        format!("(instance_id,source_id) IN (SELECT (related_instance,key_value)
+           FROM analytics_run_status_keys WHERE key_kind=1 AND {})",crate::rollups::status_filter())
+      } else {
+        THREAD_RUN_STATUS.to_string()
+      };
+      filter.replace(STATUS_MATCH,&relation)
     } else {
       filter.to_string()
     };
@@ -627,7 +641,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     // this keeps large JSON out of the offset TopN memory at the shared budget.
     if indexed_search || (scope.materialized && !lean_turn && (full || (name=="timeline" && f.id.is_some()))) {
       let ids:Vec<String>=if indexed_search {
-        crate::search_index::page(&s.conn,&predicate,&a,signature.as_deref(),(since,until),(limit,offset))?
+        crate::search_index::page(&s.conn,&predicate,&a,f,(since,until),content_cutoff)?
       } else {
         a.extend([&limit as &dyn duckdb::ToSql,&offset]);
         let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
@@ -635,7 +649,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
       };
       if ids.is_empty() { vec![] } else {
         let (source, order)=if full {
-          (crate::cold::source_for(&s.conn,"records",s.content_retention_days,&crate::cold::RecordScope {ids:&ids,..Default::default()})?,
+          (crate::cold::source_for(&s.conn,"records",s.content_retention_days,&crate::cold::RecordScope {ids:&ids,content_cutoff:Some(content_cutoff),..Default::default()})?,
            "ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id")
         } else {
           ("records".to_string(),"ORDER BY at_us DESC NULLS LAST,id")
@@ -761,24 +775,26 @@ fn add_cost_totals(
         .collect();
     let keys = serde_json::to_string(&keys)?;
     let mut params = args.to_vec();
-    let summary_source = if s.analytics_ready()
-        && f.since.is_none()
-        && f.until.is_none()
-        && f.harness.is_none()
-        && f.status.is_none()
-    {
-        match name {
-            "threads" => Some(("analytics_thread_costs", "thread_id", "true")),
-            "projects" => Some((
-                "analytics_hours",
-                "project_id",
-                "kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'",
-            )),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let summary_source =
+        if s.analytics_ready() && f.since.is_none() && f.until.is_none() && f.harness.is_none() {
+            match (name, f.status.is_some()) {
+                ("threads", true) => Some(("analytics_status_thread_costs", "thread_id", "true")),
+                ("threads", false) => Some(("analytics_thread_costs", "thread_id", "true")),
+                ("projects", true) => Some((
+                    "analytics_status_hours",
+                    "project_id",
+                    "kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'",
+                )),
+                ("projects", false) => Some((
+                    "analytics_hours",
+                    "project_id",
+                    "kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'",
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
     let single_id = (rows.len() == 1)
         .then(|| rows[0]["source_id"].as_str())
         .flatten();
@@ -788,6 +804,11 @@ fn add_cost_totals(
         std::borrow::Cow::Borrowed(filter)
     };
     let sql = if let Some((table, dimension, kind_filter)) = summary_source {
+        let filter = if f.status.is_some() {
+            filter.replace(STATUS_MATCH, &crate::rollups::status_filter())
+        } else {
+            filter.to_string()
+        };
         let table = if let Some(ref id) = single_id {
             params.insert(0, id);
             format!("(SELECT * FROM {table} WHERE {dimension}=? OFFSET 0)")

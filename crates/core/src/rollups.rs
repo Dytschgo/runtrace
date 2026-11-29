@@ -1,6 +1,6 @@
 //! Exact hourly summaries. Time predicates replace the two edge buckets with
 //! aggregates over their matching records, so a partial hour is never rounded.
-use crate::{analytics::Filter, storage::Store};
+use crate::{analytics::Filter, run_status, search_index, storage::Store};
 use anyhow::Result;
 use serde_json::Value;
 
@@ -26,13 +26,14 @@ const COST_UNITS: &[&str] = &[
     "units_reasoning",
 ];
 
-fn summarize(source: &str, predicate: &str, expiry: Option<i64>) -> String {
+fn summarize(source: &str, predicate: &str, expiry: Option<i64>, status: bool) -> String {
+    let status_dimension = if status { ",run_status_mask" } else { "" };
     let chars = expiry.map_or_else(
         || "redacted_characters".to_string(),
         |at| format!("CASE WHEN at_us<{at} THEN NULL ELSE redacted_characters END"),
     );
     format!(
-        "SELECT {HOUR_DIMENSIONS},count(*) n,
+        "SELECT {HOUR_DIMENSIONS}{status_dimension},count(*) n,
             sum(input_tokens) FILTER (WHERE kind='model_turn') input_tokens,
             sum(cached_input_tokens) FILTER (WHERE kind='model_turn') cached_input_tokens,
             sum(cache_write_tokens) FILTER (WHERE kind='model_turn') cache_write_tokens,
@@ -59,9 +60,10 @@ pub(crate) fn rebuild(s: &Store) -> Result<()> {
     s.conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS analytics_hours;
          CREATE TABLE analytics_hours AS {} ORDER BY kind,bucket,project_id",
-        summarize(PRICED_RECORDS, "true", None),
+        summarize(PRICED_RECORDS, "true", None, false),
     ))?;
-    rebuild_record_counters(s)
+    rebuild_record_counters(s)?;
+    rebuild_status(&s.conn)
 }
 
 pub(crate) fn rebuild_record_counters(s: &Store) -> Result<()> {
@@ -76,9 +78,29 @@ pub(crate) fn rebuild_record_counters(s: &Store) -> Result<()> {
          CREATE INDEX analytics_thread_cost_id ON analytics_thread_costs(thread_id)",
         summarize_threads("true", "true"),
         summarize_storage("analytics_records", "true"),
-        summarize_thread_costs(PRICED_RECORDS, "true"),
+        summarize_thread_costs(PRICED_RECORDS, "true", false),
     ))?;
     Ok(())
+}
+
+pub(crate) fn rebuild_status(conn: &duckdb::Connection) -> Result<()> {
+    run_status::rebuild(conn)?;
+    let source = status_source("true");
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_status_hours AS {} ORDER BY kind,bucket,project_id;
+         CREATE OR REPLACE TABLE analytics_status_thread_costs AS {} ORDER BY thread_id,instance_id;
+         CREATE INDEX analytics_status_thread_cost_id ON analytics_status_thread_costs(thread_id)",
+        summarize(&source, "true", None, true),
+        summarize_thread_costs(&source, "true", true),
+    ))?;
+    Ok(())
+}
+
+fn status_source(predicate: &str) -> String {
+    format!(
+        "{} r LEFT JOIN analytics_costs c USING(id,payload_hash)",
+        run_status::join(predicate)
+    )
 }
 
 pub(crate) fn start_refresh(conn: &duckdb::Connection) -> Result<()> {
@@ -93,7 +115,8 @@ pub(crate) fn start_refresh(conn: &duckdb::Connection) -> Result<()> {
          DELETE FROM analytics_dirty_threads;
          {DIRTY_THREADS}"
     ))?;
-    Ok(())
+    run_status::stage(conn)?;
+    search_index::stage(conn)
 }
 
 const DIRTY_THREADS: &str = "INSERT INTO analytics_dirty_threads
@@ -102,6 +125,7 @@ const DIRTY_THREADS: &str = "INSERT INTO analytics_dirty_threads
     AND (CASE WHEN kind='thread' THEN source_id ELSE thread_id END) IS NOT NULL";
 
 pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Result<()> {
+    run_status::extend_dirty(conn)?;
     let on = "a.bucket IS NOT DISTINCT FROM d.bucket
         AND a.instance_id=d.instance_id AND a.project_id IS NOT DISTINCT FROM d.project_id";
     let dirty = format!("EXISTS(SELECT 1 FROM analytics_dirty_hours d WHERE {on})");
@@ -122,18 +146,34 @@ pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Resul
          INSERT INTO analytics_dirty_threads SELECT DISTINCT instance_id,thread_id
            FROM analytics_records WHERE kind='model_turn' AND ({repriced});
          DELETE FROM analytics_thread_costs WHERE {dirty_thread};
-         INSERT INTO analytics_thread_costs {}",
-        summarize(PRICED_RECORDS, &dirty.replace("a.", "r."), None),
+         INSERT INTO analytics_thread_costs {};
+         DELETE FROM analytics_status_hours a WHERE {dirty};
+         INSERT INTO analytics_status_hours {};
+         DELETE FROM analytics_status_thread_costs WHERE {dirty_thread};
+         INSERT INTO analytics_status_thread_costs {}",
+        summarize(PRICED_RECORDS, &dirty.replace("a.", "r."), None, false),
         summarize_storage("analytics_records", &dirty.replace("a.", "r.")),
         summarize_threads(dirty_thread, dirty_metadata),
-        summarize_thread_costs(PRICED_RECORDS, dirty_thread),
+        summarize_thread_costs(PRICED_RECORDS, dirty_thread, false),
+        summarize(
+            &status_source(&dirty.replace("a.", "r.")),
+            "true",
+            None,
+            true
+        ),
+        summarize_thread_costs(
+            &status_source(&format!("kind='model_turn' AND {dirty_thread}")),
+            "true",
+            true
+        ),
     ))?;
-    Ok(())
+    search_index::refresh(conn)
 }
 
-fn summarize_thread_costs(source: &str, predicate: &str) -> String {
+fn summarize_thread_costs(source: &str, predicate: &str, status: bool) -> String {
+    let status_dimension = if status { ",run_status_mask" } else { "" };
     format!(
-        "SELECT {COST_DIMENSIONS},count(*) n,
+        "SELECT {COST_DIMENSIONS}{status_dimension},count(*) n,
             sum(units_total) units_total,sum(units_input) units_input,
             sum(units_cached_input) units_cached_input,sum(units_cache_write) units_cache_write,
             sum(units_output) units_output,sum(units_reasoning) units_reasoning
@@ -178,9 +218,9 @@ pub(crate) fn begin_import(conn: &duckdb::Connection) -> Result<()> {
            FROM analytics_records GROUP BY ALL LIMIT 0;
          CREATE OR REPLACE TABLE analytics_import_thread_metadata AS
            SELECT instance_id,source_id AS thread_id,true present FROM analytics_records LIMIT 0",
-        summarize(PRICED_RECORDS, "false", None),
+        summarize(PRICED_RECORDS, "false", None, false),
         summarize_storage("analytics_records", "false"),
-        summarize_thread_costs(PRICED_RECORDS, "false"),
+        summarize_thread_costs(PRICED_RECORDS, "false", false),
     ))?;
     Ok(())
 }
@@ -198,12 +238,12 @@ pub(crate) fn append_import(
     };
     conn.execute_batch(&format!(
         "INSERT INTO analytics_import_hours {}",
-        summarize(priced, "true", None),
+        summarize(priced, "true", None, false),
     ))?;
     if has_turns {
         conn.execute_batch(&format!(
             "INSERT INTO analytics_import_thread_costs {}",
-            summarize_thread_costs(priced, "true"),
+            summarize_thread_costs(priced, "true", false),
         ))?;
     }
     let rollups = started.elapsed();
@@ -318,7 +358,6 @@ pub(crate) fn storage_input(cutoff: i64, instance: Option<&str>) -> String {
 
 pub(crate) fn supports(name: &str, f: &Filter) -> bool {
     f.harness.is_none()
-        && f.status.is_none()
         && matches!(
             name,
             "overview"
@@ -339,7 +378,13 @@ pub(crate) fn scoped(
     since: Option<i64>,
     until: Option<i64>,
     expiry: Option<i64>,
+    status: bool,
 ) -> String {
+    let table = if status {
+        "analytics_status_hours"
+    } else {
+        "analytics_hours"
+    };
     let mut predicate = vec![filters.to_string()];
     let mut edges = Vec::new();
     let mut raw = vec!["true".to_string()];
@@ -360,20 +405,25 @@ pub(crate) fn scoped(
     };
     let middle = predicate.join(" AND ");
     if edges.is_empty() {
-        return format!("SELECT * FROM analytics_hours WHERE {middle}");
+        return format!("SELECT * FROM {table} WHERE {middle}");
     }
     let edges = edges
         .iter()
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let boundary = summarize(
-        PRICED_RECORDS,
-        &format!("bucket IN ({edges}) AND {}", raw.join(" AND ")),
-        expiry,
-    );
-    format!("SELECT {columns} FROM analytics_hours WHERE {middle} AND (bucket IS NULL OR bucket NOT IN ({edges}))
+    let boundary_filter = format!("bucket IN ({edges}) AND {}", raw.join(" AND "));
+    let boundary = if status {
+        summarize(&status_source(&boundary_filter), "true", expiry, true)
+    } else {
+        summarize(PRICED_RECORDS, &boundary_filter, expiry, false)
+    };
+    format!("SELECT {columns} FROM {table} WHERE {middle} AND (bucket IS NULL OR bucket NOT IN ({edges}))
              UNION ALL SELECT * FROM ({boundary}) edges WHERE {filters}")
+}
+
+pub(crate) fn status_filter() -> String {
+    format!("(run_status_mask & ({})) <> 0", run_status::mask("?"))
 }
 
 const TURN: &str = "kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'";
