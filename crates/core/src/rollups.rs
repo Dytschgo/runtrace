@@ -11,15 +11,28 @@ pub(crate) fn bucket_sql() -> String {
     format!("at_us // {HOUR}")
 }
 
-fn summarize(predicate: &str, expiry: Option<i64>) -> String {
+const PRICED_RECORDS: &str =
+    "analytics_records r LEFT JOIN analytics_costs c USING(id,payload_hash)";
+const HOUR_DIMENSIONS: &str = "bucket,hour_key,kind,instance_id,project_id,model,provider_family,
+    capture_source,capture_quality,status,tool_name,tool_category,cost_status,request_reconciliation";
+const COST_DIMENSIONS: &str = "instance_id,project_id,thread_id,model,provider_family,cost_status";
+const THREAD_DIMENSIONS: &str = "instance_id,project_id,thread_id";
+const COST_UNITS: &[&str] = &[
+    "units_total",
+    "units_input",
+    "units_cached_input",
+    "units_cache_write",
+    "units_output",
+    "units_reasoning",
+];
+
+fn summarize(source: &str, predicate: &str, expiry: Option<i64>) -> String {
     let chars = expiry.map_or_else(
         || "redacted_characters".to_string(),
         |at| format!("CASE WHEN at_us<{at} THEN NULL ELSE redacted_characters END"),
     );
     format!(
-        "SELECT bucket,hour_key,kind,instance_id,project_id,model,provider_family,
-            capture_source,capture_quality,status,tool_name,tool_category,
-            cost_status,request_reconciliation,count(*) n,
+        "SELECT {HOUR_DIMENSIONS},count(*) n,
             sum(input_tokens) FILTER (WHERE kind='model_turn') input_tokens,
             sum(cached_input_tokens) FILTER (WHERE kind='model_turn') cached_input_tokens,
             sum(cache_write_tokens) FILTER (WHERE kind='model_turn') cache_write_tokens,
@@ -37,7 +50,7 @@ fn summarize(predicate: &str, expiry: Option<i64>) -> String {
             sum(units_total) units_total,sum(units_input) units_input,
             sum(units_cached_input) units_cached_input,sum(units_cache_write) units_cache_write,
             sum(units_output) units_output,sum(units_reasoning) units_reasoning
-         FROM analytics_records r LEFT JOIN analytics_costs c USING(id,payload_hash)
+         FROM {source}
          WHERE {predicate} GROUP BY ALL"
     )
 }
@@ -46,7 +59,7 @@ pub(crate) fn rebuild(s: &Store) -> Result<()> {
     s.conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS analytics_hours;
          CREATE TABLE analytics_hours AS {} ORDER BY kind,bucket,project_id",
-        summarize("true", None),
+        summarize(PRICED_RECORDS, "true", None),
     ))?;
     rebuild_record_counters(s)
 }
@@ -62,8 +75,8 @@ pub(crate) fn rebuild_record_counters(s: &Store) -> Result<()> {
          CREATE TABLE analytics_thread_costs AS {} ORDER BY thread_id,instance_id;
          CREATE INDEX analytics_thread_cost_id ON analytics_thread_costs(thread_id)",
         summarize_threads("true", "true"),
-        summarize_storage("true"),
-        summarize_thread_costs("true"),
+        summarize_storage("analytics_records", "true"),
+        summarize_thread_costs(PRICED_RECORDS, "true"),
     ))?;
     Ok(())
 }
@@ -110,21 +123,21 @@ pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Resul
            FROM analytics_records WHERE kind='model_turn' AND ({repriced});
          DELETE FROM analytics_thread_costs WHERE {dirty_thread};
          INSERT INTO analytics_thread_costs {}",
-        summarize(&dirty.replace("a.", "r."), None),
-        summarize_storage(&dirty.replace("a.", "r.")),
+        summarize(PRICED_RECORDS, &dirty.replace("a.", "r."), None),
+        summarize_storage("analytics_records", &dirty.replace("a.", "r.")),
         summarize_threads(dirty_thread, dirty_metadata),
-        summarize_thread_costs(dirty_thread),
+        summarize_thread_costs(PRICED_RECORDS, dirty_thread),
     ))?;
     Ok(())
 }
 
-fn summarize_thread_costs(predicate: &str) -> String {
+fn summarize_thread_costs(source: &str, predicate: &str) -> String {
     format!(
-        "SELECT instance_id,project_id,thread_id,model,provider_family,cost_status,count(*) n,
+        "SELECT {COST_DIMENSIONS},count(*) n,
             sum(units_total) units_total,sum(units_input) units_input,
             sum(units_cached_input) units_cached_input,sum(units_cache_write) units_cache_write,
             sum(units_output) units_output,sum(units_reasoning) units_reasoning
-         FROM analytics_records LEFT JOIN analytics_costs USING(id,payload_hash)
+         FROM {source}
          WHERE ({TURN}) AND thread_id IS NOT NULL AND {predicate} GROUP BY ALL"
     )
 }
@@ -143,14 +156,140 @@ fn summarize_threads(predicate: &str, metadata: &str) -> String {
     )
 }
 
-fn summarize_storage(predicate: &str) -> String {
+fn summarize_storage(source: &str, predicate: &str) -> String {
     format!(
         "SELECT {COORDINATES},kind,count(*) n,sum(redacted_characters) chars,
             sum(json_characters) json_chars,sum(expired_json_characters) expired_chars,
             bit_or(search_signature) search_bits,
             min(occurred_at) oldest_at,max(occurred_at) newest_at
-         FROM analytics_records r WHERE {predicate} GROUP BY ALL"
+         FROM {source} r WHERE {predicate} GROUP BY ALL"
     )
+}
+
+// These are additive partials over disjoint record batches. Keep the original
+// SQL groups and nullable aggregates so the regular refresh path can take over.
+pub(crate) fn begin_import(conn: &duckdb::Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_import_hours AS {} LIMIT 0;
+         CREATE OR REPLACE TABLE analytics_import_storage AS {} LIMIT 0;
+         CREATE OR REPLACE TABLE analytics_import_thread_costs AS {} LIMIT 0;
+         CREATE OR REPLACE TABLE analytics_import_thread_members AS
+           SELECT {THREAD_DIMENSIONS},count(*) n,max(at_us) last_activity_us
+           FROM analytics_records GROUP BY ALL LIMIT 0;
+         CREATE OR REPLACE TABLE analytics_import_thread_metadata AS
+           SELECT instance_id,source_id AS thread_id,true present FROM analytics_records LIMIT 0",
+        summarize(PRICED_RECORDS, "false", None),
+        summarize_storage("analytics_records", "false"),
+        summarize_thread_costs(PRICED_RECORDS, "false"),
+    ))?;
+    Ok(())
+}
+
+pub(crate) fn append_import(
+    conn: &duckdb::Connection,
+    has_turns: bool,
+    has_threads: bool,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let priced = if has_turns {
+        "import_projected r LEFT JOIN import_costs c USING(id,payload_hash)"
+    } else {
+        "import_projected r LEFT JOIN analytics_costs c ON false"
+    };
+    conn.execute_batch(&format!(
+        "INSERT INTO analytics_import_hours {}",
+        summarize(priced, "true", None),
+    ))?;
+    if has_turns {
+        conn.execute_batch(&format!(
+            "INSERT INTO analytics_import_thread_costs {}",
+            summarize_thread_costs(priced, "true"),
+        ))?;
+    }
+    let rollups = started.elapsed();
+    conn.execute_batch(&format!(
+        "INSERT INTO analytics_import_storage {};
+         INSERT INTO analytics_import_thread_members
+           SELECT {THREAD_DIMENSIONS},count(*),max(at_us) FROM import_projected
+           WHERE nullif(thread_id,'') IS NOT NULL AND kind<>'thread' GROUP BY ALL",
+        summarize_storage("import_projected", "true"),
+    ))?;
+    if has_threads {
+        conn.execute_batch(
+            "INSERT INTO analytics_import_thread_metadata
+             SELECT instance_id,source_id,true FROM import_projected WHERE kind='thread'",
+        )?;
+    }
+    tracing::trace!(
+        target: "runtrace_import_profile",
+        operation = "initial_analytics_rollups",
+        rollups_us = rollups.as_micros() as u64,
+        counters_us = (started.elapsed() - rollups).as_micros() as u64,
+    );
+    Ok(())
+}
+
+pub(crate) fn finish_import(conn: &duckdb::Connection) -> Result<()> {
+    const HOUR_SUMS: &[&str] = &[
+        "input_tokens",
+        "cached_input_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+    ];
+    const HOUR_COUNTS: &[&str] = &[
+        "reported_turns",
+        "cache_write_observed_turns",
+        "complete_usage_turns",
+        "turns_with_usage",
+    ];
+    let sum = |columns: &[&str], cast: &str| {
+        columns
+            .iter()
+            .map(|c| format!("sum({c}){cast} AS {c}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let costs = sum(COST_UNITS, "");
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_hours AS
+           SELECT {HOUR_DIMENSIONS},sum(n)::BIGINT n,{tokens},{usage},
+             flatten(list(durations) FILTER (WHERE durations IS NOT NULL)) durations,
+             sum(timed)::BIGINT timed,max(max_ms) max_ms,sum(exit_known)::BIGINT exit_known,
+             sum(non_zero)::BIGINT non_zero,sum(chars) chars,{costs}
+           FROM analytics_import_hours GROUP BY ALL ORDER BY kind,bucket,project_id;
+         CREATE OR REPLACE TABLE analytics_storage AS
+           SELECT {COORDINATES},kind,sum(n)::BIGINT n,sum(chars) chars,sum(json_chars) json_chars,
+             sum(expired_chars) expired_chars,bit_or(search_bits) search_bits,
+             min(oldest_at) oldest_at,max(newest_at) newest_at
+           FROM analytics_import_storage GROUP BY ALL ORDER BY bucket,instance_id,project_id,kind;
+         CREATE OR REPLACE TABLE analytics_threads AS
+           WITH members AS (
+             SELECT {THREAD_DIMENSIONS},sum(n)::BIGINT n,max(last_activity_us) last_activity_us
+             FROM analytics_import_thread_members GROUP BY ALL
+           )
+           SELECT members.*,present IS NULL AS orphaned FROM members LEFT JOIN
+             analytics_import_thread_metadata USING(instance_id,thread_id)
+           ORDER BY instance_id,project_id,thread_id;
+         CREATE OR REPLACE TABLE analytics_thread_costs AS
+           SELECT {COST_DIMENSIONS},sum(n)::BIGINT n,{costs}
+           FROM analytics_import_thread_costs GROUP BY ALL ORDER BY thread_id,instance_id",
+        tokens = sum(HOUR_SUMS, ""),
+        usage = sum(HOUR_COUNTS, "::BIGINT"),
+    ))?;
+    Ok(())
+}
+
+pub(crate) fn clear_import(conn: &duckdb::Connection) -> Result<()> {
+    conn.execute_batch(
+        "DROP TABLE IF EXISTS analytics_import_hours;
+         DROP TABLE IF EXISTS analytics_import_storage;
+         DROP TABLE IF EXISTS analytics_import_thread_members;
+         DROP TABLE IF EXISTS analytics_import_thread_metadata;
+         DROP TABLE IF EXISTS analytics_import_thread_costs",
+    )?;
+    Ok(())
 }
 
 pub(crate) fn storage_input(cutoff: i64, instance: Option<&str>) -> String {
@@ -229,6 +368,7 @@ pub(crate) fn scoped(
         .collect::<Vec<_>>()
         .join(",");
     let boundary = summarize(
+        PRICED_RECORDS,
         &format!("bucket IN ({edges}) AND {}", raw.join(" AND ")),
         expiry,
     );

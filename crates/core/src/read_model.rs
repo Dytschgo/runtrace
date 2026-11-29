@@ -1,15 +1,34 @@
 //! Derived SQL tables for the logical record set (hot plus published cold).
 //! Eviction changes the location of a record, so it leaves these tables alone.
 use crate::analytics_revision::ChangedRecord;
-use crate::{analytics, cold, cost, rollups, storage::Store};
-use anyhow::Result;
+use crate::{analytics, cold, config::Config, cost, rollups, storage::Store};
+use anyhow::{Context, Result};
 use duckdb::{Connection, params};
 
 const VERSION: &str = "analytics:read_model";
+const STREAM: &str = "analytics:import_stream";
 const LAYOUT: &str = "7";
+const RECORD_INDEXES: [(&str, &str); 3] = [
+    ("analytics_record_id", "analytics_records(id)"),
+    ("analytics_thread_id", "analytics_records(thread_id)"),
+    ("analytics_source_id", "analytics_records(source_id)"),
+];
+const COST_INDEX: (&str, &str) = ("analytics_cost_id", "analytics_costs(id)");
+const THREAD_COST_INDEX: (&str, &str) = (
+    "analytics_thread_cost_id",
+    "analytics_thread_costs(thread_id)",
+);
+
+fn index_sql((name, target): (&str, &str)) -> String {
+    format!("CREATE INDEX IF NOT EXISTS {name} ON {target}")
+}
 
 pub(crate) fn current(s: &Store) -> bool {
     s.setting(VERSION).as_deref() == Some(&format!("{LAYOUT}:{}", cost::version()))
+}
+
+pub(crate) fn import_stream_current(s: &Store) -> bool {
+    s.setting(STREAM).as_deref() == Some(&format!("{LAYOUT}:{}", cost::version()))
 }
 
 pub(crate) fn initialize(s: &Store) -> Result<()> {
@@ -19,9 +38,249 @@ pub(crate) fn initialize(s: &Store) -> Result<()> {
     } else {
         rebuild(s)?;
     }
+    discard_import(s)?;
+    rollups::clear_import(&s.conn)?;
     crate::quota::refresh_windows(s)?;
     s.set(VERSION, &format!("{LAYOUT}:{}", cost::version()))?;
+    s.commit_read_model(tx)?;
+    Ok(())
+}
+
+/// The stream owns the derived tables only while its version is unpublished.
+/// Each record batch and its derived rows commit in the same transaction.
+pub(crate) fn begin_import(s: &Store, empty: bool) -> Result<bool> {
+    if !s.frozen_load || s.analytics_ready() {
+        return Ok(false);
+    }
+    let conn = &s.conn;
+    let version = format!("{LAYOUT}:{}", cost::version());
+    let has_evidence: bool =
+        conn.query_row("SELECT EXISTS(FROM request_cost_evidence)", [], |row| {
+            row.get(0)
+        })?;
+    if has_evidence {
+        discard_import(s)?;
+        return Ok(false);
+    }
+    let resume = import_stream_current(s);
+    if empty || resume {
+        // The normal 16 MiB WAL threshold keeps rewriting the partially
+        // filled analytics row groups. Keep committed batches in the WAL
+        // until the final checkpoint, with DuckDB's normal memory limit.
+        conn.execute_batch("SET force_compression='auto'; SET checkpoint_threshold='-1'")?;
+    }
+    if !empty {
+        return Ok(resume);
+    }
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_records AS {} LIMIT 0;
+         CREATE OR REPLACE TABLE analytics_costs AS {} LIMIT 0",
+        projection("records"),
+        priced("false"),
+    ))?;
+    rollups::begin_import(&tx)?;
+    s.set(STREAM, &version)?;
     tx.commit()?;
+    Ok(true)
+}
+
+pub(crate) fn discard_import(s: &Store) -> Result<()> {
+    s.conn
+        .execute("DELETE FROM settings WHERE key=?", [STREAM])?;
+    Ok(())
+}
+
+pub(crate) fn stage_import(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE import_records AS SELECT {} FROM records LIMIT 0",
+        crate::storage::RECORD_COLUMNS,
+    ))?;
+    Ok(())
+}
+
+pub(crate) fn append_import(conn: &Connection, has_turns: bool, has_threads: bool) -> Result<()> {
+    let started = std::time::Instant::now();
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE import_projected AS {};
+         DROP TABLE import_records;
+         INSERT INTO analytics_records BY NAME SELECT * FROM import_projected",
+        projection("import_records"),
+    ))
+    .context("Project streamed analytics and search signatures")?;
+    let projected = started.elapsed();
+    if has_turns {
+        conn.execute_batch(&format!(
+            "CREATE TEMP TABLE import_costs AS {};
+             INSERT INTO analytics_costs BY NAME SELECT * FROM import_costs",
+            priced_from("kind='model_turn'", "import_projected", "import_projected"),
+        ))
+        .context("Price streamed model turns")?;
+    }
+    let priced = started.elapsed();
+    rollups::append_import(conn, has_turns, has_threads).context("Accumulate streamed rollups")?;
+    conn.execute_batch("DROP TABLE import_projected; DROP TABLE IF EXISTS import_costs")?;
+    tracing::trace!(
+        target: "runtrace_import_profile",
+        operation = "initial_analytics_batch",
+        projection_and_search_us = projected.as_micros() as u64,
+        turn_prices_us = (priced - projected).as_micros() as u64,
+        rollups_and_counters_us = (started.elapsed() - priced).as_micros() as u64,
+    );
+    Ok(())
+}
+
+pub(crate) fn finish_import_rollups(s: &Store) -> Result<()> {
+    let started = std::time::Instant::now();
+    let tx = s.conn.unchecked_transaction()?;
+    rollups::finish_import(&tx).context("Combine streamed rollups")?;
+    tx.commit()?;
+    trace_import_step("rollups_and_counters", started);
+    refresh_import_quota(s)
+}
+
+fn refresh_import_quota(s: &Store) -> Result<()> {
+    let started = std::time::Instant::now();
+    crate::quota::refresh_windows(s)?;
+    trace_import_step("quota_windows", started);
+    Ok(())
+}
+
+/// An exclusive backfill can materialize committed segments in bounded groups.
+/// The version is published only when every derived table is complete.
+pub(crate) fn initialize_import(s: &mut Store, c: &Config) -> Result<()> {
+    let version = format!("{LAYOUT}:{}", cost::version());
+    if !import_stream_current(s) {
+        materialize_import(s, c)?;
+        refresh_import_quota(s)?;
+    }
+    // Reopen between ART builds so each starts with the full memory budget.
+    for index in RECORD_INDEXES
+        .into_iter()
+        .chain([COST_INDEX, THREAD_COST_INDEX])
+    {
+        let started = std::time::Instant::now();
+        s.reopen_import_writer(c)?;
+        s.conn
+            .execute_batch(&index_sql(index))
+            .with_context(|| format!("Build {}", index.0))?;
+        trace_import_step(index.0, started);
+    }
+    let tx = s.conn.unchecked_transaction()?;
+    rollups::clear_import(&tx)?;
+    discard_import(s)?;
+    s.set(VERSION, &version)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn trace_import_step(step: &str, started: std::time::Instant) {
+    tracing::debug!(
+        target: "runtrace_import_profile",
+        operation = "initial_analytics_step",
+        step,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+    );
+}
+
+fn materialize_import(s: &mut Store, c: &Config) -> Result<()> {
+    let started = std::time::Instant::now();
+    s.conn.execute_batch("SET force_compression='auto'")?;
+    let native = format!("{}.main.records", cold::quoted_catalog(&s.conn)?);
+    s.conn
+        .execute_batch(&format!(
+            "DROP TABLE IF EXISTS analytics_records;
+         CREATE TABLE analytics_records AS {};",
+            projection(&native),
+        ))
+        .context("Materialize hot analytics records")?;
+    let generations = s
+        .conn
+        .prepare(
+            "SELECT generation FROM cold_segments WHERE table_name='records' ORDER BY generation",
+        )?
+        .query_map([], |row| row.get::<_, i64>(0))?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    for generations in generations.chunks(8) {
+        let first = generations[0];
+        let last = generations[generations.len() - 1];
+        if let Err(error) = append_import_segments(s, first, last, &[]) {
+            if !format!("{error:#}").contains("Out of Memory") {
+                return Err(error);
+            }
+            tracing::debug!(
+                target: "runtrace_import_profile",
+                operation = "initial_analytics_retry",
+                segments = generations.len(),
+            );
+            // A failed build can retain native buffers on this connection.
+            // Retry with small key sets and uncompressed native writes.
+            s.reopen_import_writer(c)?;
+            s.conn
+                .execute_batch("SET force_compression='uncompressed'")?;
+            for &generation in generations {
+                let ids = s
+                    .conn
+                    .prepare("SELECT id FROM cold_record_keys WHERE generation=? ORDER BY id")?
+                    .query_map([generation], |row| row.get::<_, String>(0))?
+                    .collect::<duckdb::Result<Vec<_>>>()?;
+                for ids in ids.chunks(128) {
+                    append_import_segments(s, generation, generation, ids)?;
+                }
+            }
+            s.conn.execute_batch("SET force_compression='auto'")?;
+        }
+    }
+    trace_import_step("projection_and_search", started);
+    let started = std::time::Instant::now();
+    let conn = &s.conn;
+    conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS analytics_costs;
+         CREATE TABLE analytics_costs AS {} LIMIT 0;",
+        priced("false"),
+    ))
+    .context("Initialize analytics cost schema")?;
+    let price_partitions = conn
+        .prepare(
+            "SELECT DISTINCT left(id,1) FROM analytics_records WHERE kind='model_turn' ORDER BY 1",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    if !price_partitions.is_empty() {
+        let mut price = conn.prepare(&format!(
+            "INSERT INTO analytics_costs {}",
+            priced("kind='model_turn' AND left(id,1)=?"),
+        ))?;
+        for partition in price_partitions {
+            price
+                .execute([partition])
+                .context("Calculate initial turn prices")?;
+        }
+    }
+    trace_import_step("turn_prices", started);
+    let started = std::time::Instant::now();
+    rollups::rebuild(s).context("Calculate initial rollups and counters")?;
+    trace_import_step("rollups_and_counters", started);
+    Ok(())
+}
+
+fn append_import_segments(s: &Store, first: i64, last: i64, ids: &[String]) -> Result<()> {
+    let source = cold::source_for(
+        &s.conn,
+        "records",
+        s.content_retention_days,
+        &cold::RecordScope {
+            cold_generations: Some((first, last)),
+            ids,
+            ..Default::default()
+        },
+    )?;
+    s.conn
+        .execute_batch(&format!(
+            "INSERT INTO analytics_records BY NAME {}",
+            projection(&source),
+        ))
+        .context("Materialize cold analytics records")?;
     Ok(())
 }
 
@@ -56,22 +315,26 @@ pub(crate) fn rebuild(s: &Store) -> Result<()> {
     s.conn.execute_batch(&format!(
         "DROP TABLE IF EXISTS analytics_records;
          CREATE TABLE analytics_records AS {} ORDER BY kind,at_us DESC,id;
-         CREATE INDEX analytics_record_id ON analytics_records (id);
-         CREATE INDEX analytics_thread_id ON analytics_records (thread_id);
-         CREATE INDEX analytics_source_id ON analytics_records (source_id);
+         {};
          DROP TABLE IF EXISTS analytics_costs;
          CREATE TABLE analytics_costs AS {};
-         CREATE INDEX analytics_cost_id ON analytics_costs (id);",
+         {};",
         projection(&record_source),
+        RECORD_INDEXES.map(index_sql).join(";"),
         priced("kind='model_turn'"),
+        index_sql(COST_INDEX),
     ))?;
     rollups::rebuild(s)
 }
 
 fn priced(predicate: &str) -> String {
-    let pricing = cost::ctes().replace("JOIN records r", "JOIN analytics_records r");
+    priced_from(predicate, "analytics_records", "analytics_records")
+}
+
+fn priced_from(predicate: &str, source: &str, evidence_records: &str) -> String {
+    let pricing = cost::ctes().replace("JOIN records r", &format!("JOIN {evidence_records} r"));
     format!(
-        "WITH cost_input AS (SELECT * FROM analytics_records WHERE {predicate}), {pricing}
+        "WITH cost_input AS (SELECT * FROM {source} WHERE {predicate}), {pricing}
          SELECT id,payload_hash,units_input,units_cached_input,units_cache_write,units_output,
                 units_reasoning,units_total,cost_status,price_model,price_effective_from,
                 request_tier,request_units,request_reconciliation,use_long,infer_ttl,assume_1h,ttl_supported
@@ -172,6 +435,33 @@ pub(crate) fn refresh_records(s: &Store, ids: &[String]) -> Result<Option<Vec<Ch
     } else {
         Ok(None)
     }
+}
+
+pub(crate) fn append_initial_records(
+    s: &Store,
+    hot_ids: &[String],
+    cold_source: Option<&str>,
+) -> Result<()> {
+    if hot_ids.is_empty() && cold_source.is_none() {
+        return Ok(());
+    }
+    let conn = &s.conn;
+    stage(conn, hot_ids)?;
+    let catalog = cold::quoted_catalog(conn)?;
+    let hot = format!(
+        "({} WHERE id IN (SELECT id FROM analytics_changes))",
+        projection(&format!("{catalog}.main.records"))
+    );
+    rollups::start_refresh(conn)?;
+    conn.execute_batch(&format!("INSERT INTO analytics_records BY NAME {hot}"))?;
+    if let Some(cold) = cold_source {
+        conn.execute_batch(&format!(
+            "INSERT INTO analytics_records BY NAME {};
+             INSERT INTO analytics_changes SELECT id FROM {cold}",
+            projection(cold),
+        ))?;
+    }
+    refresh_prices(conn, ttl_changes(conn)?)
 }
 
 fn changed_records(conn: &Connection) -> Result<Vec<ChangedRecord>> {
