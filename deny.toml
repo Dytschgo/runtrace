@@ -11,6 +11,7 @@ ignore = [
 [licenses]
 allow = [
     "Apache-2.0",
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
     "CDLA-Permissive-2.0",
@@ -43,6 +44,7 @@ skip = [
     { crate = "hashbrown@0.16.1", reason = "Required by rsqlite-vfs" },
     { crate = "hashlink@0.10.0", reason = "Required by DuckDB" },
     { crate = "num-bigint@0.4.8", reason = "Required by num and num-rational" },
+    { crate = "rand_core@0.6.4", reason = "Required by the AEAD stack and soak's seed-compatible rand 0.8; proptest and getrandom 0.4 use rand_core 0.10" },
     { crate = "r-efi@5.3.0", reason = "Required by getrandom 0.3 on UEFI" },
     { crate = "sha2@0.10.9", reason = "Runtrace's direct SHA-256 dependency coexists with transitive sha2 0.11" },
     { crate = "syn@2.0.119", reason = "Required by derive macros including tracing-attributes and zerocopy-derive" },

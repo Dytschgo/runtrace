@@ -3,6 +3,7 @@ name = "runtrace-soak"
 description = "Long-running generated-input soak tests for Runtrace's importer, dashboard API and settings loader."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 publish = false
 
 [dependencies]

@@ -53,15 +53,23 @@ pub fn before_open(config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn after_open(store: &Store) -> Result<()> {
-    if matches!(fault(), "migration-failure" | "interrupt-updater") {
+pub fn after_open(config: &Config, store: &Store) -> Result<()> {
+    if fault() == "migration-failure" {
         // Simulate a committed migration that changed user-visible data before failing.
         store
             .conn
             .execute_batch("DELETE FROM records; DELETE FROM cold_segments; CHECKPOINT")?;
-    }
-    if fault() == "migration-failure" {
         anyhow::bail!("Injected failure after a committed migration");
+    }
+    if fault() == "interrupt-updater" {
+        // Store::put also updates the existing analytics read model before readiness.
+        put_thread(
+            store,
+            &config.source.instance_id,
+            "rollback-candidate-thread",
+            &t3ui_core::storage::now(),
+        )?;
+        store.conn.execute_batch("CHECKPOINT")?;
     }
     Ok(())
 }
@@ -86,22 +94,27 @@ pub fn seed(config: &Config, store: &Store, now: &str) -> Result<bool> {
         json!({"display_name":"Rollback qualification"}),
     )?;
     for (thread, recorded_at) in [("rollback-cold-thread", old), ("rollback-hot-thread", now)] {
-        store.put(
-            instance,
-            "thread",
-            thread,
-            "rollback-project",
-            thread,
-            "",
-            recorded_at,
-            recorded_at,
-            "complete",
-            "update-fixture",
-            json!({"title":"Synthetic rollback thread"}),
-        )?;
+        put_thread(store, instance, thread, recorded_at)?;
     }
     store.conn.execute_batch("CHECKPOINT")?;
     Ok(true)
+}
+
+fn put_thread(store: &Store, instance: &str, thread: &str, recorded_at: &str) -> Result<()> {
+    store.put(
+        instance,
+        "thread",
+        thread,
+        "rollback-project",
+        thread,
+        "",
+        recorded_at,
+        recorded_at,
+        "complete",
+        "update-fixture",
+        json!({"title":"Synthetic rollback thread"}),
+    )?;
+    Ok(())
 }
 
 pub async fn readiness(mut body: Value) -> (StatusCode, Value) {
