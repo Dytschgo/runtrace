@@ -155,12 +155,12 @@ try {
         }
       }
       $open = @($failures | Where-Object { -not $_.fixed }).Count + $componentCrashes.Count
-      $hours = [double]$s.run_seconds / 3600
+      $componentHours = [double]$s.run_seconds / 3600
       $summary = [ordered]@{
         component                  = $c
         commit                     = $commit
         uncommitted_changes        = $dirty
-        hours                      = [math]::Round($hours, 4)
+        hours                      = [math]::Round($componentHours, 4)
         wall_hours_this_run        = [math]::Round(((Get-Date) - $started).TotalHours, 4)
         executions                 = [int64]$s.executions
         executions_per_second      = if ($s.run_seconds -gt 0) { [math]::Round([double]$s.executions / [double]$s.run_seconds, 2) } else { 0 }
@@ -196,8 +196,9 @@ try {
       updated_at      = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
       finished        = $final
       components      = $all
-      min_component_hours = if ($all.Count) { ($all | Measure-Object -Property hours -Minimum).Minimum } else { 0 }
-      total_failures  = if ($all.Count) { ($all | Measure-Object -Property failures -Sum).Sum } else { 0 }
+      min_component_hours = if ($all.Count) { ($all | ForEach-Object { [double]$_.hours } | Measure-Object -Minimum).Minimum } else { 0 }
+      total_failures  = if ($all.Count) { ($all | ForEach-Object { [int64]$_.failures } | Measure-Object -Sum).Sum } else { 0 }
+      total_slow_under_load = if ($all.Count) { ($all | ForEach-Object { [int64]$_.slow_under_load } | Measure-Object -Sum).Sum } else { 0 }
     }
     $overall | ConvertTo-Json -Depth 9 | Set-Content -Encoding utf8 (Join-Path $Out 'summary.json')
   }
