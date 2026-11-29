@@ -53,6 +53,10 @@ pub struct Failure {
     pub first_at: String,
     pub last_at: String,
     pub saved_inputs: Vec<String>,
+    /// For each saved input, the session seed and input index it came from, for `reproduce` when a failure needs the
+    /// inputs before it (a store reused across inputs).
+    #[serde(default)]
+    pub origins: Vec<String>,
     /// Set by hand once a fix lands, so a later report can tell fixed from open. The soak never sets it.
     #[serde(default)]
     pub fixed: bool,
@@ -214,7 +218,7 @@ impl Shared {
             let _ = std::fs::rename(&tmp, self.state_path());
         }
     }
-    fn record(&mut self, kind: &str, signature: &str, input: &[u8]) {
+    fn record(&mut self, kind: &str, signature: &str, input: &[u8], index: u64) {
         // Fold the clean stretch up to this failure into the totals first.
         self.persist();
         self.state.failures_total += 1;
@@ -256,6 +260,9 @@ impl Shared {
                 failure
                     .saved_inputs
                     .push(file.to_string_lossy().replace('\\', "/"));
+                failure
+                    .origins
+                    .push(format!("seed {} index {index}", self.state.session_seed));
             }
         }
         eprintln!("[{}] {} failure: {}", now(), kind, key);
@@ -322,6 +329,7 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
                             "timeout",
                             &format!("{name} input ran past {} s", timeout.as_secs()),
                             &input,
+                            index,
                         );
                         std::process::exit(3);
                     }
@@ -331,6 +339,7 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
                             "memory",
                             &format!("{name} process passed {ceiling} MiB"),
                             &input,
+                            index,
                         );
                         std::process::exit(4);
                     }
@@ -362,6 +371,7 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
                 "harness",
                 &format!("generator panicked: {message}"),
                 &[],
+                index,
             );
             index += 1;
             continue;
@@ -387,15 +397,15 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
         match outcome {
             Err(_) => {
                 let message = LAST_PANIC.lock().unwrap().take().unwrap_or_default();
-                s.record("panic", &message, &input);
+                s.record("panic", &message, &input, index);
             }
             Ok(_) if stray_panic => {
                 let message = LAST_PANIC.lock().unwrap().take().unwrap_or_default();
-                s.record("panic", &message, &input);
+                s.record("panic", &message, &input, index);
             }
             Ok(Outcome::Accepted) => s.state.accepted += 1,
             Ok(Outcome::Rejected) => s.state.rejected += 1,
-            Ok(Outcome::Violation(signature)) => s.record("violation", &signature, &input),
+            Ok(Outcome::Violation(signature)) => s.record("violation", &signature, &input, index),
         }
         if last_progress.elapsed() >= Duration::from_secs(300) {
             last_progress = Instant::now();
@@ -474,18 +484,20 @@ pub fn reproduce(component: &mut dyn Component, seed: u64, start: u64, count: u6
             component.extension()
         ));
         let _ = std::fs::write(&file, &input);
-        print!("{index} ");
+        print!("{index} {} ", component.mode(&input));
         let _ = std::io::stdout().flush();
+        let started = Instant::now();
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| component.execute(&input)));
+        let took = started.elapsed().as_secs_f64();
         match outcome {
             Err(_) => println!(
-                "PANIC {}",
+                "PANIC {} ({took:.3} s)",
                 LAST_PANIC.lock().unwrap().take().unwrap_or_default()
             ),
-            Ok(Outcome::Violation(v)) => println!("VIOLATION {v}"),
+            Ok(Outcome::Violation(v)) => println!("VIOLATION {v} ({took:.3} s)"),
             Ok(_) => {
                 let _ = std::fs::remove_file(&file);
-                println!("ok");
+                println!("ok ({took:.3} s)");
             }
         }
     }

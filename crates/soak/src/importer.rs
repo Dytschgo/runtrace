@@ -192,13 +192,14 @@ fn text_value(rng: &mut StdRng) -> String {
             rng.gen_range(0..1000),
             pick(rng, generate::NASTY)
         ),
-        1 => "line\n".repeat(rng.gen_range(1..400)),
-        2 => "y".repeat(rng.gen_range(1..20_000)),
+        1 => "line\n".repeat(rng.gen_range(1..200)),
+        2 => "y".repeat(rng.gen_range(1..4_000)),
         _ => generate::string(rng),
     }
 }
 
-/// One coherent synthetic history, before damage.
+/// One coherent synthetic history, before damage. Sizes keep an import well under a second on an idle machine: the
+/// 10 s limit is there to catch hangs, and a shared machine can slow one input several times over.
 fn scenario(rng: &mut StdRng) -> Value {
     let time = |rng: &mut StdRng| -> Value {
         if rng.gen_bool(0.9) {
@@ -247,7 +248,7 @@ fn scenario(rng: &mut StdRng) -> Value {
             json!([p, text_value(rng), time(rng), time(rng), deleted, root]),
         );
     }
-    let n_threads = rng.gen_range(1..7);
+    let n_threads = rng.gen_range(1..5);
     let threads: Vec<String> = (0..n_threads).map(|k| format!("t{k}")).collect();
     let mut runs = vec![];
     for (k, t) in threads.iter().enumerate() {
@@ -507,7 +508,7 @@ fn import_input(rng: &mut StdRng) -> Value {
         // The offline backfill's cold publication (archive_batches) is cold-storage work, not row normalisation, and
         // takes seconds per import on its own; on a shared machine that alone can pass the per-input time limit.
         "archive_batches":false,
-        "second_pass":rng.gen_bool(0.5),
+        "second_pass":rng.gen_bool(0.3),
         "projects_have_root":rng.gen_bool(0.7),
         "threads_have_project":rng.gen_bool(0.8),
         "tables":s["tables"],
