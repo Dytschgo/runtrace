@@ -5,6 +5,7 @@
 //! runtrace-soak replay    --component <...> --out <dir> <saved input or folder>...
 //! runtrace-soak reproduce --component <...> --out <dir> --seed <n> --start <index> --count <n>
 //! runtrace-soak prepare   --component <...> --out <dir>
+//! runtrace-soak confirm   --component <...> --out <dir> [--timeout-seconds 10]
 //! ```
 //! `run` keeps its totals in `<out>/<component>/state.json` and adds to them on every start, so a supervisor can
 //! restart it after a time-limit or memory exit (codes 3 and 4) without losing the count. See scripts/hcd/soak/run.ps1.
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: runtrace-soak <run|replay|reproduce|prepare> --component <importer|api|config> --out <dir> [--seconds n] [--seed n] [--timeout-seconds n] [--memory-mb n] [--start n --count n] [inputs...]"
+        "usage: runtrace-soak <run|replay|reproduce|prepare|confirm> --component <importer|api|config> --out <dir> [--seconds n] [--seed n] [--timeout-seconds n] [--memory-mb n] [--start n --count n] [inputs...]"
     );
     std::process::exit(2)
 }
@@ -114,6 +115,7 @@ fn main() {
         }
         // Builds what the component needs (the API's synthetic store) and stops, so a timed run starts at once.
         "prepare" => 0,
+        "confirm" => harness::confirm(target.as_mut(), &out, Duration::from_secs(timeout)),
         "replay" => harness::replay(target.as_mut(), &paths),
         "reproduce" => {
             let seed = seed.unwrap_or_else(|| usage());

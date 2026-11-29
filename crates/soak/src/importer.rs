@@ -728,6 +728,7 @@ impl Phases {
         Self(std::env::var_os("SOAK_PROFILE").map(|_| std::time::Instant::now()))
     }
     fn mark(&self, what: &str) {
+        crate::harness::phase(&format!("after {what}"));
         if let Some(t) = self.0 {
             eprintln!("{:>8.3} s  {what}", t.elapsed().as_secs_f64());
         }

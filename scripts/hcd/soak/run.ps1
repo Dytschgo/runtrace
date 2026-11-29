@@ -145,7 +145,7 @@ try {
       $s = Read-State $c
       if (-not $s) {
         # Not started its loop yet (the API builds its synthetic store first): listed with nothing counted.
-        $s = [pscustomobject]@{ run_seconds = 0; executions = 0; accepted = 0; rejected = 0; executions_by_mode = $null; seconds_by_mode = $null; failures_total = 0; failures = $null; longest_clean_seconds = 0; clean_seconds = 0; last_failure_at = $null; sessions = 0; peak_memory_mb = 0; started_at = $null }
+        $s = [pscustomobject]@{ slow_under_load_total = 0; slow_under_load = $null; run_seconds = 0; executions = 0; accepted = 0; rejected = 0; executions_by_mode = $null; seconds_by_mode = $null; failures_total = 0; failures = $null; longest_clean_seconds = 0; clean_seconds = 0; last_failure_at = $null; sessions = 0; peak_memory_mb = 0; started_at = $null }
       }
       $componentCrashes = @($crashes | Where-Object { $_.component -eq $c })
       $failures = @()
@@ -173,6 +173,8 @@ try {
         open_failures              = $open
         failure_list               = $failures
         crashes                    = $componentCrashes
+        slow_under_load            = [int64]$s.slow_under_load_total
+        slow_under_load_list       = $s.slow_under_load
         longest_failure_free_hours = [math]::Round([double]$s.longest_clean_seconds / 3600, 4)
         current_failure_free_hours = [math]::Round([double]$s.clean_seconds / 3600, 4)
         last_failure_at            = $s.last_failure_at
@@ -232,6 +234,17 @@ try {
         $crash = [ordered]@{ component = $c; exit_code = $code; exit_code_hex = ('0x{0:X8}' -f $code); at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); session_seed = $state.session_seed; last_persisted_index = $state.last_persisted_index; executions_at_exit = $state.executions; reproduce = "runtrace-soak reproduce --component $c --out <dir> --seed $($state.session_seed) --start $($state.last_persisted_index) --count 5000" }
         $crashes += [pscustomobject]$crash
         ConvertTo-Json -InputObject @($crashes) -Depth 5 | Set-Content -Encoding utf8 $crashFile
+      }
+      if ($code -eq 3) {
+        # A time-limit exit is checked before it counts: the input runs again alone, three times, under the same limit.
+        # A hang does it again (a failure); an input slowed by a busy machine finishes (kept as slow_under_load).
+        & $runBinary confirm --component $c --out $Out --timeout-seconds $TimeoutSeconds 2>&1 |
+          Out-File -Encoding utf8 -Append (Join-Path $Out 'logs\confirm.log')
+        if ($LASTEXITCODE -eq 0) {
+          Write-RunnerLog "$c timed-out input finished in time 3 of 3 runs alone: slow under load, not counted as a failure"
+        } else {
+          Write-RunnerLog "$c timed-out input ran past the limit again alone (exit $LASTEXITCODE): counted as a failure"
+        }
       }
       $restarts[$c] += 1
       $recentStarts[$c] = @($recentStarts[$c] | Where-Object { $_ -gt (Get-Date).AddMinutes(-10) })

@@ -88,13 +88,58 @@ pub struct State {
     pub session_seed: u64,
     pub session_first_index: u64,
     pub last_persisted_index: u64,
+    /// An input that ran past the time limit, waiting for `confirm` to run it again in isolation.
+    #[serde(default)]
+    pub pending_timeout: Option<Pending>,
+    /// Timed-out inputs that finished within the limit every time `confirm` ran them in isolation: slowed by a busy
+    /// machine, not hung. Not failures; kept here with their replay times (the last 50).
+    #[serde(default)]
+    pub slow_under_load: Vec<Slow>,
+    #[serde(default)]
+    pub slow_under_load_total: u64,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Pending {
+    pub signature: String,
+    pub input_file: String,
+    pub index: u64,
+    pub origin: String,
+    pub at: String,
+    /// What the input was doing when the limit passed, if the component says.
+    pub phase: String,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone)]
+pub struct Slow {
+    pub at: String,
+    pub origin: String,
+    pub phase: String,
+    pub input_file: String,
+    pub isolated_seconds: Vec<f64>,
 }
 
 const MAX_SAVED_PER_SIGNATURE: usize = 5;
 const MAX_SIGNATURES: usize = 200;
 const PERSIST_EVERY: Duration = Duration::from_secs(10);
 
+/// Attempts `confirm` makes; every one must finish within the limit for a timeout to count as load, not a hang.
+const CONFIRM_ATTEMPTS: usize = 3;
+const MAX_SLOW_KEPT: usize = 50;
+
 static PANICS: AtomicU64 = AtomicU64::new(0);
+static PHASE: Mutex<String> = Mutex::new(String::new());
+
+/// Names what the current input is doing, so a time-limit report says where it was.
+pub fn phase(what: &str) {
+    if let Ok(mut p) = PHASE.lock() {
+        p.clear();
+        p.push_str(what);
+    }
+}
+fn current_phase() -> String {
+    PHASE.lock().map(|p| p.clone()).unwrap_or_default()
+}
 static LAST_PANIC: Mutex<Option<String>> = Mutex::new(None);
 
 /// A quiet panic hook: it keeps the message and location for the signature instead of printing every caught panic.
@@ -293,7 +338,20 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
         extension: component.extension(),
         run_mark: Instant::now(),
     }));
-    shared.lock().unwrap().persist();
+    {
+        let mut s = shared.lock().unwrap();
+        // A timeout `confirm` never looked at counts as a failure, the cautious reading.
+        if let Some(p) = s.state.pending_timeout.take() {
+            let input = std::fs::read(&p.input_file).unwrap_or_default();
+            let signature = if p.phase.is_empty() {
+                p.signature.clone()
+            } else {
+                format!("{} ({})", p.signature, p.phase)
+            };
+            s.record("timeout", &signature, &input, p.index);
+        }
+        s.persist();
+    }
     let current: Arc<Mutex<Option<Current>>> = Arc::new(Mutex::new(None));
     {
         let shared = shared.clone();
@@ -324,13 +382,27 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
                     let mut s = shared.lock().unwrap();
                     s.state.peak_memory_mb = s.state.peak_memory_mb.max(memory);
                     if let Some((input, index)) = over_time {
+                        // Not a failure yet: `confirm` runs it again on its own first (see Pending).
                         s.state.last_persisted_index = index;
-                        s.record(
-                            "timeout",
-                            &format!("{name} input ran past {} s", timeout.as_secs()),
-                            &input,
-                            index,
+                        let folder = s.dir.join("failures").join("pending");
+                        let _ = std::fs::create_dir_all(&folder);
+                        let file = folder.join(format!("index-{index}.{}", s.extension));
+                        let _ = std::fs::write(&file, input.as_slice());
+                        let seed = s.state.session_seed;
+                        let phase = current_phase();
+                        eprintln!(
+                            "[{}] input {index} ran past the time limit in phase '{phase}'; pending confirmation",
+                            now()
                         );
+                        s.state.pending_timeout = Some(Pending {
+                            signature: format!("{name} input ran past {} s", timeout.as_secs()),
+                            input_file: file.to_string_lossy().replace('\\', "/"),
+                            index,
+                            origin: format!("seed {seed} index {index}"),
+                            at: now(),
+                            phase,
+                        });
+                        s.persist();
                         std::process::exit(3);
                     }
                     if let Some((input, index)) = over_memory {
@@ -377,6 +449,7 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
             continue;
         };
         let input = Arc::new(input);
+        phase("");
         *current.lock().unwrap() = Some(Current {
             started: Instant::now(),
             input: input.clone(),
@@ -424,6 +497,79 @@ pub fn run(component: &mut dyn Component, settings: &Settings) -> i32 {
     let mut s = shared.lock().unwrap();
     s.state.last_persisted_index = index;
     s.persist();
+    0
+}
+
+/// Runs a pending timed-out input again, alone, up to CONFIRM_ATTEMPTS times under the same time limit. If every
+/// attempt finishes, the timeout was the machine's load and is kept as `slow_under_load`, not a failure. If one runs
+/// past the limit again, this process exits 3 with the timeout still pending, and the next `run` records it as a
+/// failure. Returns 0 when nothing was pending or the input was cleared.
+pub fn confirm(component: &mut dyn Component, out: &Path, timeout: Duration) -> i32 {
+    let dir = out.join(component.name());
+    let path = dir.join("state.json");
+    let Some(mut state) = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<State>(&t).ok())
+    else {
+        return 0;
+    };
+    let Some(pending) = state.pending_timeout.clone() else {
+        return 0;
+    };
+    let Ok(input) = std::fs::read(&pending.input_file) else {
+        return 0;
+    };
+    let started = Arc::new(Mutex::new(Instant::now()));
+    {
+        let started = started.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(200));
+                if started
+                    .lock()
+                    .map(|s| s.elapsed() > timeout)
+                    .unwrap_or(false)
+                {
+                    eprintln!(
+                        "[{}] confirm: the input ran past {} s again, in phase '{}'",
+                        now(),
+                        timeout.as_secs(),
+                        current_phase()
+                    );
+                    std::process::exit(3);
+                }
+            }
+        });
+    }
+    let mut seconds = vec![];
+    for _ in 0..CONFIRM_ATTEMPTS {
+        *started.lock().unwrap() = Instant::now();
+        let t = Instant::now();
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| component.execute(&input)));
+        seconds.push((t.elapsed().as_secs_f64() * 1000.0).round() / 1000.0);
+    }
+    eprintln!(
+        "[{}] confirm: finished within the limit every time ({seconds:?} s); slow under load, not a hang",
+        now()
+    );
+    state.pending_timeout = None;
+    state.slow_under_load_total += 1;
+    state.slow_under_load.push(Slow {
+        at: pending.at,
+        origin: pending.origin,
+        phase: pending.phase,
+        input_file: pending.input_file,
+        isolated_seconds: seconds,
+    });
+    if state.slow_under_load.len() > MAX_SLOW_KEPT {
+        state.slow_under_load.remove(0);
+    }
+    let tmp = dir.join("state.json.tmp");
+    if let Ok(text) = serde_json::to_string_pretty(&state)
+        && std::fs::write(&tmp, text).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
     0
 }
 

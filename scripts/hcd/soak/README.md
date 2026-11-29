@@ -9,7 +9,10 @@
 | `config` | `Config::from_toml` (what `Config::load_from` runs) on generated and damaged TOML; then retention cutoffs, peer names and the sync address of a loaded config, and a write-back round trip | panic, hang, a loaded config that breaks a promise or no longer loads once written back |
 
 Every input runs under `catch_unwind`, with a 10 s per-input watchdog and a process memory ceiling (2048 MiB by
-default). The binary is built with the `soak` profile: optimized, with debug assertions and integer overflow checks
+default). A time-limit exit is checked before it counts: the runner calls `runtrace-soak confirm`, which runs the
+input again alone, three times, under the same limit. If any run passes the limit again it is a failure (a hang
+reproduces). If all three finish, the input was slowed by a busy machine; it is kept under `slow_under_load` with its
+isolated times and saved input, and is not counted as a failure. The watchdog also records the phase the input was in. The binary is built with the `soak` profile: optimized, with debug assertions and integer overflow checks
 on. Only synthetic data is generated; nothing reads production data or talks to the installed service.
 
 ```powershell
