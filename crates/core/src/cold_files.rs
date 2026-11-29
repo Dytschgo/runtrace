@@ -142,6 +142,18 @@ pub(crate) struct Publication {
 
 impl Publication {
     pub(crate) fn begin(conn: &Connection, directory: &Path, name: String) -> Result<Self> {
+        let txn = conn.unchecked_transaction()?;
+        let publication = Self::reserve(&txn, directory, name)?;
+        txn.commit()?;
+        Ok(publication)
+    }
+
+    // The caller commits all reservations before staging any file.
+    pub(super) fn reserve(
+        txn: &duckdb::Transaction<'_>,
+        directory: &Path,
+        name: String,
+    ) -> Result<Self> {
         let kind = generated_name(&name).context("Invalid archive publication name")?;
         let final_path = directory.join(&name);
         let temporary = directory.join(format!("{name}.tmp"));
@@ -150,10 +162,7 @@ impl Publication {
             "Archive publication name is already in use"
         );
         let path = manifest_path(&final_path);
-        // Reject nesting. COPY must only start after this independent commit.
-        let txn = conn.unchecked_transaction()?;
         txn.execute("INSERT INTO archive_file_cleanup(path) VALUES (?)", [&path])?;
-        txn.commit()?;
         Ok(Self {
             path,
             final_path,
@@ -305,6 +314,9 @@ fn recover(c: &Config, conn: &Connection, directory: &Path, reclaim_retired: boo
             Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
         })?
         .collect::<duckdb::Result<HashMap<_, _>>>()?;
+    if owned.is_empty() {
+        return Ok(());
+    }
     let registered = registered_paths(&txn)?;
     let mut candidates = Vec::new();
     for entry in fs::read_dir(directory)? {

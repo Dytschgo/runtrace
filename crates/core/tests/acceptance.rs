@@ -1808,6 +1808,50 @@ fn deferring_between_projects_preserves_commits_and_catches_up() {
 }
 
 #[test]
+fn full_import_refreshes_thread_snapshot_after_source_changes() {
+    let (_tmp, c) = fixture();
+    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    let date = "2026-01-01T00:00:00Z";
+    source
+        .execute(
+            "INSERT INTO projection_projects VALUES ('z','Later',?,?,NULL)",
+            [date, date],
+        )
+        .unwrap();
+    let s = Store::open(&c).unwrap();
+    let mut checks = 0;
+    let report = importer::import_while(&c, &s, &Options::default(), || {
+        checks += 1;
+        if checks == 3 {
+            let thread = json!({"id":"late","projectId":"z","title":"Late thread",
+                                "createdAt":date,"updatedAt":date});
+            source
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,'z')",
+                    rusqlite::params![thread.to_string(), date],
+                )
+                .unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(report["projects_synced"], 2);
+    let threads: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM records WHERE kind='thread' AND project_id='z'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(threads, 1);
+    assert_eq!(
+        importer::import(&c, &s, &Options::default()).unwrap()["changed"],
+        0
+    );
+}
+
+#[test]
 fn one_failed_project_does_not_block_other_project_discovery() {
     let (_tmp, c) = fixture();
     let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
@@ -3709,12 +3753,43 @@ fn review_old_relative_manifest_reanchors_against_verified_archive_directory() {
 }
 
 #[test]
-fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
+fn frozen_import_reuses_its_completed_snapshot_only_under_the_same_policy() {
     let (_tmp, mut c) = fixture();
-    c.storage.memory_limit_mb = 128;
+    c.storage.memory_limit_mb = 112;
+    let options = Options {
+        archive_batches: true,
+        immutable_source_readers: Some(4),
+        ..Default::default()
+    };
+    let mut s = Store::open_frozen_import(&c).unwrap();
+    let first = importer::import_frozen(&c, &mut s, &options).unwrap();
+    assert_eq!(first["partial_sync"], false);
+    assert!(first["changed"].as_u64().unwrap() > 0);
+    let report_key = format!("import_report:{}", c.source.instance_id);
+    let committed = s.setting(&report_key).unwrap();
+    drop(s);
+
+    let mut s = Store::open_frozen_import(&c).unwrap();
+    let repeated = importer::import_frozen(&c, &mut s, &options).unwrap();
+    assert_eq!(repeated["changed"], 0);
+    assert_eq!(s.setting(&report_key).unwrap(), committed);
+
+    s.set("privacy:p", "metadata_only").unwrap();
+    let changed = importer::import_frozen(&c, &mut s, &options).unwrap();
+    assert_eq!(changed["partial_sync"], false);
+    assert!(changed["changed"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn initial_backfill_partitions_by_retention_and_keeps_logical_results() {
+    let (_tmp, mut c) = fixture();
+    c.storage.memory_limit_mb = 112;
     let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
     source.execute_batch("CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,updated_at TEXT,type TEXT,status TEXT,payload_json TEXT)").unwrap();
-    let date = t3ui_core::storage::now();
+    let recent = t3ui_core::storage::now();
+    let older = (t3ui_core::storage::clock()
+        - chrono::Duration::days(c.storage.hot_retention_days + 1))
+    .to_rfc3339();
     let source_id = |n| {
         let padding = t3ui_core::privacy::hash(&format!("neutral-source-{n}"));
         format!("tool-{n}:{padding}{padding}")
@@ -3722,9 +3797,14 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
             .take(128)
             .collect::<String>()
     };
+    let output = |n| {
+        let size = if n == 3004 { 32 * 1024 } else { 1024 };
+        format!("Neutral tool output {n} {}", "x".repeat(size))
+    };
     for n in 0..3005 {
         let id = source_id(n);
-        let payload = json!({"id":id,"threadId":"t","runId":"r","type":"command_execution","status":"completed","startedAt":date,"completedAt":date,"output":format!("Neutral small output {n} {}", "x".repeat(1024))});
+        let date = if n % 2 == 0 { &recent } else { &older };
+        let payload = json!({"id":id,"threadId":"t","runId":"r","type":"command_execution","status":"completed","startedAt":date,"completedAt":date,"output":output(n)});
         source.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','r',?,'command_execution','completed',?)", rusqlite::params![id,date,payload.to_string()]).unwrap();
     }
     drop(source);
@@ -3736,16 +3816,27 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
     };
     let report = importer::import(&c, &s, &options).unwrap();
     assert_eq!(report["partial_sync"], false);
+    let indexes: i64 = s.conn.query_row(
+        "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('records_kind_time','records_thread')",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(indexes, 2);
     let hot: i64 = s
         .conn
         .query_row("SELECT count(*) FROM records WHERE kind='tool'", [], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(
-        hot, 0,
-        "small recent outputs must not accumulate throughout offline backfill, including its final tail"
-    );
+    let cold: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM cold_record_keys WHERE kind='tool'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hot, 1502);
+    assert_eq!(cold, 1503);
     let mut outputs = std::collections::HashMap::new();
     for offset in (0..3005).step_by(500) {
         let page = analytics::query(
@@ -3771,7 +3862,8 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
     }
     assert_eq!(outputs.len(), 3005);
     for n in 0..3005 {
-        let expected = json!({"arguments":null,"result":format!("Neutral small output {n} {}", "x".repeat(1024)),"diff":null,"file":null}).to_string();
+        let expected =
+            json!({"arguments":null,"result":output(n),"diff":null,"file":null}).to_string();
         assert_eq!(outputs[&source_id(n)], expected);
     }
     assert_eq!(importer::import(&c, &s, &options).unwrap()["changed"], 0);
