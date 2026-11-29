@@ -128,6 +128,9 @@ enum Command {
         repair: bool,
         #[arg(long, hide = true)]
         thread_limit: Option<usize>,
+        /// Read a frozen, checkpointed SQLite copy with parallel readers and archive its initial history.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
+        immutable_source_readers: Option<u16>,
         /// Offline import memory budget. Defaults to at most 128 MB, independently of serving.
         #[arg(long, value_parser = clap::value_parser!(u32).range(64..=8192))]
         memory_limit_mb: Option<u32>,
@@ -354,7 +357,24 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Command::Serve | Command::Fixture { .. }) {
         update::test_faults::before_open(&c)?;
     }
-    let s = Store::open(&c)?;
+    let exclusive_import = c.storage.duckdb_path != ":memory:"
+        && matches!(
+            &cli.command,
+            Command::Import {
+                project: None,
+                since: None,
+                dry_run: false,
+                verify: false,
+                repair: false,
+                thread_limit: None,
+                ..
+            }
+        );
+    let mut s = if exclusive_import {
+        Store::open_frozen_import(&c)?
+    } else {
+        Store::open(&c)?
+    };
     #[cfg(feature = "update-test-fixtures")]
     if matches!(cli.command, Command::Serve) {
         update::test_faults::after_open(&s)?;
@@ -364,7 +384,7 @@ async fn main() -> Result<()> {
     }
     if let Command::Import { threads, .. } = &cli.command {
         s.conn.execute_batch(&format!(
-            "SET threads={threads}; SET force_compression='uncompressed'"
+            "SET threads={threads}; SET force_compression='uncompressed'; SET preserve_insertion_order=false"
         ))?;
     }
     match cli.command {
@@ -416,6 +436,7 @@ async fn main() -> Result<()> {
             verify,
             repair,
             thread_limit,
+            immutable_source_readers,
             threads,
             ..
         } => {
@@ -436,17 +457,19 @@ async fn main() -> Result<()> {
                     }
                     .validate()?;
                 }
-                let mut report = importer::import(
-                    &c,
-                    &s,
-                    &Options {
-                        project,
-                        since: if repair { Some(String::new()) } else { since },
-                        dry_run,
-                        thread_limit,
-                        archive_batches: true,
-                    },
-                )?;
+                let options = Options {
+                    project,
+                    since: if repair { Some(String::new()) } else { since },
+                    dry_run,
+                    thread_limit,
+                    archive_batches: true,
+                    immutable_source_readers,
+                };
+                let mut report = if exclusive_import {
+                    importer::import_frozen(&c, &mut s, &options)?
+                } else {
+                    importer::import(&c, &s, &options)?
+                };
                 report["import_memory_limit_mb"] = json!(c.storage.memory_limit_mb);
                 report["import_threads"] = json!(threads);
                 println!("{report}");
@@ -455,7 +478,7 @@ async fn main() -> Result<()> {
         Command::Collect => {
             let mut delay = c.source.poll_seconds;
             loop {
-                match importer::import(&c, &s, &Options::default()).and_then(|mut report| {
+                match importer::collect_while(&c, &s, || true).and_then(|mut report| {
                     report["quota"] = refresh_quota(&c, &s)?;
                     report["storage_maintenance"] = t3ui_core::cold::maintain_due(&c, &s)?;
                     Ok(report)

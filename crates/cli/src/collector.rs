@@ -27,7 +27,7 @@ pub fn run_round(
 ) -> anyhow::Result<Round> {
     let mut sample_cpu = true;
     let mut reason = None;
-    let report = importer::import_while(config, writer, &importer::Options::default(), || {
+    let report = importer::collect_while(config, writer, || {
         reason = busy(std::mem::take(&mut sample_cpu));
         reason.is_none()
     });

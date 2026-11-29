@@ -11,10 +11,15 @@ use duckdb::{
 };
 
 fn signature(text: &[u8]) -> u128 {
-    text.windows(3).fold(0, |bits, gram| {
+    let mut bits = 0;
+    for gram in text.windows(3) {
         let key = u32::from_le_bytes([gram[0], gram[1], gram[2], 0]);
-        bits | (1u128 << (key.wrapping_mul(0x9e37_79b1) >> 25))
-    })
+        bits |= 1u128 << (key.wrapping_mul(0x9e37_79b1) >> 25);
+        if bits == u128::MAX {
+            break;
+        }
+    }
+    bits
 }
 
 pub(crate) fn needle(text: &str) -> Option<String> {
