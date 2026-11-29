@@ -822,40 +822,24 @@ async fn api(
     query: Result<axum::extract::Query<Filter>, axum::extract::rejection::QueryRejection>,
 ) -> (axum::http::StatusCode, axum::Json<Value>) {
     use axum::http::StatusCode;
-    let mut f = match query {
+    let answer = |(status, body): (u16, Value)| {
+        (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(body),
+        )
+    };
+    let f = match query {
         Ok(axum::extract::Query(f)) => f,
         Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(
-                    json!({"error":{"code":"invalid_filters","message":"Unknown filter or invalid parameter value"}}),
-                ),
-            );
+            return answer(analytics::invalid_filters(
+                "Unknown filter or invalid parameter value",
+            ));
         }
     };
-    if let Err(error) = f.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"error":{"code":"invalid_filters","message":error.to_string()}})),
-        );
-    }
-    let parts: Vec<_> = path.split('/').collect();
-    let name = if parts.len() >= 2
-        && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
-    {
-        f.id = Some(parts[1].into());
-        f.include_content = Some(true);
-        if parts.get(2) == Some(&"timeline") {
-            "timeline"
-        } else if parts.get(2) == Some(&"tree") {
-            "agents"
-        } else {
-            parts[0]
-        }
-    } else {
-        &path
+    let (name, f) = match analytics::api_request(&path, f) {
+        Ok(request) => request,
+        Err(refused) => return answer(refused),
     };
-    let name = name.to_string();
     let result = tokio::task::spawn_blocking(move || {
         // The lock is held only to open a connection of this request's own, so reads run side by side.
         let db = s
@@ -866,34 +850,7 @@ async fn api(
     })
     .await;
     match result {
-        Ok(Ok(v)) => (StatusCode::OK, axum::Json(v)),
-        Ok(Err(error)) => {
-            if error.to_string() == "Unknown analytics operation" {
-                return (
-                    StatusCode::NOT_FOUND,
-                    axum::Json(json!({"error":{"code":"unknown_endpoint"}})),
-                );
-            }
-            let category = importer::error_category(&error);
-            tracing::warn!(operation = "api_query", error_category = category);
-            let (status, message) = if category == "database_memory_limit" {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Query exceeded the configured database memory budget",
-                )
-            } else {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Analytics query failed; inspect local service logs",
-                )
-            };
-            (
-                status,
-                axum::Json(
-                    json!({"error":{"code":category,"message":message,"retryable":category=="database_memory_limit"}}),
-                ),
-            )
-        }
+        Ok(result) => answer(analytics::api_answer(result)),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(json!({"error":{"code":"query_task_failed"}})),

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/core", "crates/cli"]
+members = ["crates/core", "crates/cli", "crates/soak"]
 resolver = "2"
 
 [workspace.package]
@@ -26,3 +26,17 @@ strip = "debuginfo"
 [profile.dev.package.libduckdb-sys]
 opt-level = 3
 debug = false
+
+# The soak runner (crates/soak): optimized like a release so it covers many inputs an hour, but with debug assertions
+# and integer overflow checks on, so arithmetic that would silently wrap in a release fails loudly and is caught.
+# DuckDB keeps its release settings; its own assertions would only slow every query.
+[profile.soak]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug-assertions = true
+overflow-checks = true
+
+[profile.soak.package.libduckdb-sys]
+debug-assertions = false
+overflow-checks = false

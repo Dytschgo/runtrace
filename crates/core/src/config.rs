@@ -263,6 +263,8 @@ repo = "Dytschgo/runtrace"
 "#
     )
 }
+/// The longest retention a setting may ask for. Longer spans pass the calendar's end in date arithmetic.
+pub const MAX_RETENTION_DAYS: i64 = 36_500;
 fn default_true() -> bool {
     true
 }
@@ -277,7 +279,11 @@ impl Config {
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Cannot read settings at {}: {e}", path.display()))?;
-        let mut c: Self = toml::from_str(&text)
+        Self::from_toml(&text, path)
+    }
+    /// Settings from the text of a settings file, checked as `load_from` checks them. `path` names the file in messages.
+    pub fn from_toml(text: &str, path: &std::path::Path) -> Result<Self> {
+        let mut c: Self = toml::from_str(text)
             .map_err(|e| anyhow::anyhow!("Settings at {} are not valid: {e}", path.display()))?;
         // A temporary restore database must still obey this installation's purges.
         if c.storage.purge_ledger_path.is_none() {
@@ -331,6 +337,11 @@ impl Config {
         ensure!(
             c.storage.content_retention_days >= 0 && c.storage.hot_retention_days > 0,
             "Retention days must be nonnegative (hot > 0)"
+        );
+        ensure!(
+            c.storage.content_retention_days <= MAX_RETENTION_DAYS
+                && c.storage.hot_retention_days <= MAX_RETENTION_DAYS,
+            "Retention days must be at most {MAX_RETENTION_DAYS} (100 years)"
         );
         ensure!(
             (64..=8192).contains(&c.storage.memory_limit_mb),

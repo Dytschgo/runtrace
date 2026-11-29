@@ -104,6 +104,71 @@ fn harness_match() -> String {
     )
 }
 
+/// The answer to a request whose filters were refused: 400 with the reason.
+pub fn invalid_filters(message: &str) -> (u16, Value) {
+    (
+        400,
+        json!({"error":{"code":"invalid_filters","message":message}}),
+    )
+}
+
+/// Which analytics operation a dashboard API path (after `/api/v1/`) asks for. A path that names one record,
+/// such as `threads/<id>` or `threads/<id>/timeline`, sets that record and full content on the filter.
+pub fn api_operation(path: &str, f: &mut Filter) -> String {
+    let parts: Vec<_> = path.split('/').collect();
+    if parts.len() >= 2
+        && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
+    {
+        f.id = Some(parts[1].into());
+        f.include_content = Some(true);
+        match parts.get(2) {
+            Some(&"timeline") => "timeline",
+            Some(&"tree") => "agents",
+            _ => parts[0],
+        }
+        .to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// The operation and filter a dashboard API request asks for, or the 400 answer when its filter is refused.
+/// The filter is checked after the path has set its record and full content, so a page too large for full content
+/// (`threads/<id>?limit=501`) is refused as a bad request instead of failing inside the query.
+pub fn api_request(
+    path: &str,
+    mut f: Filter,
+) -> std::result::Result<(String, Filter), (u16, Value)> {
+    let name = api_operation(path, &mut f);
+    match f.validate() {
+        Ok(()) => Ok((name, f)),
+        Err(error) => Err(invalid_filters(&error.to_string())),
+    }
+}
+
+/// The HTTP status and JSON body the dashboard API sends for an analytics result.
+pub fn api_answer(result: Result<Value>) -> (u16, Value) {
+    match result {
+        Ok(v) => (200, v),
+        Err(error) if error.to_string() == "Unknown analytics operation" => {
+            (404, json!({"error":{"code":"unknown_endpoint"}}))
+        }
+        Err(error) => {
+            let category = crate::importer::error_category(&error);
+            tracing::warn!(operation = "api_query", error_category = category);
+            let (status, message) = if category == "database_memory_limit" {
+                (503, "Query exceeded the configured database memory budget")
+            } else {
+                (500, "Analytics query failed; inspect local service logs")
+            };
+            (
+                status,
+                json!({"error":{"code":category,"message":message,"retryable":category=="database_memory_limit"}}),
+            )
+        }
+    }
+}
+
 pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     f.validate()?;
     let _snapshot = crate::cold::read_snapshot(s)?;
