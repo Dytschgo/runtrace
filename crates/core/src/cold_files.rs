@@ -192,7 +192,8 @@ impl Publication {
             "Archive publication name is already in use"
         );
         let path = manifest_path(&final_path);
-        txn.execute("INSERT INTO archive_file_cleanup(path) VALUES (?)", [&path])?;
+        txn.prepare_cached("INSERT INTO archive_file_cleanup(path) VALUES (?)")?
+            .execute([&path])?;
         Ok(Self {
             path,
             final_path,
@@ -230,10 +231,8 @@ impl Publication {
     }
 
     pub(crate) fn complete(&self, conn: &Connection) -> Result<()> {
-        conn.execute(
-            "DELETE FROM archive_file_cleanup WHERE path=?",
-            [&self.path],
-        )?;
+        conn.prepare_cached("DELETE FROM archive_file_cleanup WHERE path=?")?
+            .execute([&self.path])?;
         Ok(())
     }
 

@@ -248,7 +248,9 @@ impl Store {
     }
     pub fn setting(&self, k: &str) -> Option<String> {
         self.conn
-            .query_row("SELECT value FROM settings WHERE key=?", [k], |r| r.get(0))
+            .prepare_cached("SELECT value FROM settings WHERE key=?")
+            .ok()?
+            .query_row([k], |r| r.get(0))
             .ok()
     }
     pub fn try_clone(&self) -> Result<Self> {
@@ -375,10 +377,9 @@ impl Store {
         Ok(())
     }
     pub fn set(&self, k: &str, v: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![k, v],
-        )?;
+        self.conn
+            .prepare_cached("INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")?
+            .execute(params![k, v])?;
         Ok(())
     }
     pub fn blocked(&self, thread: &str, project: &str, date: &str) -> Result<bool> {

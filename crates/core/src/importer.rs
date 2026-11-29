@@ -364,7 +364,7 @@ impl SourceSnapshot {
             || {
                 std::thread::available_parallelism()
                     .map_or(1, usize::from)
-                    .min(12)
+                    .min(16)
             },
             usize::from,
         );
@@ -405,8 +405,8 @@ impl SourceSnapshot {
     }
 }
 
-struct InitialImport {
-    parquet: crate::cold::ImportParquet,
+struct InitialImport<'a> {
+    parquet: crate::cold::ImportParquet<'a>,
     seen: ImportIdentities,
     revision_keys: ImportIdentities,
     instance_digest: Option<String>,
@@ -429,7 +429,7 @@ impl ImportIdentities {
     }
 }
 
-impl InitialImport {
+impl<'a> InitialImport<'a> {
     fn empty(s: &Store) -> Result<bool> {
         Ok(s.conn.query_row(
             "SELECT NOT (EXISTS(FROM records) OR EXISTS(FROM events) OR EXISTS(FROM cold_record_keys) OR EXISTS(FROM cold_event_keys) OR EXISTS(FROM source_revisions))",
@@ -449,7 +449,7 @@ impl InitialImport {
         ))
     }
 
-    fn open(c: &Config, s: &Store, o: &Options, collector: bool) -> Result<Option<Self>> {
+    fn open(c: &Config, s: &'a Store, o: &Options, collector: bool) -> Result<Option<Self>> {
         if o.dry_run || o.since.is_some() || (!o.archive_batches && !collector) {
             return Ok(None);
         }
@@ -508,7 +508,8 @@ impl InitialImport {
         Ok(Some(initial))
     }
 
-    fn finish(self, s: &Store, report: &Value) -> Result<()> {
+    fn finish(mut self, s: &Store, report: &Value) -> Result<()> {
+        self.parquet.flush(s)?;
         self.parquet.release_reservations(&s.conn)?;
         if !s.frozen_load && completed(report) {
             s.conn
@@ -548,6 +549,7 @@ impl InitialImport {
             repeated |= !self.seen.insert(&row.kind, row.source.clone());
         }
         if repeated {
+            self.parquet.flush(s)?;
             if self.stream_analytics {
                 crate::read_model::discard_import(s)?;
                 self.stream_analytics = false;
@@ -587,7 +589,9 @@ impl InitialImport {
             batch.spills += start.elapsed();
             batch.commits += 1;
         }
-        if instance.is_some() {
+        if instance.is_some() && instance != self.instance_digest {
+            // Later projects may omit this row only after it is durable.
+            self.parquet.flush(s)?;
             self.instance_digest = instance;
         }
         Ok(())
@@ -645,7 +649,7 @@ fn import_project(
     source: &rusqlite::Connection,
     snapshot_readers: Option<&mut [rusqlite::Connection]>,
     thread_snapshot: Option<&mut ThreadSnapshot>,
-    initial: Option<&mut InitialImport>,
+    initial: Option<&mut InitialImport<'_>>,
 ) -> Result<Value> {
     if pause_path(c).exists() || c.capture.default_policy == "disabled" {
         return Ok(json!({"paused":true}));
@@ -1055,6 +1059,103 @@ fn decode_project(
         let mut message_payload = source.prepare(
             "SELECT payload_json FROM orchestration_v2_projection_messages WHERE message_id=?",
         )?;
+        enum Message<T> {
+            Ignored,
+            Skipped,
+            Cached,
+            Decoded(T),
+            Deferred(String, String, String),
+        }
+        let decode_message = |tid: &str,
+                              mid: String,
+                              updated: &str,
+                              rid: String,
+                              read: &mut dyn FnMut(&str) -> Result<Value>|
+         -> Result<_> {
+            let t = &selected[tid];
+            let project = text(t, "projectId");
+            let policy = policies
+                .get(project)
+                .map(String::as_str)
+                .unwrap_or(&c.capture.default_policy);
+            if policy == "disabled" {
+                return Ok(Message::Ignored);
+            }
+            let run = run_map.get(&rid);
+            if run.is_none_or(|r| !terminal(r)) {
+                return Ok(Message::Skipped);
+            }
+            if o.since
+                .as_ref()
+                .is_some_and(|d| !d.is_empty() && crate::storage::time_before(updated, d))
+            {
+                return Ok(Message::Ignored);
+            }
+            let revision = privacy::hash(&format!(
+                "adapter4:{version}:{updated}:{}:{}:{policy}",
+                run.map(|r| text(r, "status")).unwrap_or(""),
+                run.map(|r| text(r, "completedAt")).unwrap_or("")
+            ));
+            if o.since.as_deref() != Some("")
+                && revisions.get(&("message".to_string(), mid.clone())) == Some(&revision)
+            {
+                return Ok(Message::Cached);
+            }
+            let mut m = read(&mid)?;
+            if m.get("streaming") == Some(&Value::Bool(true)) {
+                return Ok(Message::Skipped);
+            }
+            let role = text(&m, "role");
+            if !["user", "assistant"].contains(&role) {
+                return Ok(Message::Ignored);
+            }
+            let privacy_started = Instant::now();
+            let kind = if role == "user" { "prompt" } else { "answer" };
+            let body = match m["text"].take() {
+                Value::String(body) => body,
+                _ => String::new(),
+            };
+            let protected = privacy::protect_owned_text(
+                body,
+                protection_policy(c, initial, policy, kind, text(&m, "createdAt")),
+                key.as_ref(),
+            )?;
+            let protection = privacy_started.elapsed();
+            let mut data = protected.into_data();
+            data["source_message_id"] = m["id"].clone();
+            data["model"] = run
+                .and_then(|r| r.pointer("/modelSelection/model"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            data["status"] = run.map(|r| r["status"].clone()).unwrap_or(Value::Null);
+            data["prompt_id"] = run
+                .map(|r| r["userMessageId"].clone())
+                .unwrap_or(Value::Null);
+            data["prompt_type"] = json!(if t
+                .pointer("/lineage/relationshipToParent")
+                .and_then(Value::as_str)
+                == Some("subagent")
+            {
+                if run.and_then(|r| r.get("ordinal")).and_then(Value::as_i64) == Some(1) {
+                    "subagent_task"
+                } else {
+                    "unknown"
+                }
+            } else if m.get("createdBy").and_then(Value::as_str) == Some("user") {
+                if run.and_then(|r| r.get("ordinal")).and_then(Value::as_i64) == Some(1) {
+                    "primary"
+                } else {
+                    "follow_up"
+                }
+            } else {
+                "unknown"
+            });
+            let date = text(&m, "createdAt").to_owned();
+            let metadata = json!({"id":m.get("id"),"updatedAt":m.get("updatedAt")});
+            Ok(Message::Decoded((
+                kind, metadata, data, date, mid, rid, revision, protection,
+            )))
+        };
         Projection {
             columns: &format!("p.message_id,p.updated_at,p.run_id{payload_column}"),
             from: "orchestration_v2_projection_messages p",
@@ -1065,107 +1166,61 @@ fn decode_project(
             source,
             snapshot_readers.as_deref_mut().filter(|_| inline_payload),
             &selected,
-            |_, row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-                    if inline_payload {
-                        row.get::<_, Option<String>>(3)?
-                    } else {
-                        None
-                    },
-                ))
+            |tid, row| {
+                let mid: String = row.get(0)?;
+                let updated: String = row.get(1)?;
+                let rid = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+                if inline_payload {
+                    match row.get_ref(3)? {
+                        rusqlite::types::ValueRef::Null => {}
+                        rusqlite::types::ValueRef::Text(raw) => {
+                            return decode_message(tid, mid, &updated, rid, &mut |_| {
+                                Ok(serde_json::from_slice(raw)?)
+                            });
+                        }
+                        _ => return Err(rusqlite::types::FromSqlError::InvalidType.into()),
+                    }
+                }
+                Ok(Message::Deferred(mid, updated, rid))
             },
-            |tid, (mid, updated, rid, raw)| {
-                let t = &selected[tid];
-                let project = text(t, "projectId");
-                let policy = policies
-                    .get(project)
-                    .map(String::as_str)
-                    .unwrap_or(&c.capture.default_policy);
-                if policy == "disabled" {
-                    return Ok(());
-                }
-                let run = run_map.get(&rid);
-                if run.is_none_or(|r| !terminal(r)) {
-                    skipped.set(skipped.get() + 1);
-                    return Ok(());
-                }
-                if o.since
-                    .as_ref()
-                    .is_some_and(|d| !d.is_empty() && crate::storage::time_before(&updated, d))
-                {
-                    return Ok(());
-                }
-                let revision = privacy::hash(&format!(
-                    "adapter4:{version}:{updated}:{}:{}:{policy}",
-                    run.map(|r| text(r, "status")).unwrap_or(""),
-                    run.map(|r| text(r, "completedAt")).unwrap_or("")
-                ));
-                if o.since.as_deref() != Some("")
-                    && revisions.get(&("message".to_string(), mid.clone())) == Some(&revision)
-                {
-                    cached.set(cached.get() + 1);
-                    return Ok(());
-                }
-                let m = read_payload(raw, &mut message_payload, &mid)?;
-                if m.get("streaming") == Some(&Value::Bool(true)) {
-                    skipped.set(skipped.get() + 1);
-                    return Ok(());
-                }
-                let role = text(&m, "role");
-                if !["user", "assistant"].contains(&role) {
-                    return Ok(());
-                }
-                let privacy_started = Instant::now();
-                let kind = if role == "user" { "prompt" } else { "answer" };
-                let protected = privacy::protect(
-                    text(&m, "text"),
-                    protection_policy(c, initial, policy, kind, text(&m, "createdAt")),
-                    key.as_ref(),
-                )?;
-                privacy_time += privacy_started.elapsed();
-                let mut data = serde_json::to_value(protected)?;
-                data["source_message_id"] = m["id"].clone();
-                data["model"] = run
-                    .and_then(|r| r.pointer("/modelSelection/model"))
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                data["status"] = run.map(|r| r["status"].clone()).unwrap_or(Value::Null);
-                data["prompt_id"] = run
-                    .map(|r| r["userMessageId"].clone())
-                    .unwrap_or(Value::Null);
-                data["prompt_type"] = json!(if t
-                    .pointer("/lineage/relationshipToParent")
-                    .and_then(Value::as_str)
-                    == Some("subagent")
-                {
-                    if run.and_then(|r| r.get("ordinal")).and_then(Value::as_i64) == Some(1) {
-                        "subagent_task"
-                    } else {
-                        "unknown"
+            |tid, message| {
+                let message = match message {
+                    Message::Deferred(mid, updated, rid) => {
+                        decode_message(tid, mid, &updated, rid, &mut |mid| {
+                            read_payload(None, &mut message_payload, mid)
+                        })?
                     }
-                } else if m.get("createdBy").and_then(Value::as_str) == Some("user") {
-                    if run.and_then(|r| r.get("ordinal")).and_then(Value::as_i64) == Some(1) {
-                        "primary"
-                    } else {
-                        "follow_up"
+                    decoded => decoded,
+                };
+                match message {
+                    Message::Deferred(..) => unreachable!("Deferred message has been decoded"),
+                    Message::Ignored => {}
+                    Message::Skipped => skipped.set(skipped.get() + 1),
+                    Message::Cached => cached.set(cached.get() + 1),
+                    Message::Decoded((
+                        kind,
+                        metadata,
+                        data,
+                        date,
+                        mid,
+                        rid,
+                        revision,
+                        protection,
+                    )) => {
+                        privacy_time += protection;
+                        put(
+                            kind,
+                            &metadata,
+                            data,
+                            "partial",
+                            &date,
+                            tid,
+                            text(&selected[tid], "projectId"),
+                            &rid,
+                            Some(("message", &mid, revision)),
+                        )?;
                     }
-                } else {
-                    "unknown"
-                });
-                put(
-                    kind,
-                    &m,
-                    data,
-                    "partial",
-                    text(&m, "createdAt"),
-                    tid,
-                    project,
-                    &rid,
-                    Some(("message", &mid, revision)),
-                )?;
+                }
                 Ok(())
             },
         )?;
@@ -1357,13 +1412,13 @@ fn decode_project(
                         .collect(),
                 );
                 let privacy_started = Instant::now();
-                let mut data = serde_json::to_value(privacy::protect_json(
-                    &content,
+                let mut data = privacy::protect_owned_json(
+                    content,
                     protection_policy(c, initial, policy, kind, text(&v, "startedAt")),
                     key.as_ref(),
-                )?)?;
+                )?
+                .into_data();
                 let privacy_time = privacy_started.elapsed();
-                drop(content);
                 data["status"] = v["status"].clone();
                 data["duration_ms"] = duration_ms(&v);
                 data["model"] = run
@@ -1471,12 +1526,13 @@ fn decode_project(
                     let decoded = if inline_payload {
                         match row.get_ref(4)? {
                             rusqlite::types::ValueRef::Null => None,
-                            raw => Some(normalize(
-                                serde_json::from_str(raw.as_str()?)?,
+                            rusqlite::types::ValueRef::Text(raw) => Some(normalize(
+                                serde_json::from_slice(raw)?,
                                 run,
                                 policy,
                                 &provider_turn_id,
                             )?),
+                            _ => return Err(rusqlite::types::FromSqlError::InvalidType.into()),
                         }
                     } else {
                         None
@@ -1807,22 +1863,28 @@ fn start_project_decoder<'scope>(
 fn write_project(
     c: &Config,
     s: &Store,
-    initial: &mut InitialImport,
+    initial: &mut InitialImport<'_>,
     receive: std::sync::mpsc::Receiver<ProjectMessage>,
 ) -> Result<Value> {
     let mut written = ImportBatch::default();
     let mut wait = Duration::ZERO;
-    loop {
+    let result = (|| loop {
         let started = Instant::now();
         let message = receive.recv().context("Import decoder stopped")?;
         wait += started.elapsed();
         match message {
             ProjectMessage::Batch(pending, project) => {
+                // Publish the first nonempty batch promptly so a killed import
+                // has a durable prefix before the next files appear.
+                initial.parquet.group_commits = s.frozen_load && written.changed != 0;
                 written.records = pending.records;
                 written.revisions = pending.revisions;
                 initial.commit(c, s, &mut written, project.as_deref(), None)?;
             }
             ProjectMessage::Done(report) => {
+                let started = Instant::now();
+                initial.parquet.flush(s)?;
+                written.spills += started.elapsed();
                 let mut report = report?;
                 report["changed"] = json!(written.changed);
                 tracing::debug!(
@@ -1831,13 +1893,22 @@ fn write_project(
                     wait_ms = wait.as_millis() as u64,
                     write_ms = written.writes.as_millis() as u64,
                     spill_ms = written.spills.as_millis() as u64,
-                    commits = written.commits,
+                    batches = written.commits,
                     changed = written.changed
                 );
                 return Ok(report);
             }
         }
+    })();
+    if result.is_err() && initial.parquet.discard_pending() {
+        initial.parquet.invalidate_reservations();
+        if let Err(cleanup) = crate::cold::recover_archive(c, s) {
+            return result.map_err(|error: anyhow::Error| {
+                error.context(format!("Publication file cleanup deferred: {cleanup:#}"))
+            });
+        }
     }
+    result
 }
 
 pub fn import(c: &Config, s: &Store, o: &Options) -> Result<Value> {
@@ -1995,27 +2066,32 @@ fn frozen_snapshot_signature(c: &Config, s: &Store) -> Result<Option<String>> {
 
 fn checkpoint_offline_import(s: &Store, report: &Value, parallel: bool) -> Result<()> {
     let started = Instant::now();
-    let parallel = parallel && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
-    if parallel {
-        // The source workers and encoder have joined. Compress row groups
-        // concurrently under the same DuckDB memory limit, with the original
-        // serial checkpoint available if compression needs more buffers.
-        s.conn.execute_batch("SET threads=2")?;
-    }
-    let result = s.conn.execute_batch("CHECKPOINT");
-    if parallel {
-        s.conn.execute_batch("SET threads=1")?;
-    }
-    let retried = parallel
-        && result
-            .as_ref()
-            .is_err_and(|error| error.to_string().contains("Out of Memory"));
-    if retried {
-        s.conn.execute_batch("CHECKPOINT")
-    } else {
-        result
-    }
-    .context("Offline import checkpoint failed")?;
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut workers = [4, 2, 1]
+        .into_iter()
+        .filter(|&workers| workers == 1 || (parallel && workers <= available));
+    let mut attempts = 0;
+    let checkpoint_threads = loop {
+        let count = workers.next().expect("serial checkpoint fallback");
+        attempts += 1;
+        if count > 1 {
+            // Decode and encode workers have joined. Parallel row-group
+            // compression still has to fit the existing DuckDB memory limit.
+            s.conn.execute_batch(&format!("SET threads={count}"))?;
+        }
+        let result = s.conn.execute_batch("CHECKPOINT");
+        if count > 1 {
+            s.conn.execute_batch("SET threads=1")?;
+            if result
+                .as_ref()
+                .is_err_and(|e| e.to_string().contains("Out of Memory"))
+            {
+                continue;
+            }
+        }
+        result.context("Offline import checkpoint failed")?;
+        break count;
+    };
     let checkpoint = started.elapsed();
     if report["partial_sync"] != true {
         s.conn
@@ -2025,8 +2101,8 @@ fn checkpoint_offline_import(s: &Store, report: &Value, parallel: bool) -> Resul
     tracing::debug!(
         target: "runtrace_import_profile",
         operation = "offline_checkpoint",
-        parallel,
-        retried,
+        checkpoint_threads,
+        attempts,
         checkpoint_ms = checkpoint.as_millis() as u64,
         secondary_indexes_ms = (started.elapsed() - checkpoint).as_millis() as u64,
     );
