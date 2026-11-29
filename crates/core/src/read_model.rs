@@ -27,6 +27,10 @@ pub(crate) fn current(s: &Store) -> bool {
     s.setting(VERSION).as_deref() == Some(&format!("{LAYOUT}:{}", cost::version()))
 }
 
+pub(crate) fn import_stream_current(s: &Store) -> bool {
+    s.setting(STREAM).as_deref() == Some(&format!("{LAYOUT}:{}", cost::version()))
+}
+
 pub(crate) fn initialize(s: &Store) -> Result<()> {
     let tx = s.conn.unchecked_transaction()?;
     if s.setting(VERSION).as_deref() == Some(&format!("6:{}", cost::version())) {
@@ -58,14 +62,16 @@ pub(crate) fn begin_import(s: &Store, empty: bool) -> Result<bool> {
         discard_import(s)?;
         return Ok(false);
     }
+    let resume = import_stream_current(s);
+    if empty || resume {
+        // The normal 16 MiB WAL threshold keeps rewriting the partially
+        // filled analytics row groups. Keep committed batches in the WAL
+        // until the final checkpoint, with DuckDB's normal memory limit.
+        conn.execute_batch("SET force_compression='auto'; SET checkpoint_threshold='-1'")?;
+    }
     if !empty {
-        let resume = s.setting(STREAM).as_deref() == Some(&version);
-        if resume {
-            conn.execute_batch("SET force_compression='auto'")?;
-        }
         return Ok(resume);
     }
-    conn.execute_batch("SET force_compression='auto'")?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(&format!(
         "CREATE OR REPLACE TABLE analytics_records AS {} LIMIT 0;
@@ -124,24 +130,31 @@ pub(crate) fn append_import(conn: &Connection, has_turns: bool, has_threads: boo
     Ok(())
 }
 
-/// An exclusive backfill can materialize committed segments in bounded groups.
-/// The version is published only when every derived table is complete.
-pub(crate) fn initialize_import(s: &mut Store, c: &Config) -> Result<()> {
+pub(crate) fn finish_import_rollups(s: &Store) -> Result<()> {
     let started = std::time::Instant::now();
-    let version = format!("{LAYOUT}:{}", cost::version());
-    let streamed = s.setting(STREAM).as_deref() == Some(&version);
-    if streamed {
-        let tx = s.conn.unchecked_transaction()?;
-        rollups::finish_import(&tx).context("Combine streamed rollups")?;
-        tx.commit()?;
-        trace_import_step("rollups_and_counters", started);
-    } else {
-        materialize_import(s, c)?;
-    }
+    let tx = s.conn.unchecked_transaction()?;
+    rollups::finish_import(&tx).context("Combine streamed rollups")?;
+    tx.commit()?;
+    trace_import_step("rollups_and_counters", started);
+    refresh_import_quota(s)
+}
+
+fn refresh_import_quota(s: &Store) -> Result<()> {
     let started = std::time::Instant::now();
     crate::quota::refresh_windows(s)?;
     trace_import_step("quota_windows", started);
-    // Native ART builders retain buffers until their connection closes.
+    Ok(())
+}
+
+/// An exclusive backfill can materialize committed segments in bounded groups.
+/// The version is published only when every derived table is complete.
+pub(crate) fn initialize_import(s: &mut Store, c: &Config) -> Result<()> {
+    let version = format!("{LAYOUT}:{}", cost::version());
+    if !import_stream_current(s) {
+        materialize_import(s, c)?;
+        refresh_import_quota(s)?;
+    }
+    // Reopen between ART builds so each starts with the full memory budget.
     for index in RECORD_INDEXES
         .into_iter()
         .chain([COST_INDEX, THREAD_COST_INDEX])

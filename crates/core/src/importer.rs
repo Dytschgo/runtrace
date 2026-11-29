@@ -405,13 +405,26 @@ impl SourceSnapshot {
 
 struct InitialImport {
     parquet: crate::cold::ImportParquet,
-    seen: HashSet<(String, String)>,
-    revision_keys: HashSet<(String, String)>,
+    seen: ImportIdentities,
+    revision_keys: ImportIdentities,
     instance_digest: Option<String>,
     hot_cutoff: Option<i64>,
     progress_key: String,
     pristine: bool,
     stream_analytics: bool,
+}
+
+#[derive(Default)]
+struct ImportIdentities(HashMap<String, HashSet<String>>);
+
+impl ImportIdentities {
+    fn insert(&mut self, kind: &str, source: String) -> bool {
+        if let Some(sources) = self.0.get_mut(kind) {
+            return sources.insert(source);
+        }
+        self.0.insert(kind.to_owned(), HashSet::from([source]));
+        true
+    }
 }
 
 impl InitialImport {
@@ -454,16 +467,15 @@ impl InitialImport {
             progress_key,
             pristine: empty,
             stream_analytics: crate::read_model::begin_import(s, empty)?,
-            seen: HashSet::new(),
-            revision_keys: HashSet::new(),
+            seen: ImportIdentities::default(),
+            revision_keys: ImportIdentities::default(),
             instance_digest: None,
             parquet: crate::cold::ImportParquet::open(&s.conn)?,
         };
         if !empty {
-            initial.revision_keys = s
-                .revisions(&c.source.instance_id, None)?
-                .into_keys()
-                .collect();
+            for (kind, source) in s.revisions(&c.source.instance_id, None)?.into_keys() {
+                initial.revision_keys.insert(&kind, source);
+            }
             let index = crate::cold::record_index_source(&s.conn)?;
             let sql =
                 format!("SELECT kind,source_id,payload_hash FROM {index} WHERE instance_id=?");
@@ -482,7 +494,7 @@ impl InitialImport {
                 if kind == "instance" && source == c.source.instance_id {
                     initial.instance_digest = Some(digest);
                 }
-                initial.seen.insert((kind, source));
+                initial.seen.insert(&kind, source);
             }
         }
         if o.archive_batches {
@@ -525,28 +537,21 @@ impl InitialImport {
         if instance.is_some() && instance == self.instance_digest {
             batch.records.retain(|r| r.kind != "instance");
         }
-        let keys = batch
-            .records
-            .iter()
-            .map(|r| (r.kind.clone(), r.source.clone()))
-            .collect::<HashSet<_>>();
         // A repeated projection identity must retain its normal observation and update semantics.
-        let repeated =
-            keys.len() != batch.records.len() || keys.iter().any(|k| self.seen.contains(k));
         // A failed commit may have made rows durable. Later batches must check
         // these identities even if this attempt returns an error.
-        self.seen.extend(keys);
+        let mut repeated = false;
+        for row in &batch.records {
+            repeated |= !self.seen.insert(&row.kind, row.source.clone());
+        }
         if repeated {
             if self.stream_analytics {
                 crate::read_model::discard_import(s)?;
                 self.stream_analytics = false;
             }
-            self.revision_keys.extend(
-                batch
-                    .revisions
-                    .keys()
-                    .map(|(kind, source)| ((*kind).into(), source.clone())),
-            );
+            for (kind, source) in batch.revisions.keys() {
+                self.revision_keys.insert(kind, source.clone());
+            }
             batch.commit(c, s, None, project, checkpoint)?;
         } else {
             let start = Instant::now();
@@ -556,10 +561,9 @@ impl InitialImport {
             batch.content_bytes = 0;
             batch.hot_bytes = 0;
             let revisions = std::mem::take(&mut batch.revisions);
-            let (fresh, existing): (Vec<_>, Vec<_>) =
-                revisions.into_iter().partition(|((kind, source), _)| {
-                    self.revision_keys.insert(((*kind).into(), source.clone()))
-                });
+            let (fresh, existing): (Vec<_>, Vec<_>) = revisions
+                .into_iter()
+                .partition(|((kind, source), _)| self.revision_keys.insert(kind, source.clone()));
             crate::cold::publish_import(
                 c,
                 s,
@@ -1848,6 +1852,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         && let Ok(mut saved) = serde_json::from_str::<Value>(&saved)
         && saved["signature"] == signature.as_str()
         && saved["report"].is_object()
+        && !crate::read_model::import_stream_current(s)
     {
         let mut report = saved["report"].take();
         let deferred = s.frozen_indexes_deferred();
@@ -1884,6 +1889,14 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
     }
     let pending = s.setting(&progress).is_some();
     let deferred = s.frozen_indexes_deferred();
+    let finalize_started = Instant::now();
+    let streamed = pending && !s.analytics_ready() && crate::read_model::import_stream_current(s);
+    if streamed {
+        crate::read_model::finish_import_rollups(s)?;
+        // Checkpoint the completed load before the ART builders allocate
+        // their buffers. Reopening for those indexes then has no load WAL to replay.
+        checkpoint_offline_import(s, &report)?;
+    }
     let indexes_started = Instant::now();
     s.finish_frozen_indexes(c)?;
     let indexed = indexes_started.elapsed();
@@ -1894,7 +1907,9 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
     if !o.dry_run && o.immutable_source_readers.is_none() {
         collect_request_usage(c, s);
     }
-    if deferred || pending || report["changed"].as_u64().is_some_and(|count| count > 0) {
+    if !streamed
+        && (deferred || pending || report["changed"].as_u64().is_some_and(|count| count > 0))
+    {
         checkpoint_offline_import(s, &report)?;
     }
     if pending {
@@ -1904,7 +1919,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
             target: "runtrace_import_profile",
             operation = "initial_import_finalize",
             index_ms = indexed.as_millis() as u64,
-            analytics_and_checkpoint_ms = (indexes_started.elapsed() - indexed).as_millis() as u64,
+            analytics_and_checkpoint_ms = (finalize_started.elapsed() - indexed).as_millis() as u64,
         );
     }
     if let Some(signature) = signature

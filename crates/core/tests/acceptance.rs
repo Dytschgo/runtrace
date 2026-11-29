@@ -3904,7 +3904,9 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
         for key in ["checkpoints", "project_checkpoints"] {
             if let Some(rows) = response[key].as_array_mut() {
                 for row in rows {
-                    row.as_object_mut().unwrap().remove("last_successful_sync_at");
+                    row.as_object_mut()
+                        .unwrap()
+                        .remove("last_successful_sync_at");
                 }
             }
         }

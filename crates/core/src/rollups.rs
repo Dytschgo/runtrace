@@ -190,19 +190,15 @@ pub(crate) fn append_import(
     has_turns: bool,
     has_threads: bool,
 ) -> Result<()> {
+    let started = std::time::Instant::now();
     let priced = if has_turns {
         "import_projected r LEFT JOIN import_costs c USING(id,payload_hash)"
     } else {
         "import_projected r LEFT JOIN analytics_costs c ON false"
     };
     conn.execute_batch(&format!(
-        "INSERT INTO analytics_import_hours {};
-         INSERT INTO analytics_import_storage {};
-         INSERT INTO analytics_import_thread_members
-           SELECT {THREAD_DIMENSIONS},count(*),max(at_us) FROM import_projected
-           WHERE nullif(thread_id,'') IS NOT NULL AND kind<>'thread' GROUP BY ALL",
+        "INSERT INTO analytics_import_hours {}",
         summarize(priced, "true", None),
-        summarize_storage("import_projected", "true"),
     ))?;
     if has_turns {
         conn.execute_batch(&format!(
@@ -210,12 +206,26 @@ pub(crate) fn append_import(
             summarize_thread_costs(priced, "true"),
         ))?;
     }
+    let rollups = started.elapsed();
+    conn.execute_batch(&format!(
+        "INSERT INTO analytics_import_storage {};
+         INSERT INTO analytics_import_thread_members
+           SELECT {THREAD_DIMENSIONS},count(*),max(at_us) FROM import_projected
+           WHERE nullif(thread_id,'') IS NOT NULL AND kind<>'thread' GROUP BY ALL",
+        summarize_storage("import_projected", "true"),
+    ))?;
     if has_threads {
         conn.execute_batch(
             "INSERT INTO analytics_import_thread_metadata
              SELECT instance_id,source_id,true FROM import_projected WHERE kind='thread'",
         )?;
     }
+    tracing::trace!(
+        target: "runtrace_import_profile",
+        operation = "initial_analytics_rollups",
+        rollups_us = rollups.as_micros() as u64,
+        counters_us = (started.elapsed() - rollups).as_micros() as u64,
+    );
     Ok(())
 }
 

@@ -63,8 +63,7 @@ impl Store {
                 );
             }
         }
-        // The native build retains each ART's buffers for the life of the
-        // connection. Reopen before taking the one explicit final checkpoint.
+        // Release native ART buffers before running the remaining analytics work.
         self.reopen_import_writer(c)?;
         self.conn
             .execute("DELETE FROM settings WHERE key=?", [DEFERRED])?;

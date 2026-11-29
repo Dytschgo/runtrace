@@ -50,12 +50,24 @@ impl PreparedRecord {
             event,
         })
     }
+
+    pub(super) fn release_payload(&mut self) {
+        self.row.data = serde_json::Value::Null;
+        self.payload = String::new();
+    }
 }
 
 pub(crate) struct ImportParquet {
     records: SchemaRef,
     events: SchemaRef,
     lowercase: RefCell<HashMap<char, char>>,
+}
+
+pub(super) struct PreparedParquet {
+    records: Columns,
+    events: Columns,
+    records_schema: SchemaRef,
+    events_schema: SchemaRef,
 }
 
 impl ImportParquet {
@@ -73,15 +85,13 @@ impl ImportParquet {
         })
     }
 
-    pub(super) fn write(
+    pub(super) fn prepare(
         &self,
         conn: &Connection,
         instance: &str,
         rows: &[PreparedRecord],
-        paths: [&Path; 2],
-        level: i32,
         stream_analytics: bool,
-    ) -> Result<()> {
+    ) -> Result<PreparedParquet> {
         let mut records = Columns::new(&self.records)?;
         let mut events = Columns::new(&self.events)?;
         let mut analytics = stream_analytics
@@ -103,12 +113,24 @@ impl ImportParquet {
         if let Some(appender) = &mut analytics {
             appender.flush()?;
         }
+        Ok(PreparedParquet {
+            records,
+            events,
+            records_schema: self.records.clone(),
+            events_schema: self.events.clone(),
+        })
+    }
+}
+
+impl PreparedParquet {
+    pub(super) fn write(self, paths: [&Path; 2], level: i32) -> Result<()> {
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(level)?))
             .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
             .build();
-        records.write(paths[0], &self.records, props.clone())?;
-        events.write(paths[1], &self.events, props)?;
+        self.records
+            .write(paths[0], &self.records_schema, props.clone())?;
+        self.events.write(paths[1], &self.events_schema, props)?;
         Ok(())
     }
 }
@@ -118,7 +140,6 @@ pub(super) fn write_hot(
     parquet: &ImportParquet,
     instance: &str,
     rows: &[PreparedRecord],
-    stream_analytics: bool,
 ) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
@@ -126,27 +147,16 @@ pub(super) fn write_hot(
     let names = RECORD_COLUMNS.split(',').collect::<Vec<_>>();
     let mut records = conn.appender_with_columns("records", &names)?;
     let mut events = conn.appender("events")?;
-    let mut analytics = stream_analytics
-        .then(|| conn.appender("import_records"))
-        .transpose()?;
     project_rows(
         conn,
         instance,
         rows,
         &mut parquet.lowercase.borrow_mut(),
-        |values| {
-            if let Some(appender) = &mut analytics {
-                appender.append_row(values)?;
-            }
-            Ok(records.append_row(values)?)
-        },
+        |values| Ok(records.append_row(values)?),
         |values| Ok(events.append_row(values)?),
     )?;
     records.flush()?;
     events.flush()?;
-    if let Some(appender) = &mut analytics {
-        appender.flush()?;
-    }
     Ok(())
 }
 

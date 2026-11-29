@@ -788,19 +788,17 @@ pub(crate) fn publish_import(
             hot.push(prepared);
         }
     }
-    let batches = || hot.iter().chain(&cold);
-    let stream_analytics = stream_analytics && batches().next().is_some();
-    let has_turns = stream_analytics && batches().any(|prepared| prepared.row.kind == "model_turn");
-    let has_threads = stream_analytics && batches().any(|prepared| prepared.row.kind == "thread");
+    let stream_analytics = stream_analytics && !cold.is_empty();
     if stream_analytics {
+        debug_assert!(
+            hot.is_empty(),
+            "Offline streaming publishes every row to cold storage"
+        );
         crate::read_model::stage_import(&s.conn)?;
     }
     let write_hot = |cold_source: Option<&str>| -> Result<()> {
-        import::write_hot(&s.conn, parquet, instance, &hot, stream_analytics)
-            .context("Append initial hot rows")?;
-        if stream_analytics {
-            crate::read_model::append_import(&s.conn, has_turns, has_threads)?;
-        } else if s.analytics_ready() {
+        import::write_hot(&s.conn, parquet, instance, &hot).context("Append initial hot rows")?;
+        if s.analytics_ready() {
             let ids = hot
                 .iter()
                 .map(|prepared| {
@@ -830,18 +828,39 @@ pub(crate) fn publish_import(
     let reserved = started.elapsed();
     let result = (|| {
         let count = cold.len() as i64;
-        parquet
-            .write(
-                conn,
-                instance,
-                &cold,
-                [&records.temporary, &events.temporary],
-                c.storage.zstd_level,
-                stream_analytics,
-            )
-            .context("Write direct initial import Parquet")?;
+        let batch = parquet.prepare(conn, instance, &cold, stream_analytics)?;
+        // Encoding and analytics now own their column batches. Publication
+        // needs only the identity and attribution of each record.
+        cold.iter_mut()
+            .for_each(import::PreparedRecord::release_payload);
+        let paths = [records.temporary.as_path(), events.temporary.as_path()];
+        let encode = || {
+            batch
+                .write(paths, c.storage.zstd_level)
+                .context("Write direct initial import Parquet")
+        };
+        let txn = if stream_analytics {
+            let has_turns = cold
+                .iter()
+                .any(|prepared| prepared.row.kind == "model_turn");
+            let has_threads = cold.iter().any(|prepared| prepared.row.kind == "thread");
+            let txn = conn.unchecked_transaction()?;
+            // The reserved paths are recoverable even if the process dies
+            // while compression and native analytics are both in flight.
+            std::thread::scope(|scope| {
+                let worker = scope.spawn(encode);
+                let analytics = crate::read_model::append_import(&txn, has_turns, has_threads);
+                worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Initial Parquet writer stopped"))??;
+                analytics
+            })?;
+            txn
+        } else {
+            encode()?;
+            conn.unchecked_transaction()?
+        };
         let encoded = started.elapsed();
-        let txn = conn.unchecked_transaction()?;
         records.publish()?;
         events.publish()?;
         let (records_generation, digest) = register_manifest(&txn, TABLES[0], &records, count)?;
