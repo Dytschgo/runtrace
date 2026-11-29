@@ -2,7 +2,8 @@ import { hasTurnUsage } from '../lib/entities';
 import { Fragment, useMemo, useState } from 'react';
 import { modelIcon, toolIcon } from '../lib/icons';
 import { Bot, ChevronRight, Coins, FileText, Globe, MessageSquare, MessageSquareReply, Play, Wrench, type LucideIcon } from 'lucide-react';
-import { ActivityHeatmap, ColumnChart } from '../components/charts';
+import { ActivityHeatmap } from '../components/heatmap';
+import { ColumnChart } from '../components/bars';
 import { Pager } from '../components/DataTable';
 import { AppLink, Async, ChartPanel, EmptyState, NoRecords, PageHeader, Panel, plural, Segmented, Skeleton, SkeletonRows, Stat, StatRow, StatusBadge, NotYetPage } from '../components/ui';
 import { bucketActivity, buildHeatmap } from '../lib/analytics';
@@ -69,7 +70,11 @@ export default function ActivityPage() {
   return (
     <>
       <PageHeader title="Activity" action={<button type="button" className="link-btn feed-jump" onClick={() => document.getElementById('event-feed')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}>Event feed ↓</button>} />
-      <Async query={hourly} skeleton={<Skeleton height="6rem" label="Loading activity" />} isEmpty={(d) => !d.length} empty={<Panel><NoRecords /></Panel>}>
+      <Async query={hourly} skeleton={<>
+        {/* The same row and the same space as what loads, so the feed below does not move. */}
+        <StatRow label="Activity summary">{['Prompts', 'Active days', 'Busiest hour, all days', 'Busiest date'].map((l) => <Stat key={l} label={l} value={<span role="status" aria-label="Loading">…</span>} />)}</StatRow>
+        <div className="skeleton activity-slot" role="status" aria-label="Loading activity" />
+      </>} isEmpty={(d) => !d.length} empty={<Panel><NoRecords /></Panel>}>
         {() => (
           <>
             <StatRow label="Activity summary">

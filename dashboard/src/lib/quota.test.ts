@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { freshness, leftOf, quotaCards, quotaPace, quotaTrack, windowLabel, windowName } from './quota';
+import { freshness, leftBand, leftOf, quotaCards, quotaTrack, readForecast, warns, windowLabel, windowName } from './quota';
 
 const H = 3_600_000;
 const NOW = Date.parse('2026-11-07T18:00:00Z');
@@ -25,38 +25,42 @@ describe('quota chart observation gaps', () => {
   });
 });
 
-describe('quota pace', () => {
-  it('projects when a fast window fills before its reset', () => {
-    const pace = quotaPace([r(1, 40), r(0.5, 50), r(0, 60)], 300, RESET, NOW)!;
-    expect(pace.perHour).toBeCloseTo(20);
-    expect(pace.fullAt).toBe(NOW + 2 * H);
+describe('service forecast', () => {
+  const iso = (t: number) => new Date(t).toISOString();
+  const point = (hours: number, used: number, lower: number, upper: number) => ({ at: iso(NOW + hours * H), used_percentage: used, lower_used_percentage: lower, upper_used_percentage: upper });
+  const raw = (over: Record<string, unknown> = {}) => ({
+    as_of: iso(NOW), current_used_percentage: 60, at_1h: point(1, 75, 70, 82), at_3h: point(3, 100, 90, 100), at_reset: point(3, 100, 90, 100),
+    limit_hit_at: iso(NOW + 2 * H), limit_hit_supported: true, method: 'recent_pace_and_window_history',
+    coverage: { samples: 12, first_sample_at: iso(NOW - H), last_sample_at: iso(NOW), historical_windows: 3 }, ...over,
   });
-  it('says a slow window lasts until its reset', () => {
-    expect(quotaPace([r(1, 10), r(0, 12)], 300, RESET, NOW)!.fullAt).toBeNull();
+  it('reads every horizon, the crossing and the coverage', () => {
+    const f = readForecast(raw())!;
+    expect(f).toMatchObject({ current: 60, limitHitAt: NOW + 2 * H, supported: true, samples: 12, historicalWindows: 3 });
+    expect(f.at1h).toEqual({ at: NOW + H, used: 75, lower: 70, upper: 82 });
+    expect(warns(f, NOW)).toBe(true);
   });
-  it('ignores readings from before the last reset', () => {
-    const pace = quotaPace([r(0.9, 90, RESET - 5 * H), r(0.8, 95, RESET - 5 * H), r(0.5, 2), r(0, 12)], 300, RESET, NOW)!;
-    expect(pace.perHour).toBeCloseTo(20);
+  it('turns the band round when it speaks of what is left', () => {
+    expect(leftBand({ at: NOW, used: 75, lower: 70, upper: 82 })).toEqual({ left: 25, low: 18, high: 30 });
+    expect(leftBand({ at: NOW, used: 110, lower: 100, upper: 120 })).toEqual({ left: 0, low: 0, high: 0 });
   });
-  it('reads past an older figure reported within the same window', () => {
-    const pace = quotaPace([r(1, 40), r(0.6, 52), r(0.5, 49), r(0, 60)], 300, RESET, NOW)!;
-    expect(pace.perHour).toBeCloseTo(20);
+  it('warns only when sustained use backs a crossing that is still ahead', () => {
+    expect(warns(readForecast(raw({ limit_hit_supported: false })), NOW)).toBe(false);
+    expect(warns(readForecast(raw({ limit_hit_at: null })), NOW)).toBe(false);
+    expect(warns(readForecast(raw({ limit_hit_at: iso(NOW - 60_000) })), NOW)).toBe(false);
   });
-  it('needs a long enough look at a long window', () => {
-    const week = Date.parse('2026-11-12T00:00:00Z');
-    expect(quotaPace([r(1, 20, week), r(0, 21, week)], 10080, week, NOW)).toBeNull();
-    expect(quotaPace([r(12, 10, week), r(0, 22, week)], 10080, week, NOW)!.perHour).toBeCloseTo(1);
+  it('has no forecast rather than a made-up one when the service sends none or a broken one', () => {
+    expect(readForecast(null)).toBeNull();
+    expect(readForecast({ as_of: 'nonsense', current_used_percentage: 4 })).toBeNull();
+    expect(readForecast(raw({ at_1h: null }))).toMatchObject({ at1h: null });
   });
-  it('without a reset time, starts after the last large drop', () => {
-    const pace = quotaPace([r(0.9, 90, null), r(0.8, 95, null), r(0.5, 2, null), r(0, 12, null)], 300, null, NOW)!;
-    expect(pace.perHour).toBeCloseTo(20);
-  });
-  it('says nothing from readings too close together or too few', () => {
-    expect(quotaPace([r(0.1, 10), r(0, 11)], 300, RESET, NOW)).toBeNull();
-    expect(quotaPace([r(0, 11)], 300, RESET, NOW)).toBeNull();
-  });
-  it('reports a flat window as not rising', () => {
-    expect(quotaPace([r(1, 30), r(0, 30)], 300, RESET, NOW)).toEqual({ perHour: 0, basisMs: H, fullAt: null });
+  it('carries the newer forecast onto the card, from the live check or the stored reading', () => {
+    const at = (m: number) => new Date(Date.UTC(2026, 0, 1, 1, m)).toISOString();
+    const live = [{ harness: 'codex', quota_key: 'codex', checked_at: at(10), reports_limits: true, windows: [{ window: 'five_hour', used_percentage: 30, reset_at: at(200), window_minutes: 300, forecast: raw({ as_of: at(10) }) }] }];
+    const stored = [{ provider: 'codex', window: 'five_hour', used_percentage: 35, reset_at: at(200), sampled_at: at(12), forecast: raw({ as_of: at(12), current_used_percentage: 35 }) }];
+    const w = quotaCards(stored, live, (k) => k).cards[0].windows[0];
+    expect(w.used).toBe(35);
+    expect(w.forecast?.current).toBe(35);
+    expect(quotaCards([], [{ ...live[0], windows: [{ ...live[0].windows[0], forecast: null }] }], (k) => k).cards[0].windows[0].forecast).toBeNull();
   });
 });
 

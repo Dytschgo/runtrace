@@ -18,7 +18,7 @@ chrono.workspace = true
 dirs = "7"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-tower-http = { version = "0.6", features = ["fs", "trace", "timeout"] }
+tower-http = { version = "0.6", features = ["fs", "trace", "timeout", "compression-br", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }

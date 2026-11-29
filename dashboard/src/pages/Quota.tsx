@@ -5,7 +5,7 @@ import { useFilters, useMinute, useQuota, useQuotaSamples } from '../lib/data';
 import { fmtDateTime, fmtShortDateTime, fmtDuration, fmtPct, fmtRelative, isKnown } from '../lib/format';
 import { harnessColor, harnessFamily, harnessName, quotaHarness } from '../lib/harness';
 import { providerIcon } from '../lib/icons';
-import { freshness, leftOf, MAX_QUOTA_GAP, QUOTA_LOW, quotaCards, quotaPace, quotaTrack, spanText, windowLabel, type QuotaCard, type QuotaReading, type QuotaWindow, type SilentHarness } from '../lib/quota';
+import { freshness, leftBand, leftOf, MAX_QUOTA_GAP, QUOTA_LOW, quotaCards, quotaTrack, warns, windowLabel, type Forecast, type QuotaCard, type QuotaReading, type SilentHarness } from '../lib/quota';
 import { useSettings } from '../lib/settings';
 
 type Row = Record<string, unknown>;
@@ -48,7 +48,7 @@ export default function Quota() {
       {(scope.instance || scope.status) && <p className="fine" role="status"><strong>Installation-wide quota.</strong> These readings and alert status span all machines and run statuses; they are not attributed to individual runs.</p>}
       <p className="fine">{notifications.isPending ? 'Checking Windows alert status…' : alert?.state === 'disabled' ? 'Windows alerts are off.' : alert?.state === 'failed' ? 'Windows did not confirm displaying a quota warning. Check Windows notification settings; claimed warnings are not repeated.' : alert?.state === 'ready' ? 'Windows alerts are enabled at 20% and 5% left, once per window.' : alert?.state === 'unsupported' ? 'Native quota alerts require Windows.' : 'Windows alert status has not been reported.'}{typeof alert?.checked_at === 'string' && <> Last checked {fmtDateTime(alert.checked_at, timezone)}.</>}</p>
       <Async query={current} skeleton={<Skeleton height="12rem" label="Loading quota" />}>
-        {(c) => (c.data?.length || liveRows.length ? <Live current={c.data ?? []} live={liveRows} samples={samples.data?.data ?? []} tz={timezone} now={now} /> : (
+        {(c) => (c.data?.length || liveRows.length ? <Live current={c.data ?? []} live={liveRows} tz={timezone} now={now} /> : (
           <Panel>
             <EmptyState icon={<CircleGauge size={20} />} title="No quota snapshots collected">
               <p>{c.reason ?? 'No harness has reported its limits yet. T3 Code checks each harness every few minutes, Runtrace checks the ones T3 does not, Codex reports them with every turn, and Claude Code keeps its latest reading on this machine.'}</p>
@@ -87,37 +87,32 @@ export default function Quota() {
   );
 }
 
-type PaceOf = (card: QuotaCard, w: QuotaWindow) => ReturnType<typeof quotaPace>;
+/** A time of day, with the weekday when it is not today, in the display timezone. */
+function useClockText(tz: string, now: number) {
+  return useMemo(() => {
+    const hm = new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+    const dayOf = new Intl.DateTimeFormat('en-GB', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const wd = new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short' });
+    const today = dayOf.format(new Date(now));
+    return (t: number) => (dayOf.format(new Date(t)) === today ? hm.format(new Date(t)) : `${wd.format(new Date(t))} ${hm.format(new Date(t))}`);
+  }, [tz, now]);
+}
 
-function Live({ current, live, samples, tz, now }: { current: Row[]; live: Row[]; samples: Row[]; tz: string; now: number }) {
-  // Readings per window, for the pace each one is being used at.
-  const readings = useMemo(() => {
-    const m = new Map<string, QuotaReading[]>();
-    for (const s of samples) {
-      const at = Date.parse(String(s.sampled_at));
-      if (!Number.isFinite(at) || !isKnown(s.used_percentage)) continue;
-      const reset = typeof s.reset_at === 'string' ? Date.parse(s.reset_at) : NaN;
-      const key = `${s.provider}|${s.window}`;
-      m.set(key, [...(m.get(key) ?? []), { at, used: s.used_percentage, resetAt: Number.isFinite(reset) ? reset : null }]);
-    }
-    return m;
-  }, [samples]);
+function Live({ current, live, tz, now }: { current: Row[]; live: Row[]; tz: string; now: number }) {
   const { cards, silent } = useMemo(() => quotaCards(current, live, quotaHarness), [current, live]);
-  const clock = new Intl.DateTimeFormat('en-GB', { timeZone: tz, weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
-  const paceOf: PaceOf = (card, w) => quotaPace(readings.get(`${card.key}|${w.window}`) ?? [], w.minutes, w.resetAt, now);
-  // One answer to "am I about to run out?": limits with little left, or on pace to run out before they reset.
+  const clock = useClockText(tz, now);
+  // One answer to "am I about to run out?": limits with little left, or ones the service forecasts to run out before they reset.
   const risks = cards.flatMap((card) => card.windows.flatMap((w) => {
     if (w.used === null || (w.resetAt !== null && w.resetAt <= now)) return [];
-    const pace = paceOf(card, w);
     const name = <b>{harnessName(card.harness)} · {windowLabel(w.window, w.label)}</b>;
     const key = `${card.key}|${w.window}`;
     const left = leftOf(w.used);
     if (left <= QUOTA_LOW) return [{ key, text: <>{name}: {left <= 0 ? 'nothing' : pct(left)} left{w.resetAt !== null ? <>, resets in {fmtDuration(w.resetAt - now)}</> : null}</> }];
-    if (pace?.fullAt != null) return [{ key, text: <>{name} runs out around {clock.format(new Date(pace.fullAt))} at this pace{w.resetAt !== null ? <>, {fmtDuration(w.resetAt - pace.fullAt)} before it resets</> : null} <span className="quota-pace-basis">(projection)</span></> }];
+    if (warns(w.forecast, now)) return [{ key, text: <>{name}: at this pace you hit the limit at {clock(w.forecast.limitHitAt)}{w.resetAt !== null ? <>, {fmtDuration(w.resetAt - w.forecast.limitHitAt)} before it resets</> : null} <span className="quota-pace-basis">(forecast)</span></> }];
     return [];
   }));
   const known = cards.some((card) => card.windows.some((w) => w.used !== null));
-  const anyPace = cards.some((card) => card.windows.some((w) => (readings.get(`${card.key}|${w.window}`)?.length ?? 0) > 1));
+  const anyForecast = cards.some((card) => card.windows.some((w) => w.forecast !== null));
   return (
     <>
       {risks.length ? (
@@ -126,10 +121,10 @@ function Live({ current, live, samples, tz, now }: { current: Row[]; live: Row[]
           <ul>{risks.map((r) => <li key={r.key}>{r.text}</li>)}</ul>
         </div>
       ) : known ? (
-        <div className="quota-summary" role="status"><CircleCheck size={15} aria-hidden="true" /><span>Every limit has more than {QUOTA_LOW}% left{anyPace ? ' and, at its current pace, lasts until it resets' : ''}.</span></div>
+        <div className="quota-summary" role="status"><CircleCheck size={15} aria-hidden="true" /><span>Every limit has more than {QUOTA_LOW}% left{anyForecast ? ', and none is forecast to run out before it resets' : ''}.</span></div>
       ) : null}
       <div className="quota-cards">
-        {[...cards].sort((x, y) => Number(risks.some((r) => r.key.startsWith(`${y.key}|`))) - Number(risks.some((r) => r.key.startsWith(`${x.key}|`)))).map((card) => <LiveCard key={card.key} card={card} paceOf={paceOf} clock={clock} tz={tz} now={now} />)}
+        {[...cards].sort((x, y) => Number(risks.some((r) => r.key.startsWith(`${y.key}|`))) - Number(risks.some((r) => r.key.startsWith(`${x.key}|`)))).map((card) => <LiveCard key={card.key} card={card} clock={clock} tz={tz} now={now} />)}
       </div>
       {silent.length ? <Silent rows={silent} /> : null}
       {!live.length && <p className="fine quota-missing">No live check was found on this machine, so only what Codex and Claude Code record themselves is shown.</p>}
@@ -137,7 +132,41 @@ function Live({ current, live, samples, tz, now }: { current: Row[]; live: Row[]
   );
 }
 
-function LiveCard({ card, paceOf, clock, tz, now }: { card: QuotaCard; paceOf: PaceOf; clock: Intl.DateTimeFormat; tz: string; now: number }) {
+const bandText = (p: { left: number; low: number; high: number }) => `${pct(p.left)} left (${pct(p.low)}–${pct(p.high)})`;
+
+/**
+ * The service's forecast for one window, in one line: a warning it stands behind, what would be left at the reset with
+ * its band, or that there is no forecast. Always labelled a forecast, never a reading.
+ */
+function ForecastLine({ f, now, clock, resetAt, tz }: { f: Forecast | null; now: number; clock: (t: number) => string; resetAt: number | null; tz: string }) {
+  if (!f) return <p className="fine quota-pace" data-none="true"><Unknown label="No forecast" why="The service has too few recent readings of this window to project it." /></p>;
+  const basis = `Forecast at ${fmtDateTime(iso(f.asOf), tz)} from ${f.samples ?? 'an unknown number of'} readings${f.historicalWindows ? ` and ${f.historicalWindows} past ${f.historicalWindows === 1 ? 'window' : 'windows'}` : ''}. The range is a heuristic band of plausible paces, not a guarantee.`;
+  const end = f.atReset?.at ?? Infinity;
+  const later = [f.at1h && f.at1h.at < end ? `In 1 h ${bandText(leftBand(f.at1h))}.` : null, f.at3h && f.at3h.at < end ? `In 3 h ${bandText(leftBand(f.at3h))}.` : null].filter(Boolean).join(' ');
+  if (warns(f, now)) {
+    return (
+      <p className="fine quota-pace" data-soon="true" title={basis}>
+        <TriangleAlert size={12} aria-hidden="true" />
+        <span>At this pace you hit the limit at <span className="quota-pace-time">{clock(f.limitHitAt)}</span>{resetAt !== null && <>, {fmtDuration(resetAt - f.limitHitAt)} before the reset</>}</span>
+        <span className="quota-pace-basis"> · forecast</span>
+      </p>
+    );
+  }
+  const at = f.atReset ? leftBand(f.atReset) : null;
+  return (
+    <p className="fine quota-pace" title={later ? `${basis} ${later}` : basis}>
+      <TrendingDown size={12} aria-hidden="true" />
+      <span>
+        {f.limitHitAt !== null && f.limitHitAt > now ? <>Could reach the limit around {clock(f.limitHitAt)}; too little sustained use to warn</>
+          : at ? <>At the reset about <b>{pct(at.left)}</b> left <span className="quota-band-text">({pct(at.low)}–{pct(at.high)})</span></>
+          : 'Lasts until the reset'}
+      </span>
+      <span className="quota-pace-basis"> · forecast</span>
+    </p>
+  );
+}
+
+function LiveCard({ card, clock, tz, now }: { card: QuotaCard; clock: (t: number) => string; tz: string; now: number }) {
   const name = harnessName(card.harness);
   const Icon = providerIcon(harnessFamily(card.harness));
   const fresh = freshness(card.checkedAt, now);
@@ -160,7 +189,7 @@ function LiveCard({ card, paceOf, clock, tz, now }: { card: QuotaCard; paceOf: P
         const passed = w.resetAt !== null && w.resetAt <= now;
         const left = passed || w.used === null ? null : leftOf(w.used);
         const low = left !== null && left <= QUOTA_LOW;
-        const pace = passed || left === null ? null : paceOf(card, w);
+        const band = !passed && left !== null && w.forecast?.atReset ? leftBand(w.forecast.atReset) : null;
         const unused = left === 100 && w.resetAt === null;
         return (
           <div key={w.window} className="quota-window" data-passed={passed ? 'true' : undefined} data-low={low ? 'true' : undefined} data-empty={left !== null && left <= 0 ? 'true' : undefined}>
@@ -168,22 +197,18 @@ function LiveCard({ card, paceOf, clock, tz, now }: { card: QuotaCard; paceOf: P
               <span className="quota-name">{low && <TriangleAlert size={13} aria-hidden="true" className="quota-high-icon" />}{label}{low && <span className="sr-only"> (little left)</span>}</span>
               <b>{passed ? <Unknown label="Reset" why="This limit has reset since the last check, so what is left now is unknown until the next one." /> : left === null ? <Unknown label="Unknown" /> : <>{pct(left)} <small>left</small></>}</b>
             </div>
-            <div className="quota-meter" role="img" aria-label={passed ? 'Reset since the last check' : left === null ? 'Unknown' : `${pct(left)} left`} title={w.used !== null && !passed ? `${pct(Math.max(0, w.used))} used` : undefined}>
+            <div className="quota-meter" role="img" aria-label={passed ? 'Reset since the last check' : left === null ? 'Unknown' : `${pct(left)} left${band ? `, forecast ${bandText(band)} at the reset` : ''}`} title={w.used !== null && !passed ? `${pct(Math.max(0, w.used))} used` : undefined}>
               {left !== null && <span style={{ inlineSize: `${left}%` }} />}
+              {/* Where the forecast puts what is left at the reset: a band, because it is a range, not a reading. */}
+              {band && <i className="quota-band" style={{ insetInlineStart: `${band.low}%`, inlineSize: `${Math.max(0.8, band.high - band.low)}%` }} />}
             </div>
             <p className="fine quota-reset">
               {passed && w.resetAt !== null ? `Reset ${fmtDateTime(iso(w.resetAt), tz)}, not checked since`
                 : unused ? 'Not used yet, so no reset is running'
-                : w.resetAt !== null ? <>Resets in <b>{fmtDuration(w.resetAt - now)}</b> <span className="quota-at">· {clock.format(new Date(w.resetAt))}</span></>
+                : w.resetAt !== null ? <>Resets in <b>{fmtDuration(w.resetAt - now)}</b> <span className="quota-at">· {clock(w.resetAt)}</span></>
                 : null}
             </p>
-            {pace && (
-              <p className="fine quota-pace" data-soon={pace.fullAt !== null ? 'true' : undefined} title={`A projection from the readings of the last ${spanText(pace.basisMs)}, not a reading.${pace.perHour > 0 ? ` About ${pace.perHour.toFixed(1)} points used an hour.` : ''}`}>
-                {pace.fullAt !== null ? <TriangleAlert size={12} aria-hidden="true" /> : <TrendingDown size={12} aria-hidden="true" />}
-                {pace.fullAt !== null ? <>Runs out around <span className="quota-pace-time">{clock.format(new Date(pace.fullAt))}</span></> : pace.perHour > 0 ? 'Lasts until the reset' : 'Not used lately'}
-                <span className="quota-pace-basis"> · projection</span>
-              </p>
-            )}
+            {!passed && left !== null && !unused && <ForecastLine f={w.forecast} now={now} clock={clock} resetAt={w.resetAt} tz={tz} />}
             {/* The check already says when; a window read at another time, such as by Codex mid-turn, says its own. */}
             {w.readAt !== null && w.readAt !== card.checkedAt && w.readAt <= now && <p className="fine quota-sampled">Read {fmtRelative(iso(w.readAt), now)}</p>}
           </div>

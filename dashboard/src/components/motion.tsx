@@ -3,12 +3,15 @@ import { fmtCompact } from '../lib/format';
 
 export const prefersStill = () => typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-/** Eases a number toward its target. The first value counts up from zero; reduced motion gets the final value at once. */
+/**
+ * Eases a number toward a new target. The first value is shown as it is, so a figure is readable the moment it arrives;
+ * later changes (a new window, filter or cut) glide. Reduced motion gets every value at once.
+ */
 export function useTween(target: number, ms = 900) {
-  const [shown, setShown] = useState(() => (prefersStill() ? target : 0));
+  const [shown, setShown] = useState(target);
   const from = useRef(shown);
   useEffect(() => {
-    if (prefersStill() || typeof requestAnimationFrame !== 'function') { from.current = target; setShown(target); return; }
+    if (prefersStill() || typeof requestAnimationFrame !== 'function' || from.current === target) { from.current = target; setShown(target); return; }
     const start = from.current;
     let raf = 0;
     let t0 = 0;

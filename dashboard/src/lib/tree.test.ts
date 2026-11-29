@@ -4,7 +4,7 @@ import { buildForest, observedCriticalPath, compressAxis, flatten, forestInView,
 
 const thread = (id: string, o: Partial<ThreadRow> = {}): ThreadRow => ({
   id, source_id: id, instance_id: 'local', project_id: 'p', occurred_at: '2026-11-05T10:00:00Z', updated_at: null, quality: 'partial', version: null,
-  title: id, type: 'primary', parent: null, root: null, depth: 0, resolved: true, relationship: null, branch: null, model: null, archived: null, worktree: null, tokens: null, toolCoverage: null, ...o,
+  title: id, type: 'primary', parent: null, root: null, depth: 0, resolved: true, relationship: null, branch: null, model: null, archived: null, worktree: null, tokens: null, toolCoverage: null, cost: {}, ...o,
 });
 const agent = (id: string, parent: string, child: string | null, o: Partial<AgentRow> = {}): AgentRow => ({
   id, source_id: id, thread_id: parent, run_id: 'r', project_id: 'p', instance_id: 'local', occurred_at: '2026-11-05T10:00:00Z', quality: 'partial', agentType: child ? 't3_child' : 'provider_native_subagent',

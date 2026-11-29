@@ -801,13 +801,20 @@ where
         app.fallback(assets::serve)
     } else {
         app.fallback_service(
-            tower_http::services::ServeDir::new(&c.dashboard.assets_path).not_found_service(
-                tower_http::services::ServeFile::new(
+            tower_http::services::ServeDir::new(&c.dashboard.assets_path)
+                .precompressed_br()
+                .precompressed_gzip()
+                .not_found_service(tower_http::services::ServeFile::new(
                     std::path::Path::new(&c.dashboard.assets_path).join("index.html"),
-                ),
-            ),
+                )),
         )
     };
+    // API answers are compressed on the way out (the dashboard files already are, at build time, and pass through).
+    // A fast level: most answers are small, and on loopback the time to compress matters more than the last few bytes.
+    let app = app.layer(
+        tower_http::compression::CompressionLayer::new()
+            .quality(tower_http::CompressionLevel::Precise(4)),
+    );
     let host_policy = Arc::new(hosts::HostPolicy::new(&c.server)?);
     let app = app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {

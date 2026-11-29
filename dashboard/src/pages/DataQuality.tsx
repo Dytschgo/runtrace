@@ -15,7 +15,7 @@ const KIND_LABEL: Record<string, string> = { tool: 'Tool calls', answer: 'Answer
 
 const GAPS: [string, string][] = [
   ['Model calls', 'Tokens are reported per provider turn, and one turn can contain several model calls. Calls stay null and turns are never counted as calls.'],
-  ['Cost', 'Pricing is not captured, so no cost is derived from tokens.'],
+  ['Billed cost', 'Turns are priced at public API list rates from a versioned catalog (the Cost page). What a subscription or plan actually charged is not recorded, and turns with missing usage or no public rate stay unpriced.'],
   ['Historical quota', 'No snapshots were found. Past unused capacity cannot be reconstructed.'],
   ['Older messages', 'Migrated messages with no provably terminal run are excluded and counted in completed import-quality reports.'],
   ['Streaming content', 'Active message chunks are deliberately not stored.'],
@@ -79,7 +79,10 @@ export default function DataQuality() {
     <>
       <PageHeader title="Data Quality" lead="What each number can support." />
       {report.data?.scope_reason && <p className="fine" role="status">{report.data.scope_reason}</p>}
-      {(providers.length > 0 || measured.length > 0) && (
+      {/* The verdict waits for every turn, so its space is held while they load and the page below stays put. */}
+      {/* Each line of the verdict appears when its numbers do, inside a block that keeps its height meanwhile. */}
+      <div className="dq-verdict-wrap" aria-busy={!(providers.length > 0 || measured.length > 0) && !coverageFailed && !turns.isError}>
+      {(providers.length > 0 || measured.length > 0 || !!readiness.data?.collector?.state) && (
         <ul className="dq-verdict" aria-label="In short">
           {readiness.data?.collector?.state && !['running', 'idle', 'starting'].includes(readiness.data.collector.state) && <li><CircleSlash size={14} aria-hidden="true" className="dq-warn" /><span>The collector is <b>{readiness.data.collector.state}</b>, so nothing new is being read. <AppLink className="link" href={hrefPage('Settings')}>Capture settings</AppLink></span></li>}
           {turnTotal > 0 && <li><CheckCircle2 size={14} aria-hidden="true" className="dq-good" /><span>Token usage reported on <b>{fmtPct(turnReported / turnTotal)}</b> of provider turns{silentProviders.length ? <>; <b>{silentProviders.map((p) => harnessName(p)).join(', ')}</b> {silentProviders.length === 1 ? 'sends' : 'send'} none</> : ''}.</span></li>}
@@ -87,7 +90,9 @@ export default function DataQuality() {
           {measured.length > 0 && <li><CircleDashed size={14} aria-hidden="true" className="dq-part" /><span><b>{fmtInt(measured.length - full - none)}</b> fields are partly known, <b>{fmtInt(full)}</b> fully.</span></li>}
         </ul>
       )}
+      </div>
 
+      {report.isPending && <Panel title="Collection coverage"><Skeleton height="4.6rem" label="Loading collection coverage" /></Panel>}
       {checkpoints !== undefined && (
         <Panel title="Collection coverage" sub={instance || status ? 'Installation-wide · all machines and run statuses' : undefined} hint="Source freshness is separate from whether the service is reachable.">
           {!checkpoints.length && <p role="status">No complete instance sync has finished. Backfill may still be running; totals describe the records imported so far.</p>}

@@ -9,7 +9,7 @@ const at = (s: number) => new Date(T0 + s * 1000).toISOString();
 
 const thread = (id: string, o: Partial<ThreadRow> = {}): ThreadRow => ({
   id, source_id: id, instance_id: 'local', project_id: 'p', occurred_at: at(0), updated_at: null, quality: 'partial', version: null,
-  title: id, type: 'primary', parent: null, root: null, depth: 0, resolved: true, relationship: null, branch: null, model: 'gpt-x', archived: null, worktree: null, tokens: null, toolCoverage: null, ...o,
+  title: id, type: 'primary', parent: null, root: null, depth: 0, resolved: true, relationship: null, branch: null, model: 'gpt-x', archived: null, worktree: null, tokens: null, toolCoverage: null, cost: {}, ...o,
 });
 const agent = (id: string, parent: string, child: string | null, start: number, end: number | null, o: Partial<AgentRow> = {}): AgentRow => ({
   id, source_id: id, thread_id: parent, run_id: 'r', project_id: 'p', instance_id: 'local', occurred_at: at(start), quality: 'partial', agentType: 't3_child',

@@ -50,7 +50,8 @@ for (const width of [1280, 390]) test(`global machine and status scope across ev
       const r = a.getBoundingClientRect();
       const clip = nav.getBoundingClientRect();
       const x = r.left+r.width/2, y = r.top+r.height/2;
-      if (x < Math.max(0,clip.left) || x > Math.min(innerWidth,clip.right) || y < 0 || y > innerHeight) return [];
+      // A centre on the visible edge (within the 1px that hit testing rounds, and not under the scrollbar gutter) is not on screen.
+      if (x < Math.max(0,clip.left) || x >= Math.min(document.documentElement.clientWidth,clip.right) - 1 || y < 0 || y >= innerHeight) return [];
       return document.elementFromPoint(x,y)?.closest('a') === a ? [] : [a.getAttribute('aria-label')];
     }));
     expect(coveredLinks, `${name} clickable navigation`).toEqual([]);

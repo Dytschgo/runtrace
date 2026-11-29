@@ -187,15 +187,16 @@ test('on a phone every navigation icon shows its name', async ({ page }) => {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test('a quota window with 20% or less left is marked on every page, and its pace is a labelled projection', async ({ page }) => {
+test('a quota window with 20% or less left is marked on every page, and its forecast warning says when the limit is hit', async ({ page }) => {
   const now = NOW;
   const reset = new Date(now + 3 * 3_600_000).toISOString();
-  const quota = { provider: 'claude', window: 'five_hour', used_percentage: 85, remaining_percentage: 15, reset_at: reset, reset_passed: false, window_minutes: 300, sampled_at: new Date(now - 60_000).toISOString(), source: 'claude_usage_cache', plan: null };
-  // Readings rising 20 points an hour, so a 5-hour window at 85% fills before its reset.
-  const samples = [60, 45, 30, 15, 1].map((minutesAgo, i) => ({ provider: 'claude', window: 'five_hour', sampled_at: new Date(now - minutesAgo * 60_000).toISOString(), used_percentage: 65 + i * 5, reset_at: reset }));
+  const iso = (t: number) => new Date(t).toISOString();
+  const pt = (h: number, used: number, lower: number, upper: number) => ({ at: iso(now + h * 3_600_000), used_percentage: used, lower_used_percentage: lower, upper_used_percentage: upper });
+  // The service forecasts the 5-hour window at 85% to fill 45 minutes from now, backed by sustained use.
+  const forecast = { as_of: iso(now), current_used_percentage: 85, at_1h: pt(1, 100, 95, 100), at_3h: pt(3, 100, 100, 100), at_reset: pt(3, 100, 100, 100), limit_hit_at: iso(now + 45 * 60_000), limit_hit_supported: true, method: 'recent_pace_and_window_history', coverage: { samples: 5, first_sample_at: iso(now - 3_600_000), last_sample_at: iso(now - 60_000), historical_windows: 2 } };
+  const quota = { provider: 'claude', window: 'five_hour', used_percentage: 85, remaining_percentage: 15, reset_at: reset, reset_passed: false, window_minutes: 300, sampled_at: new Date(now - 60_000).toISOString(), source: 'claude_usage_cache', plan: null, forecast };
   await mockApi(page, (name) => {
     if (name === 'quota/current') return envelope([quota]);
-    if (name === 'quota/samples') return envelope(samples);
   });
   await page.goto('/?page=Activity');
   const link = page.getByRole('link', { name: 'Quota and Resets, a limit is nearly reached' });
@@ -205,8 +206,10 @@ test('a quota window with 20% or less left is marked on every page, and its pace
   const card = page.locator('[aria-label="Claude Code quota"]');
   await expect(card.locator('.quota-window[data-low]')).toHaveCount(1);
   await expect(card.locator('.quota-line b')).toHaveText('15% left');
-  await expect(card.locator('.quota-pace')).toContainText('Runs out around');
-  await expect(card.locator('.quota-pace')).toHaveAttribute('title', /readings of the last 59m, not a reading/);
+  // 13:37 Zurich time plus 45 minutes.
+  await expect(card.locator('.quota-pace')).toContainText('At this pace you hit the limit at 15:22');
+  await expect(card.locator('.quota-pace')).toHaveAttribute('data-soon', 'true');
+  await expect(card.locator('.quota-pace')).toHaveAttribute('title', /from 5 readings and 2 past windows.*not a guarantee/);
 });
 
 test('no warning when every window has more than 20% left or has reset', async ({ page }) => {
@@ -289,14 +292,15 @@ test('the quota page answers whether a limit is close in one line', async ({ pag
   await page.goto('/?page=Quota%20and%20Resets');
   await page.waitForLoadState('networkidle');
   const summary = page.locator('.quota-summary');
-  test.skip(!(await page.locator('.quota-pace').count()), 'No window has enough readings for a pace.');
   await expect(summary).toHaveCount(1);
+  // Every running window says what the service forecasts, or plainly that it has no forecast.
+  await expect(page.locator('.quota-pace').first()).toBeVisible();
+  for (const text of await page.locator('.quota-pace').allTextContents()) expect(text).toMatch(/forecast|No forecast/);
   if (await summary.getAttribute('data-risk')) {
-    // Each risk names the window and says whether it is measured or projected.
-    for (const text of await summary.locator('li').allTextContents()) expect(text).toMatch(/% used|\(projection\)/);
-    await expect(page.locator('.quota-pace[data-soon]').first()).toBeVisible();
+    // Each risk names the window and says whether it is measured or forecast.
+    for (const text of await summary.locator('li').allTextContents()) expect(text).toMatch(/left|\(forecast\)/);
   } else {
-    await expect(summary).toContainText('No limit is near full');
+    await expect(summary).toContainText('none is forecast to run out');
   }
   await expect(page.locator('.quota-sampled', { hasText: 'in the future' })).toHaveCount(0);
 });

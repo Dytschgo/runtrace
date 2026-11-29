@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ModelName } from '../components/model';
 import { Efficiency } from '../components/Efficiency';
+import { ThreadCost } from '../components/ThreadCost';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { ArrowLeft, ChevronRight, CornerDownRight, GitBranch, History, Network, Play } from 'lucide-react';
 import { DataTable, type Column } from '../components/DataTable';
@@ -274,6 +275,9 @@ function ThreadDetail({ id }: { id: string }) {
           </dl>
         </section>
       )}
+
+      {/* Below the facts, so the page draws its heading and facts first and this fills its own space when it arrives. */}
+      <ThreadCost id={id} instance={f.instance} tz={timezone} />
 
       {children.length > 0 && (
         <DisclosurePanel title="Sub-agents" sub={`${plural(children.length, 'sub-agent')} recorded by this thread`}>

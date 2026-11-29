@@ -38,7 +38,7 @@ The Runtrace dashboard is a local analytics app for one developer reading their 
 
 **A bucket that ran but reported nothing is not a zero.** The line breaks there with a hatched tick, the table says Not reported, the CSV leaves it blank, and the tooltip names what ran, including groups with no line of their own. A bucket where only some turns reported is a lower bound and reads as ≥. A model that reports some fields but no complete total, such as Muse, is described that way rather than as having no usage. Rows say how many of their turns contributed.
 
-**Motion.** The logo draws once, the page rises in order, numbers count, and the trace rises from the left on load and whenever a preset, filter or new cut creates a new view. A window chosen by dragging is already on screen, so it does not replay. `prefers-reduced-motion` gets the finished state with nothing running.
+**Motion.** The logo draws once, the page rises in order, numbers count when they change (a figure is shown as it is the moment it first arrives), and the trace is revealed from the left on load and rises from the left whenever a preset, filter or new cut creates a new view. A window chosen by dragging is already on screen, so it does not replay. `prefers-reduced-motion` gets the finished state with nothing running.
 
 **Show it, then explain it in a hint.** Each page opens with one sentence computed from the data ("atlas took 22% of the reported tokens; 9 of 12 projects were active"), not a fixed tagline. Explanations of how a number is counted sit in an (i) hint beside the panel title, which opens on hover, focus or tap, instead of a caption under it. Shares are drawn as one strip with a legend, a model's token mix as one bar (hover for exact figures), and every inline bar sits after its figure at a fixed width so a column of bars lines up. Columns that are rarely read, or that hold the same value in every row, move into the CSV only; a column that would be zero in every row is replaced by one line saying so.
 
@@ -46,7 +46,7 @@ The Runtrace dashboard is a local analytics app for one developer reading their 
 
 **Phones get cards.** Below 34rem of panel width a data table turns into one labelled card per row, with a single Sort menu above it, and the first page shows 10 rows. Each page chooses which fields a card keeps. Only tables and the top navigation may scroll sideways; everything else wraps.
 
-**Charts.** The Overview's trace is plain SVG, one line per model on a shared axis, so it can follow the slider without a chart library re-render. Recharts draws the other time series. Ranked lists are HTML, because long model names wrap and rows can link. Every chart can switch to a table of the same numbers. Tooltips are shown on hover only; the table is the keyboard path. The heatmap is one tab stop with arrow-key reading.
+**Charts.** The Overview's trace is plain SVG, one line per model on a shared axis, so it can follow the slider without a chart library re-render. Daily stacked bars and the prompts-per-day columns are plain SVG too: drawing one with Recharts took about a quarter of a second of a phone's main thread. Recharts draws the remaining area chart (a project's activity) and is loaded only when one is drawn. Ranked lists are HTML, because long model names wrap and rows can link. Every chart can switch to a table of the same numbers. Tooltips are shown on hover only; the table is the keyboard path. The heatmap is one tab stop with arrow-key reading.
 
 ## What is known
 
@@ -62,7 +62,7 @@ These rules hold on every view, table and download of the Overview.
 - On the Overview the rows are the filter. Every model and provider stays listed and ranked by use, any number can be chosen, and the whole page follows the selection. Turns that name no model keep their rank in the list, hatched, so the shares add up to the whole. They stay off the chart until asked for. The list is one tab stop, and the arrow keys move along it.
 - A chosen provider is counted by the service, which works out each record's provider the same way the rows do: from the model name, or from the agent that ran it when no model is named. So a provider's tiles are exact, not lower bounds.
 - Groups with no turns in the window stay listed, folded under one button so the ones that ran stand out. A chosen one stays in view.
-- The Quota page shows what is left, never what was used. It opens with one line: the windows with 20% or less left or on pace to run out before their reset, marked as projections, or a plain statement that none are.
+- The Quota page shows what is left, never what was used. It opens with one line: the windows with 20% or less left or forecast to run out before their reset, marked as forecasts, or a plain statement that none are.
 - The Delegation panel lists the busiest delegating threads in the window, each a link straight to its tree.
 - Provider turns come from the service lean: only the fields a chart or list reads. The fields every chart needs are stored as columns, so no aggregate reads the JSON document.
 - Every list page reads a stored list view of each record (the document without its full text, plus a 512-character preview) instead of the whole document. A page of 1,000 tool calls went from about 740 ms to about 100 ms on the service. Full text is still fetched on demand.
@@ -70,7 +70,10 @@ These rules hold on every view, table and download of the Overview.
 - Data Quality's tool field coverage and redaction counts come from the service over every record, not a sample of the latest 1,000 calls.
 - The Projects list shows each project in the colour it has on the Overview chart, which comes from its id alone.
 - Tokens by type are summed from turns that reported a total, so the parts add up to the headline. Turns that reported parts but no total are counted and named beside them.
-- Quota pace is a projection from a window's own readings over the last fifth of its length, at least an hour and at most a day, and is always labelled as one. Readings from another reset are never mixed in. A window with 20% or less left is marked.
+- Quota forecasts come from the service (`forecast` on `/quota/current` and `/quota/live`). "At this pace you hit the limit at 16:40" appears only when the service says sustained use supports a warning (`limit_hit_supported`); a crossing it does not stand behind is said softly; otherwise the card says what would be left at the reset with its band (drawn over the meter), and a window the service cannot project says "No forecast". The band is a heuristic range, and every forecast is labelled as one. A window with 20% or less left is marked.
+- Cost is what the recorded tokens would cost at public API list prices, from the service's versioned catalog. Input, cache reads, cache writes, output and reasoning are shown apart. A total that leaves out unpriced turns reads `≥`, and every pricing status is counted, including turns with no usage or no model. It is never presented as a bill.
+- "Why was this expensive?" on a thread is two sentences built by a fixed template from `/threads/{id}/cost`: the fewest turns making up most of the cost, their model and the part they paid for, then retries, unpriced turns or the tool calls that fed later turns. No language model writes it.
+- Budgets are the service's own policy: Settings edits it (`PUT /api/v1/budget`), and a headroom check asks exactly what an agent would ask and releases any hold at once.
 
 ## Performance
 
@@ -79,8 +82,12 @@ Measured cold, at 1440 wide, on the full history of 34 billion tokens.
 - Each service request reads on its own database connection, so requests run side by side instead of in line behind one lock.
 - A page of previews may hold up to 20,000 rows. Reading stored records costs about the same for 500 rows as for 20,000, so the dashboard asks for 5,000 at a time and the whole turn history arrives in one or two reads. Full content stays in pages of 500.
 - The service's database memory budget is 2 GB, so those reads can run together.
-- The overview asks for its chart data first and the panels further down straight after, and it ships with the app rather than as a file loaded later.
+- The overview asks for its chart data first and the panels further down straight after, and it ships with the app rather than as a file loaded later. Its headline is drawn from the model totals first; the whole turn history is read once that is on screen.
 - React has a chunk of its own, so only pages with charts download the chart library.
+- index.html reads ahead: before the app's code has downloaded, a small inline script (dashboard/early.js) asks for the opened page's first, light reads and preloads that page's code. The app takes each answer once, by its exact URL, while the page is new. Big lists are left to the page, because read early they share the line with the app's code. A browser test checks that every page uses what was read for it.
+- The service sends the dashboard's files compressed at build time (brotli or gzip, whichever the browser accepts) and compresses API answers, which shrinks the full turn history from 2.3 MB to about 230 KB.
+- Placeholders have the size of what replaces them (the time slider, stat notes, panels that arrive later), and the collector notice floats over the foot of the window, so nothing moves while a page fills in.
+- Sizes are read from observers after the browser's own layout, never straight after a render, which had forced extra layouts of the whole page.
 
 | | Before | After |
 | --- | ---: | ---: |
@@ -100,14 +107,15 @@ Measured cold, at 1440 wide, on the full history of 34 billion tokens.
 | Activity | Peak hour, busiest day, weekday-by-hour heatmap, daily prompts, and an event feed that shows each run as one block: the prompt with its model, its work folded into one line, then the answer |
 | Models | Share strip of reported tokens, a ledger of tokens, token mix, turns and turn time per model (the separate token fields are in the CSV); chart by tokens, turns or threads |
 | Harnesses | Which agent ran each turn, for all turns, the ones you started or delegated ones: balance between two harnesses (daily, or trailing week past 21 days) with limit hits marked and the change since the period before, share of every harness, a comparison of tokens per turn, cache share, turn time, failures and models, the balance while each limit held, harness by project and by hour, and turns or tokens per day (per week past 60 days) |
+| Cost | Estimated cost at API list prices with its parts, cost per day by token type, by model and project, the most expensive threads, pricing coverage by status, and the versioned price catalog with its sources |
 | Projects | Share strip, tokens per project in its own colour with a tokens-per-day sparkline on one shared scale, last active, inactive projects folded; per-project detail with models, branches and threads |
-| Threads | Title and type filters, sort, paging, tokens per thread with model, project and branch under the title, primary versus sub-agent share; sub-agent threads follow their parent. Whole-scope efficiency ratios with coverage. Detail has facts, sub-agents, provider turns, runs and the timeline |
+| Threads | Title and type filters, sort, paging, tokens per thread with model, project and branch under the title, primary versus sub-agent share; sub-agent threads follow their parent. Whole-scope efficiency ratios with coverage. Detail has facts, why the thread was expensive, sub-agents, provider turns, runs and the timeline |
 | Agent Trees | Delegating threads ranked, keyboard tree with waterfall, node detail with full task and result |
 | Tool Calls | Failure rate, shell exit codes, latency percentiles per tool, filterable calls, linkable call dialog |
 | Quota and Resets | Live cards per harness showing what is left, from T3's usage checks or Runtrace's own (freshness, reset credits), harnesses without limits and why, hatched observation gaps with recorded sleep details, past windows with explained complete/partial coverage, limits reached, native-alert status |
 | Storage | Records by kind, database size, stored text, span, maintenance commands |
 | Data Quality | A short verdict first (collector state, usage coverage, never-captured fields), then fields with gaps worst first, usage by provider, quality by kind, redactions, known gaps |
-| Settings | Timezone, page size, density, service health, capture instances, privacy commands |
+| Settings | Timezone, page size, density, budgets with a headroom check, service health, capture instances, privacy commands |
 | Search | Redacted content search with highlighted match, reached from the search box |
 
 Accessibility and responsiveness: skip link, focus moves to the new heading on navigation, roving focus in the tree and heatmap, slider handles with keyboard support and spoken dates, native dialogs, labelled scroll regions, `aria-sort`, reduced-motion opt-in, an icon row that scrolls sideways below 760px, with secondary filters behind one button, and tables that turn into cards on phones. Every page passes axe and a 390px no-sideways-scroll check.

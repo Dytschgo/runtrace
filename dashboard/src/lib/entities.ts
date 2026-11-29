@@ -25,6 +25,8 @@ export interface ThreadRow {
   title: string; type: string; parent: string | null; root: string | null; depth: number | null;
   resolved: boolean | null; relationship: string | null; branch: string | null; model: string | null;
   archived: string | null; worktree: boolean | null; tokens: number | null; toolCoverage: string | null;
+  /** The thread's cost fields over its whole life, as the service sends them (read with readTotals). */
+  cost: Json;
 }
 
 export function toThread(e: Entity): ThreadRow {
@@ -39,6 +41,7 @@ export function toThread(e: Entity): ThreadRow {
     branch: str(d.branch), model: str(d.model), archived: str(d.archived_at), worktree: bool(d.worktree_available),
     tokens: isKnown(usage) ? usage : usage && typeof usage === 'object' ? num((usage as Json).total_tokens) : null,
     toolCoverage: str(d.tool_coverage),
+    cost: Object.fromEntries(Object.entries(d).filter(([k]) => k.startsWith('cost_') || k.endsWith('_turns'))),
   };
 }
 
