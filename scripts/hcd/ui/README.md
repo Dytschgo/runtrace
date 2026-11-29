@@ -15,8 +15,8 @@ Each page is opened at `/?page=<name>&range=all` (Search adds `q=the`). `range=a
 browser clock, which Lighthouse cannot pin.
 
 1. **Lighthouse performance (mobile).** Lighthouse 13.6.0, default configuration (mobile form factor and screen
-   emulation, simulated throttling: slow 4G, 4× CPU slowdown), category `performance`, in a fresh headless Playwright
-   Chromium per run. Each page is measured 3 times; the page value is the **median** of its 3 scores (×100). A run that
+   emulation, simulated throttling: slow 4G, 4× CPU slowdown), category `performance`, in headless Playwright Chromium
+   (one browser, a new tab and cleared origin storage per run; see Running it). Each page is measured 3 times; the page value is the **median** of its 3 scores (×100). A run that
    errors or yields no score counts as 0. Sub-score = mean of the page medians.
 2. **Lighthouse accessibility (mobile).** Same runs, category `accessibility`, same median and mean.
 3. **Axe.** axe-core 4.14 through `@axe-core/playwright` with tags `wcag2a, wcag2aa, wcag21a, wcag21aa, best-practice`,
