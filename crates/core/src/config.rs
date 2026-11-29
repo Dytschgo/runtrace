@@ -80,6 +80,12 @@ pub struct Update {
     pub repo: String,
     #[serde(default = "default_api")]
     pub api_base: String,
+    /// How long to wait for the installed program to become ready.
+    #[serde(default = "default_health_startup_seconds")]
+    pub health_startup_seconds: u64,
+    /// How long the same process must keep reporting ready after startup.
+    #[serde(default = "default_health_grace_seconds")]
+    pub health_grace_seconds: u64,
 }
 impl Default for Update {
     fn default() -> Self {
@@ -87,8 +93,16 @@ impl Default for Update {
             check: true,
             repo: default_repo(),
             api_base: default_api(),
+            health_startup_seconds: default_health_startup_seconds(),
+            health_grace_seconds: default_health_grace_seconds(),
         }
     }
+}
+fn default_health_startup_seconds() -> u64 {
+    60
+}
+fn default_health_grace_seconds() -> u64 {
+    30
 }
 fn default_repo() -> String {
     "Dytschgo/runtrace".into()
