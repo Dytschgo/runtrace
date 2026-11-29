@@ -377,7 +377,7 @@ async fn main() -> Result<()> {
     };
     #[cfg(feature = "update-test-fixtures")]
     if matches!(cli.command, Command::Serve) {
-        update::test_faults::after_open(&s)?;
+        update::test_faults::after_open(&c, &s)?;
     }
     if matches!(cli.command, Command::Serve | Command::Migrate) {
         s.enable_analytics()?;
