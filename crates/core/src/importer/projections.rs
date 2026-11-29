@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use rusqlite::{Connection, Row, params_from_iter};
-use std::{collections::HashMap, sync::mpsc::sync_channel, time::Instant};
+use std::{
+    collections::HashMap,
+    sync::mpsc::sync_channel,
+    time::{Duration, Instant},
+};
 
 use super::ThreadMap;
 
@@ -39,6 +43,7 @@ impl Projection<'_> {
         };
 
         let start = Instant::now();
+        let profile = tracing::enabled!(target: "runtrace_import_profile", tracing::Level::TRACE);
         // Plan from the thread indexes without materializing overflow payloads.
         // Both paths use the same observation order, including across batches.
         let mut ids = source.prepare(&format!("SELECT p.rowid {by_thread}"))?;
@@ -55,6 +60,8 @@ impl Projection<'_> {
             "SELECT {},p.rowid FROM {} WHERE p.rowid BETWEEN ? AND ? AND p.rowid IN ({placeholders}) ORDER BY p.rowid",
             self.columns, self.from
         );
+        let planned = start.elapsed();
+        let mut wait = Duration::ZERO;
         std::thread::scope(|scope| -> Result<()> {
             let mut receivers = Vec::with_capacity(workers);
             for (index, reader) in readers.iter_mut().take(workers).enumerate() {
@@ -66,6 +73,10 @@ impl Projection<'_> {
                 let sql = &sql;
                 let map = &map;
                 scope.spawn(move || {
+                    let started = Instant::now();
+                    let mut normalize = Duration::ZERO;
+                    let mut send_wait = Duration::ZERO;
+                    let mut count = 0;
                     let result = (|| -> Result<()> {
                         let mut stmt = reader.prepare(sql)?;
                         let rowid_column = stmt.column_count() - 1;
@@ -83,7 +94,11 @@ impl Projection<'_> {
                             let mut rows = stmt.query(params_from_iter(args))?;
                             while let Some(row) = rows.next()? {
                                 let id = row.get::<_, i64>(rowid_column)?;
+                                let mapped = profile.then(Instant::now);
                                 result.insert(id, map(tids[&id], row)?);
+                                if let Some(mapped) = mapped {
+                                    normalize += mapped.elapsed();
+                                }
                             }
                             let ordered = range
                                 .iter()
@@ -93,7 +108,13 @@ impl Projection<'_> {
                                         .context("Missing SQLite row in pinned source")
                                 })
                                 .collect::<Result<Vec<_>>>()?;
-                            if send.send(Ok(ordered)).is_err() {
+                            count += ordered.len();
+                            let sending = profile.then(Instant::now);
+                            let sent = send.send(Ok(ordered));
+                            if let Some(sending) = sending {
+                                send_wait += sending.elapsed();
+                            }
+                            if sent.is_err() {
                                 break;
                             }
                         }
@@ -102,12 +123,28 @@ impl Projection<'_> {
                     if let Err(error) = result {
                         let _ = send.send(Err(error));
                     }
+                    let elapsed = started.elapsed();
+                    tracing::trace!(
+                        target: "runtrace_import_profile",
+                        operation = "sqlite_range_worker",
+                        projection = self.from,
+                        worker = index,
+                        rows = count,
+                        elapsed_us = elapsed.as_micros() as u64,
+                        read_and_order_us = elapsed.saturating_sub(normalize + send_wait).as_micros() as u64,
+                        normalize_us = normalize.as_micros() as u64,
+                        send_wait_us = send_wait.as_micros() as u64,
+                    );
                 });
             }
             for (index, range) in ranges.iter().enumerate() {
+                let receiving = profile.then(Instant::now);
                 let rows = receivers[index % workers]
                     .recv()
                     .context("SQLite range reader stopped")??;
+                if let Some(receiving) = receiving {
+                    wait += receiving.elapsed();
+                }
                 for ((tid, _), row) in range.iter().zip(rows) {
                     visit(tid, row)?;
                 }
@@ -120,6 +157,8 @@ impl Projection<'_> {
             projection = self.from,
             workers,
             rows = wanted.len(),
+            plan_us = planned.as_micros() as u64,
+            receive_wait_us = wait.as_micros() as u64,
             elapsed_ms = start.elapsed().as_millis() as u64,
         );
         Ok(())

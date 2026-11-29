@@ -134,9 +134,9 @@ enum Command {
         /// Offline import memory budget. Defaults to at most 128 MB, independently of serving.
         #[arg(long, value_parser = clap::value_parser!(u32).range(64..=8192))]
         memory_limit_mb: Option<u32>,
-        /// Database workers for the offline import.
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=16))]
-        threads: u16,
+        /// Database workers for the offline import. The default loads with one worker.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
+        threads: Option<u16>,
     },
     /// Serve analytics and budget tools over stdio: runtrace mcp serve.
     Mcp { action: String },
@@ -383,6 +383,7 @@ async fn main() -> Result<()> {
         s.enable_analytics()?;
     }
     if let Command::Import { threads, .. } = &cli.command {
+        let threads = threads.unwrap_or(1);
         s.conn.execute_batch(&format!(
             "SET threads={threads}; SET force_compression='uncompressed'; SET preserve_insertion_order=false"
         ))?;
@@ -464,6 +465,7 @@ async fn main() -> Result<()> {
                     thread_limit,
                     archive_batches: true,
                     immutable_source_readers,
+                    parallel_checkpoint: threads.is_none(),
                 };
                 let mut report = if exclusive_import {
                     importer::import_frozen(&c, &mut s, &options)?
@@ -471,7 +473,7 @@ async fn main() -> Result<()> {
                     importer::import(&c, &s, &options)?
                 };
                 report["import_memory_limit_mb"] = json!(c.storage.memory_limit_mb);
-                report["import_threads"] = json!(threads);
+                report["import_threads"] = json!(threads.unwrap_or(1));
                 println!("{report}");
             }
         }

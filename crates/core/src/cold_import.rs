@@ -1,11 +1,12 @@
 //! Encode initial cold segments directly from the same fields used by the native appender.
+use super::{Publication, TABLES, segment_name};
 use crate::{
     privacy::hash,
     storage::{Incoming, RECORD_COLUMNS, RecordValues, content_digest, id, now},
 };
 use anyhow::{Result, bail, ensure};
 use duckdb::{
-    Connection, ToSql,
+    Connection, ToSql, appender_params_from_iter,
     arrow::{
         array::{ArrayRef, BooleanBuilder, Int32Builder, Int64Builder, StringBuilder},
         datatypes::{DataType, SchemaRef},
@@ -19,15 +20,20 @@ use parquet::{
     arrow::arrow_writer::{ArrowColumnChunk, ArrowColumnWriter, compute_leaves},
     basic::{Compression, ZstdLevel},
     file::properties::WriterProperties,
+    schema::types::ColumnPath,
 };
+use sha2::{Digest, Sha256};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
-    fs::OpenOptions,
+    collections::{BTreeMap, HashMap, VecDeque},
+    fs::{File, OpenOptions},
+    io::{self, Write},
     path::Path,
+    time::Instant,
 };
 
 const ROW_GROUP_ROWS: usize = 2048;
+const RESERVATION_BATCHES: usize = 32;
 
 pub(super) struct PreparedRecord {
     pub row: Incoming,
@@ -61,6 +67,7 @@ pub(crate) struct ImportParquet {
     records: SchemaRef,
     events: SchemaRef,
     lowercase: RefCell<HashMap<char, char>>,
+    reservations: VecDeque<[Publication; 2]>,
 }
 
 pub(super) struct PreparedParquet {
@@ -82,7 +89,60 @@ impl ImportParquet {
             )?,
             events: schema(conn, "SELECT * FROM events LIMIT 0")?,
             lowercase: Default::default(),
+            reservations: VecDeque::new(),
         })
+    }
+
+    pub(super) fn reserve(
+        &mut self,
+        conn: &Connection,
+        directory: &Path,
+        offline_stream: bool,
+    ) -> Result<[Publication; 2]> {
+        if self.reservations.is_empty() {
+            // File names are cheap to hold. Durably reserve a window at once
+            // so each data batch needs only its publication commit.
+            let intent = conn.unchecked_transaction()?;
+            let count = if offline_stream {
+                RESERVATION_BATCHES
+            } else {
+                1
+            };
+            let reservations = (0..count)
+                .map(|_| {
+                    Ok([
+                        Publication::reserve(&intent, directory, segment_name(TABLES[0]))?,
+                        Publication::reserve(&intent, directory, segment_name(TABLES[1]))?,
+                    ])
+                })
+                .collect::<Result<_>>()?;
+            intent.commit()?;
+            self.reservations = reservations;
+        }
+        let next = self.reservations.front().expect("reserved import paths");
+        ensure!(
+            next[0].final_path.parent() == Some(directory),
+            "Archive directory changed during import"
+        );
+        Ok(self
+            .reservations
+            .pop_front()
+            .expect("reserved import paths"))
+    }
+
+    pub(super) fn invalidate_reservations(&mut self) {
+        self.reservations.clear();
+    }
+
+    pub(crate) fn release_reservations(self, conn: &Connection) -> Result<()> {
+        if self.reservations.is_empty() {
+            return Ok(());
+        }
+        let tx = conn.unchecked_transaction()?;
+        for unused in self.reservations.iter().flatten() {
+            unused.complete(&tx)?;
+        }
+        Ok(tx.commit()?)
     }
 
     pub(super) fn prepare(
@@ -97,14 +157,42 @@ impl ImportParquet {
         let mut analytics = stream_analytics
             .then(|| conn.appender("import_records"))
             .transpose()?;
+        let data_column = RECORD_COLUMNS
+            .split(',')
+            .position(|name| name == "data")
+            .unwrap();
         project_rows(
             conn,
             instance,
             rows,
             &mut self.lowercase.borrow_mut(),
-            |values| {
+            |data, values| {
                 if let Some(appender) = &mut analytics {
-                    appender.append_row(values)?;
+                    if let Some(data) = data.as_object().filter(|data| {
+                        data.contains_key("content_redacted")
+                            || data.contains_key("content_ciphertext")
+                    }) {
+                        // Projection only reads data to measure the document
+                        // after removing these two fields. Keep the original
+                        // JSON characters and search text in their own columns.
+                        let retained: BTreeMap<_, _> = data
+                            .iter()
+                            .filter(|(key, _)| {
+                                !matches!(key.as_str(), "content_redacted" | "content_ciphertext")
+                            })
+                            .collect();
+                        let metadata = serde_json::to_string(&retained)?;
+                        let (before, rest) = values.split_at(data_column);
+                        appender.append_row(appender_params_from_iter(
+                            before
+                                .iter()
+                                .copied()
+                                .chain([&metadata as &dyn ToSql])
+                                .chain(rest[1..].iter().copied()),
+                        ))?;
+                    } else {
+                        appender.append_row(values)?;
+                    }
                 }
                 records.push(values)
             },
@@ -123,15 +211,59 @@ impl ImportParquet {
 }
 
 impl PreparedParquet {
-    pub(super) fn write(self, paths: [&Path; 2], level: i32) -> Result<()> {
+    pub(super) fn publish(
+        self,
+        [records, events]: [&Publication; 2],
+        level: i32,
+        count: i64,
+        parallel: bool,
+    ) -> Result<[String; 2]> {
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(level)?))
             .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
+            // These wide columns usually have a distinct document per row.
+            // Compress them directly without filling a dictionary first.
+            .set_column_dictionary_enabled(ColumnPath::from("data"), false)
+            .set_column_dictionary_enabled(ColumnPath::from("search_text"), false)
             .build();
-        self.records
-            .write(paths[0], &self.records_schema, props.clone())?;
-        self.events.write(paths[1], &self.events_schema, props)?;
-        Ok(())
+        let record_props = props.clone();
+        let write = |columns: Columns, schema: SchemaRef, file: &Publication, props, table| {
+            let started = Instant::now();
+            let digest = columns.write(&file.temporary, &schema, props)?;
+            let encoded = started.elapsed();
+            file.publish()?;
+            tracing::trace!(
+                target: "runtrace_import_profile",
+                operation = "initial_parquet_worker",
+                table,
+                rows = count,
+                encode_us = encoded.as_micros() as u64,
+                file_sync_us = (started.elapsed() - encoded).as_micros() as u64,
+            );
+            Ok::<_, anyhow::Error>(digest)
+        };
+        let write_records = || {
+            write(
+                self.records,
+                self.records_schema,
+                records,
+                record_props,
+                "records",
+            )
+        };
+        let write_events = || write(self.events, self.events_schema, events, props, "events");
+        if parallel {
+            std::thread::scope(|scope| {
+                let events_worker = scope.spawn(write_events);
+                let records = write_records();
+                let events = events_worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Initial event Parquet writer stopped"))?;
+                Ok([records?, events?])
+            })
+        } else {
+            Ok([write_records()?, write_events()?])
+        }
     }
 }
 
@@ -152,7 +284,7 @@ pub(super) fn write_hot(
         instance,
         rows,
         &mut parquet.lowercase.borrow_mut(),
-        |values| Ok(records.append_row(values)?),
+        |_, values| Ok(records.append_row(values)?),
         |values| Ok(events.append_row(values)?),
     )?;
     records.flush()?;
@@ -163,7 +295,7 @@ pub(super) fn write_hot(
 pub(super) fn append_keys(
     conn: &Connection,
     instance: &str,
-    rows: Vec<PreparedRecord>,
+    rows: &[PreparedRecord],
     records_generation: i64,
     events_generation: i64,
 ) -> Result<()> {
@@ -224,7 +356,7 @@ fn project_rows(
     instance: &str,
     rows: &[PreparedRecord],
     lowercase: &mut HashMap<char, char>,
-    mut write_record: impl FnMut(&[&dyn ToSql]) -> Result<()>,
+    mut write_record: impl FnMut(&serde_json::Value, &[&dyn ToSql]) -> Result<()>,
     mut write_event: impl FnMut(&[&dyn ToSql]) -> Result<()>,
 ) -> Result<()> {
     let captured = now();
@@ -285,7 +417,7 @@ fn project_rows(
             payload,
             search_text: search_text.as_deref(),
         }
-        .with_params(&mut write_record)?;
+        .with_params(|values| write_record(&row.data, values))?;
         write_event(params![
             event,
             key,
@@ -361,7 +493,7 @@ impl Columns {
         Ok(())
     }
 
-    fn write(mut self, path: &Path, schema: &SchemaRef, props: WriterProperties) -> Result<()> {
+    fn write(mut self, path: &Path, schema: &SchemaRef, props: WriterProperties) -> Result<String> {
         let arrays = self
             .0
             .iter_mut()
@@ -375,8 +507,11 @@ impl Columns {
             })
             .collect();
         let batch = RecordBatch::try_new(schema.clone(), arrays)?;
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
+        let mut file = DigestFile {
+            file: OpenOptions::new().write(true).create_new(true).open(path)?,
+            digest: Sha256::new(),
+        };
+        let mut writer = ArrowWriter::try_new(&mut file, schema.clone(), Some(props))?;
         let wide = |index: usize| {
             matches!(schema.field(index).name().as_str(), "data" | "search_text")
                 && batch.column(index).get_array_memory_size() >= 64 * 1024
@@ -395,8 +530,9 @@ impl Columns {
                 for (index, column) in columns.into_iter().enumerate() {
                     let field = schema.field(index);
                     let array = batch.column(index);
-                    let encode = move || encode_column(column, field, array);
-                    if wide(index) {
+                    let parallel = wide(index);
+                    let encode = move || encode_column(column, field, array, parallel);
+                    if parallel {
                         pending.push((index, scope.spawn(encode)));
                     } else {
                         chunks.push((index, encode()?));
@@ -420,7 +556,24 @@ impl Columns {
             writer.write(&batch)?;
             writer.close()?;
         }
-        Ok(())
+        Ok(hex::encode(file.digest.finalize()))
+    }
+}
+
+struct DigestFile {
+    file: File,
+    digest: Sha256,
+}
+
+impl Write for DigestFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.file.write(bytes)?;
+        self.digest.update(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
     }
 }
 
@@ -428,9 +581,20 @@ fn encode_column(
     mut writer: ArrowColumnWriter,
     field: &duckdb::arrow::datatypes::Field,
     array: &ArrayRef,
+    parallel: bool,
 ) -> Result<ArrowColumnChunk> {
+    let started = parallel.then(Instant::now);
     for leaf in compute_leaves(field, array)? {
         writer.write(&leaf)?;
     }
-    Ok(writer.close()?)
+    let chunk = writer.close()?;
+    if let Some(started) = started {
+        tracing::trace!(
+            target: "runtrace_import_profile",
+            operation = "initial_parquet_column",
+            column = field.name().as_str(),
+            elapsed_us = started.elapsed().as_micros() as u64,
+        );
+    }
+    Ok(chunk)
 }

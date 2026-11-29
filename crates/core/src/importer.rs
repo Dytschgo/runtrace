@@ -37,6 +37,8 @@ pub struct Options {
     pub archive_batches: bool,
     /// The caller guarantees the SQLite file is a frozen, checkpointed copy.
     pub immutable_source_readers: Option<u16>,
+    /// The default offline load can parallelize the final checkpoint.
+    pub parallel_checkpoint: bool,
 }
 pub fn lineage(id: &str, threads: &HashMap<String, Value>) -> (String, usize, bool) {
     let mut cur = id.to_string();
@@ -506,7 +508,8 @@ impl InitialImport {
         Ok(Some(initial))
     }
 
-    fn finish(&self, s: &Store, report: &Value) -> Result<()> {
+    fn finish(self, s: &Store, report: &Value) -> Result<()> {
+        self.parquet.release_reservations(&s.conn)?;
         if !s.frozen_load && completed(report) {
             s.conn
                 .execute("DELETE FROM settings WHERE key=?", [&self.progress_key])?;
@@ -569,7 +572,7 @@ impl InitialImport {
                 s,
                 incoming,
                 self.hot_cutoff,
-                &self.parquet,
+                &mut self.parquet,
                 self.stream_analytics,
                 || {
                     s.append_initial_revisions(&c.source.instance_id, fresh)
@@ -1841,7 +1844,7 @@ pub fn import(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     let report = import_while(c, s, o, || true)?;
     if o.archive_batches && !o.dry_run && report["changed"].as_u64().is_some_and(|count| count > 0)
     {
-        checkpoint_offline_import(s, &report)?;
+        checkpoint_offline_import(s, &report, false)?;
     }
     Ok(report)
 }
@@ -1873,7 +1876,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         s.finish_frozen_indexes(c)?;
         s.enable_import_analytics(c)?;
         if deferred {
-            checkpoint_offline_import(s, &report)?;
+            checkpoint_offline_import(s, &report, false)?;
         }
         report["duration_ms"] = json!(started.elapsed().as_millis());
         return Ok(report);
@@ -1909,7 +1912,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         crate::read_model::finish_import_rollups(s)?;
         // Checkpoint the completed load before the ART builders allocate
         // their buffers. Reopening for those indexes then has no load WAL to replay.
-        checkpoint_offline_import(s, &report)?;
+        checkpoint_offline_import(s, &report, o.parallel_checkpoint)?;
     }
     let indexes_started = Instant::now();
     s.finish_frozen_indexes(c)?;
@@ -1924,7 +1927,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
     if !streamed
         && (deferred || pending || report["changed"].as_u64().is_some_and(|count| count > 0))
     {
-        checkpoint_offline_import(s, &report)?;
+        checkpoint_offline_import(s, &report, false)?;
     }
     if pending {
         s.conn
@@ -1990,11 +1993,29 @@ fn frozen_snapshot_signature(c: &Config, s: &Store) -> Result<Option<String>> {
     Ok(Some(privacy::hash(&inputs)))
 }
 
-fn checkpoint_offline_import(s: &Store, report: &Value) -> Result<()> {
+fn checkpoint_offline_import(s: &Store, report: &Value, parallel: bool) -> Result<()> {
     let started = Instant::now();
-    s.conn
-        .execute_batch("CHECKPOINT")
-        .context("Offline import checkpoint failed")?;
+    let parallel = parallel && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+    if parallel {
+        // The source workers and encoder have joined. Compress row groups
+        // concurrently under the same DuckDB memory limit, with the original
+        // serial checkpoint available if compression needs more buffers.
+        s.conn.execute_batch("SET threads=2")?;
+    }
+    let result = s.conn.execute_batch("CHECKPOINT");
+    if parallel {
+        s.conn.execute_batch("SET threads=1")?;
+    }
+    let retried = parallel
+        && result
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("Out of Memory"));
+    if retried {
+        s.conn.execute_batch("CHECKPOINT")
+    } else {
+        result
+    }
+    .context("Offline import checkpoint failed")?;
     let checkpoint = started.elapsed();
     if report["partial_sync"] != true {
         s.conn
@@ -2004,6 +2025,8 @@ fn checkpoint_offline_import(s: &Store, report: &Value) -> Result<()> {
     tracing::debug!(
         target: "runtrace_import_profile",
         operation = "offline_checkpoint",
+        parallel,
+        retried,
         checkpoint_ms = checkpoint.as_millis() as u64,
         secondary_indexes_ms = (started.elapsed() - checkpoint).as_millis() as u64,
     );
