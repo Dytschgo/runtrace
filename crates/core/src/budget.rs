@@ -1,14 +1,22 @@
-use crate::storage::{Store, clock, parse_time};
+use crate::{
+    analytics,
+    quota_forecast::History,
+    storage::{Store, clock, parse_time},
+};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use duckdb::{OptionalExt, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 const SETTINGS: &str = "budget:policy";
 const QUOTA_CACHE_US: i64 = 1_000_000;
 const SPEND_CACHE_US: i64 = 3_000_000;
+const CALIBRATION_US: i64 = 24 * 60 * 60 * 1_000_000;
 const PROVIDER_SQL: &str = "CASE lower(agent_provider) WHEN 'openai' THEN 'codex' WHEN 'anthropic' THEN 'claude' WHEN 'claudeagent' THEN 'claude' ELSE lower(agent_provider) END";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -263,9 +271,98 @@ pub struct Budget {
     instance: String,
     saved_policy: Option<Policy>,
     entries: Option<HashMap<String, Entry>>,
-    readings: HashMap<String, Cached<Vec<Value>>>,
+    sampled_quota: Option<QuotaCache>,
+    readings: HashMap<String, Cached<QuotaSnapshot>>,
     recorded: HashMap<SpendScope, Cached<Option<(f64, i64)>>>,
     checkpoint: Option<Cached<Option<DateTime<Utc>>>>,
+}
+
+/// Publish quota readings and their history together after a sampling pass.
+#[derive(Clone, Default)]
+pub struct QuotaCache(Arc<RwLock<Option<Arc<QuotaSnapshot>>>>);
+
+impl QuotaCache {
+    pub fn refresh(&self, store: &Store) -> Result<()> {
+        let result = QuotaSnapshot::load(store, clock(), None).map(Arc::new);
+        *self.0.write().expect("quota cache lock") = result.as_ref().ok().cloned();
+        result.map(|_| ())
+    }
+}
+
+struct QuotaSnapshot {
+    readings: HashMap<String, Vec<Value>>,
+    history: History,
+}
+
+impl QuotaSnapshot {
+    fn load(store: &Store, now: DateTime<Utc>, provider: Option<&str>) -> Result<Self> {
+        let _snapshot = crate::cold::read_snapshot_for(store, "quota_samples")?;
+        let mut readings: HashMap<String, Vec<Value>> = HashMap::new();
+        for row in analytics::current_quota_rows(store, now, provider)? {
+            if let Some(provider) = row["provider"].as_str() {
+                readings.entry(provider.into()).or_default().push(row);
+            }
+        }
+        let mut harnesses = analytics::live_quota_rows(store)?;
+        if let Some(provider) = provider {
+            harnesses.retain(|row| row["quota_key"].as_str() == Some(provider));
+        }
+        harnesses.sort_by_key(|r| r["checked_at"].as_str().and_then(parse_time));
+        for mut harness in harnesses {
+            let Some(provider) = harness["quota_key"].as_str().map(str::to_owned) else {
+                continue;
+            };
+            let sampled_at = harness["checked_at"].take();
+            let mut windows: Vec<Value> =
+                serde_json::from_value(harness["windows"].take()).unwrap_or_default();
+            for window in &mut windows {
+                window["provider"] = json!(provider);
+                window["sampled_at"] = sampled_at.clone();
+            }
+            readings.insert(provider, windows);
+        }
+        let history = History::load_for(store, now, provider)?;
+        Ok(Self { readings, history })
+    }
+
+    fn project(
+        &self,
+        provider: &str,
+        entries: &[Entry],
+        now: DateTime<Utc>,
+        seconds: i64,
+    ) -> Result<Vec<Value>> {
+        let Some(rows) = self.readings.get(provider) else {
+            return Ok(vec![]);
+        };
+        let mut reported: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.provider == provider && rows.len() == 1)
+            .filter_map(|entry| {
+                Some((
+                    entry.finished_us?.div_euclid(1000),
+                    entry.actual?.quota_pct?,
+                ))
+            })
+            .collect();
+        reported.sort_unstable_by_key(|(at, _)| *at);
+        let mut rows = rows.clone();
+        for row in &mut rows {
+            let sampled = row["sampled_at"].as_str().and_then(parse_time);
+            let forecast = self
+                .history
+                .for_reading(row, provider, sampled, now, &reported);
+            if let Some(projection) = forecast {
+                row["forecast"] = serde_json::to_value(projection.summary())?;
+                row["budget_forecast"] = serde_json::to_value(
+                    projection.point(now.timestamp_millis() + seconds * 1000),
+                )?;
+                row["budget_unattributed_burst_pct"] =
+                    json!(projection.unattributed_burst(seconds * 1000, &reported));
+            }
+        }
+        Ok(rows)
+    }
 }
 
 struct Cached<T> {
@@ -290,14 +387,37 @@ struct SpendScope {
 #[derive(Clone, Deserialize, Serialize)]
 struct Entry {
     provider: String,
+    #[serde(default)]
+    model: Option<String>,
     thread_id: Option<String>,
     session_id: Option<String>,
     estimate: Amount,
     multiplier: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    calibrated: Option<[f64; 3]>,
     expires_us: i64,
     finished_us: Option<i64>,
     actual: Option<Amount>,
     record_id: Option<String>,
+}
+
+impl Resource {
+    fn index(self) -> usize {
+        match self {
+            Self::Tokens => 0,
+            Self::Usd => 1,
+            Self::QuotaPct => 2,
+        }
+    }
+}
+
+impl Entry {
+    fn hold(&self, resource: Resource) -> Option<f64> {
+        let multiplier = self
+            .calibrated
+            .map_or(self.multiplier, |m| m[resource.index()]);
+        Some(padded(resource, self.estimate.get(resource)?, multiplier))
+    }
 }
 
 impl Budget {
@@ -309,10 +429,16 @@ impl Budget {
             instance,
             saved_policy: None,
             entries: None,
+            sampled_quota: None,
             readings: HashMap::new(),
             recorded: HashMap::new(),
             checkpoint: None,
         })
+    }
+
+    pub fn with_quota_cache(mut self, cache: QuotaCache) -> Self {
+        self.sampled_quota = Some(cache);
+        self
     }
 
     pub fn policy(&mut self) -> Result<Policy> {
@@ -394,17 +520,40 @@ impl Budget {
         request.validate()?;
         let policy = self.policy()?;
         let provider = provider_key(&request.provider);
+        let entries = self.active_entries(now.timestamp_micros())?;
         let Evaluation {
             mut constraints,
             live,
             spend_age,
-        } = self.evaluate(&request, &policy, &provider, now)?;
+        } = self.evaluate(&request, &policy, &provider, &entries, now)?;
         let margin = 1.0 + policy.estimate_margin_pct / 100.0;
+        let mut calibrated = [margin; 3];
+        for entry in &entries {
+            if entry.provider != provider
+                || entry.model != request.model
+                || !entry
+                    .finished_us
+                    .is_some_and(|at| (0..CALIBRATION_US).contains(&(now.timestamp_micros() - at)))
+            {
+                continue;
+            }
+            for resource in RESOURCES {
+                if let (Some(estimate), Some(actual)) = (
+                    entry.estimate.get(resource),
+                    entry.actual.and_then(|a| a.get(resource)),
+                ) && estimate > 0.0
+                {
+                    let factor = &mut calibrated[resource.index()];
+                    *factor = factor.max((actual / estimate).min(f64::MAX));
+                }
+            }
+        }
         let mut binding = None;
         let mut ratio = f64::INFINITY;
         let mut missing = false;
         for (index, c) in constraints.iter_mut().enumerate() {
             if let (Some(headroom), Some(amount)) = (c.headroom, request.estimate.get(c.resource)) {
+                let margin = calibrated[c.resource.index()];
                 let reserved = padded(c.resource, amount, margin);
                 c.remaining = Some(headroom - reserved);
                 let fraction = if amount == 0.0 {
@@ -457,10 +606,12 @@ impl Budget {
             let expires = now + chrono::Duration::seconds(policy.reservation_seconds);
             let entry = Entry {
                 provider,
+                model: request.model,
                 thread_id: request.thread_id,
                 session_id: request.session_id,
                 estimate: request.estimate,
-                multiplier: margin,
+                multiplier: calibrated.into_iter().fold(margin, f64::max),
+                calibrated: Some(calibrated),
                 expires_us: expires.timestamp_micros(),
                 finished_us: None,
                 actual: None,
@@ -488,6 +639,7 @@ impl Budget {
             "constraints": constraints, "quota": live, "spend_data_age_seconds": spend_age,
             "suggested_smaller_estimate": smaller, "reservation_id": reservation_id,
             "expires_at": expires_at,
+            "estimate_multipliers": {"tokens": calibrated[0], "usd": calibrated[1], "quota_pct": calibrated[2]},
         }))
     }
 
@@ -518,12 +670,17 @@ impl Budget {
         let Some(mut entry) = entry else {
             return Ok(None);
         };
+        let attach_record = entry.record_id.is_none() && request.record_id.is_some();
         if entry.finished_us.is_some() {
             ensure!(
-                entry.actual == request.actual && entry.record_id == request.record_id,
+                entry.actual == request.actual
+                    && (request.record_id.is_none()
+                        || entry.record_id == request.record_id
+                        || attach_record),
                 InvalidSettlement("Reservation already finalized with different amounts")
             );
-        } else {
+        }
+        if entry.finished_us.is_none() || attach_record {
             if let Some(record_id) = &request.record_id {
                 let used: bool = self.store.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM spend_reservations WHERE record_id=?)",
@@ -545,8 +702,9 @@ impl Budget {
                     InvalidSettlement("Report actual amounts for every estimated resource")
                 );
             }
-            let now = at.timestamp_micros();
-            entry.finished_us = Some(now);
+            let finished = *entry
+                .finished_us
+                .get_or_insert_with(|| at.timestamp_micros());
             entry.actual = request.actual;
             entry.record_id = request.record_id;
             self.store
@@ -555,7 +713,7 @@ impl Budget {
                     "UPDATE spend_reservations SET finished_us=?,record_id=?,payload=? WHERE id=?",
                 )?
                 .execute(params![
-                    now,
+                    finished,
                     entry.record_id,
                     serde_json::to_string(&entry)?,
                     request.reservation_id
@@ -649,6 +807,7 @@ impl Budget {
         request: &Check,
         policy: &Policy,
         provider: &str,
+        entries: &[Entry],
         now: DateTime<Utc>,
     ) -> Result<Evaluation> {
         let day = now
@@ -657,7 +816,6 @@ impl Budget {
             .unwrap()
             .and_utc()
             .timestamp_micros();
-        let entries = self.active_entries(now.timestamp_micros())?;
         let limits: Vec<_> = policy
             .limits
             .iter()
@@ -667,8 +825,14 @@ impl Budget {
                     .is_none_or(|p| provider_key(p) == provider)
             })
             .collect();
-        let (mut constraints, live) =
-            self.quota_constraints(provider, policy, &limits, &entries, now)?;
+        let (mut constraints, live) = self.quota_constraints(
+            provider,
+            policy,
+            &limits,
+            entries,
+            now,
+            request.session_id.as_deref(),
+        )?;
         let mut spend_age = None;
         if limits
             .iter()
@@ -701,7 +865,7 @@ impl Budget {
             {
                 c.problem = Some("No fresh recorded spend data for the local collector.".into());
             } else if let Some((spend, estimated_cost_turns)) =
-                self.spend(limit, request, &entries, day, now.timestamp_micros())?
+                self.spend(limit, request, entries, day, now.timestamp_micros())?
             {
                 c.headroom = Some(limit.limit - spend);
                 if limit.resource == Resource::Usd {
@@ -793,10 +957,10 @@ impl Budget {
                 };
                 reported += v;
             } else if entry.finished_us.is_none() {
-                let Some(v) = entry.estimate.get(l.resource) else {
+                let Some(v) = entry.hold(l.resource) else {
                     return Ok(None);
                 };
-                reserved += padded(l.resource, v, entry.multiplier);
+                reserved += v;
             }
         }
         if l.period == Period::Session {
@@ -911,8 +1075,9 @@ impl Budget {
         limits: &[&Limit],
         entries: &[Entry],
         now: DateTime<Utc>,
+        session: Option<&str>,
     ) -> Result<(Vec<Constraint>, Vec<Value>)> {
-        let mut rows = self.quota_readings(provider, entries, now)?;
+        let mut rows = self.quota_readings(provider, entries, now, policy.reservation_seconds)?;
         let mut windows: std::collections::BTreeSet<String> = rows
             .iter()
             .filter_map(|r| r["window"].as_str().map(str::to_owned))
@@ -957,10 +1122,13 @@ impl Budget {
                 let used = r["used_percentage"]
                     .as_f64()
                     .filter(|v| (0.0..=100.0).contains(v))?;
-                let forecast = &r["forecast"]["at_reset"];
+                // Hold for forecast background spend while this authorization can be used.
+                let forecast = &r["budget_forecast"];
                 let expected = forecast["used_percentage"].as_f64()?.max(used);
                 let upper = forecast["upper_used_percentage"].as_f64()?.max(expected);
-                let projected = expected + (upper - expected) * policy.forecast_safety_pct / 100.0;
+                let band = expected + (upper - expected) * policy.forecast_safety_pct / 100.0;
+                let burst = r["budget_unattributed_burst_pct"].as_f64()?;
+                let projected = band.max((used + burst).min(100.0));
                 r["budget_projected_used_percentage"] = json!(projected);
                 let held = entries
                     .iter()
@@ -973,18 +1141,25 @@ impl Budget {
                         if let Some(actual) = e.actual {
                             Some(sum + actual.quota_pct?)
                         } else if e.finished_us.is_none() {
-                            Some(
-                                sum + padded(
-                                    Resource::QuotaPct,
-                                    e.estimate.quota_pct?,
-                                    e.multiplier,
-                                ),
-                            )
+                            Some(sum + e.hold(Resource::QuotaPct)?)
                         } else {
                             Some(sum)
                         }
                     })?;
-                Some(limit - projected - held)
+                let headroom = limit - projected - held;
+                if let Some(session) = session {
+                    let recent = now.timestamp_micros() - policy.reservation_seconds * 1_000_000;
+                    let reset = parse_time(r["reset_at"].as_str()?)?.timestamp_micros();
+                    let start = r["window_minutes"]
+                        .as_i64()
+                        .and_then(|minutes| reset.checked_sub(minutes.checked_mul(60_000_000)?))
+                        .unwrap_or(recent);
+                    let peer_hold =
+                        peer_quota_hold(entries, provider, session, recent.max(start), headroom);
+                    r["budget_peer_hold_pct"] = json!(peer_hold);
+                    return Some(headroom - peer_hold);
+                }
+                Some(headroom)
             });
             if c.headroom.is_none() {
                 c.problem = Some(format!(
@@ -1001,49 +1176,67 @@ impl Budget {
         provider: &str,
         entries: &[Entry],
         now: DateTime<Utc>,
+        seconds: i64,
     ) -> Result<Vec<Value>> {
+        if let Some(cache) = &self.sampled_quota {
+            let snapshot = cache.0.read().expect("quota cache lock").clone();
+            return snapshot.map_or_else(
+                || Ok(vec![]),
+                |snapshot| snapshot.project(provider, entries, now, seconds),
+            );
+        }
         let read_us = now.timestamp_micros();
         if let Some(readings) = self.readings.get(provider)
             && readings.fresh(read_us, QUOTA_CACHE_US)
         {
-            return Ok(readings.value.clone());
+            return readings.value.project(provider, entries, now, seconds);
         }
-        let reported: Vec<_> = entries
-            .iter()
-            .filter(|entry| entry.provider == provider)
-            .filter_map(|entry| {
-                Some((
-                    entry.finished_us?.div_euclid(1000),
-                    entry.actual?.quota_pct?,
-                ))
-            })
-            .collect();
-        let _snapshot = crate::cold::read_snapshot_for(&self.reader, "quota_samples")?;
-        let live = crate::analytics::live_quota_for(&self.reader, now, Some(provider), &reported)?;
-        let latest = live
-            .iter()
-            .max_by_key(|r| r["checked_at"].as_str().and_then(parse_time));
-        let rows = if let Some(latest) = latest {
-            let mut windows = latest["windows"].as_array().cloned().unwrap_or_default();
-            for window in &mut windows {
-                window["provider"] = json!(provider);
-                window["sampled_at"] = latest["checked_at"].clone();
-            }
-            windows
-        } else {
-            crate::analytics::current_quota_for(&self.reader, now, Some(provider), &reported)?
-        };
+        let value = QuotaSnapshot::load(&self.reader, now, Some(provider))?;
+        let rows = value.project(provider, entries, now, seconds)?;
         self.readings
             .retain(|_, entry| entry.fresh(read_us, QUOTA_CACHE_US));
-        self.readings.insert(
-            provider.into(),
-            Cached {
-                read_us,
-                value: rows.clone(),
-            },
-        );
+        self.readings
+            .insert(provider.into(), Cached { read_us, value });
         Ok(rows)
     }
+}
+
+fn peer_quota_hold(
+    entries: &[Entry],
+    provider: &str,
+    session: &str,
+    since: i64,
+    headroom: f64,
+) -> f64 {
+    if headroom <= 0.0 {
+        return 0.0;
+    }
+    let mut commitments = HashMap::from([(session, 0.0)]);
+    for entry in entries.iter().filter(|entry| entry.provider == provider) {
+        let Some(id) = entry.session_id.as_deref() else {
+            continue;
+        };
+        let charge = match entry.finished_us {
+            Some(at) if at >= since => entry.actual.and_then(|a| a.quota_pct),
+            Some(_) => None,
+            None => entry.hold(Resource::QuotaPct),
+        };
+        if let Some(charge) = charge {
+            *commitments.entry(id).or_default() += charge;
+        }
+    }
+    let share = (headroom + commitments.values().sum::<f64>()) / commitments.len() as f64;
+    // Give a session room for its next indivisible step while it still has
+    // some of its share. Borrowing after that preserves active peers' shares.
+    if commitments[session] < share {
+        return 0.0;
+    }
+    commitments
+        .into_iter()
+        .filter(|(id, _)| *id != session)
+        .map(|(_, committed)| (share - committed).max(0.0))
+        .sum::<f64>()
+        .min(headroom)
 }
 
 #[cfg(test)]
@@ -1224,6 +1417,100 @@ mod tests {
     }
 
     #[test]
+    fn settled_ratios_raise_only_the_matching_model_and_resource_hold() {
+        let now = clock();
+        let (_dir, _config, mut budget) = fixture(now);
+        budget
+            .set_policy(Policy {
+                limits: vec![cap(Period::Session, 100.0)],
+                ..Policy::default()
+            })
+            .unwrap();
+        let mut request = spend(40);
+        request.model = Some("first".into());
+        let decision = budget.check_at(request, now).unwrap();
+        budget
+            .finish_at(
+                Finish {
+                    reservation_id: decision["reservation_id"].as_str().unwrap().into(),
+                    actual: Some(spend(60).estimate),
+                    record_id: None,
+                },
+                now,
+            )
+            .unwrap();
+
+        let mut request = spend(30);
+        request.model = Some("first".into());
+        let calibrated = budget.check_at(request, now).unwrap();
+        assert_eq!(calibrated["allowed"], false);
+        assert_eq!(calibrated["estimate_multipliers"]["tokens"], 1.5);
+        assert_eq!(calibrated["estimate_multipliers"]["quota_pct"], 1.3);
+
+        let mut request = spend(30);
+        request.model = Some("second".into());
+        assert_eq!(budget.check_at(request, now).unwrap()["allowed"], true);
+    }
+
+    #[test]
+    fn sampled_quota_reserves_a_forecast_band_until_the_hold_expires() {
+        let now = clock();
+        let (_dir, _config, budget) = fixture(now);
+        let cache = QuotaCache::default();
+        cache.refresh(&budget.store).unwrap();
+        let mut budget = budget.with_quota_cache(cache);
+        budget
+            .set_policy(Policy {
+                reservation_seconds: 60,
+                ..Policy::default()
+            })
+            .unwrap();
+        let decision = budget.check_at(spend(1), now).unwrap();
+        let row = &decision["quota"][0];
+        let hold_at = parse_time(row["budget_forecast"]["at"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            hold_at.timestamp_millis(),
+            (now + Duration::minutes(1)).timestamp_millis()
+        );
+        let projected = row["budget_projected_used_percentage"].as_f64().unwrap();
+        assert!(projected > 30.0);
+        assert!(
+            projected
+                < row["forecast"]["at_reset"]["upper_used_percentage"]
+                    .as_f64()
+                    .unwrap()
+        );
+    }
+
+    #[test]
+    fn quota_borrowers_preserve_recent_peer_shares() {
+        let entry = |id: &str, quota, finished_us| Entry {
+            provider: "codex".into(),
+            model: None,
+            thread_id: None,
+            session_id: Some(id.into()),
+            estimate: Amount::default(),
+            multiplier: 1.3,
+            calibrated: None,
+            expires_us: finished_us,
+            finished_us: Some(finished_us),
+            actual: Some(Amount {
+                quota_pct: Some(quota),
+                ..Amount::default()
+            }),
+            record_id: None,
+        };
+        let entries = [
+            entry("long", 8.0, 2),
+            entry("short", 2.0, 2),
+            entry("old", 8.0, 0),
+        ];
+        assert_eq!(peer_quota_hold(&entries, "codex", "long", 1, 4.0), 4.0);
+        assert_eq!(peer_quota_hold(&entries, "codex", "short", 1, 4.0), 0.0);
+        assert_eq!(peer_quota_hold(&entries, "codex", "new", 1, 4.0), 0.0);
+    }
+
+    #[test]
     fn daily_accounting_includes_imports_and_missing_dimensions_close_the_gate() {
         let now = clock();
         let (_dir, config, mut budget) = fixture(now);
@@ -1255,16 +1542,19 @@ mod tests {
         let mut linked = spend(10);
         linked.thread_id = Some("thread".into());
         let approved = budget.check_at(linked, now).unwrap();
-        budget
-            .finish_at(
-                Finish {
-                    reservation_id: approved["reservation_id"].as_str().unwrap().into(),
-                    actual: Some(spend(10).estimate),
-                    record_id: Some(record_id),
-                },
-                now,
-            )
+        let report = |record_id| Finish {
+            reservation_id: approved["reservation_id"].as_str().unwrap().into(),
+            actual: Some(spend(10).estimate),
+            record_id,
+        };
+        let settled = budget.finish_at(report(None), now).unwrap().unwrap();
+        assert_eq!(budget.check_at(spend(15), now).unwrap()["allowed"], false);
+        let linked = budget
+            .finish_at(report(Some(record_id)), now + Duration::milliseconds(10))
+            .unwrap()
             .unwrap();
+        assert_eq!(settled["finished_at"], linked["finished_at"]);
+        assert_eq!(budget.finish_at(report(None), now).unwrap(), Some(linked));
         assert_eq!(budget.check_at(spend(15), now).unwrap()["allowed"], true);
         let mut missing = spend(1);
         missing.estimate.tokens = None;

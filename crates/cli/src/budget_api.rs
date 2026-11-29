@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use t3ui_core::{
-    budget::{Budget, Check, Finish, Policy},
+    budget::{Budget, Check, Finish, Policy, QuotaCache},
     config::Config,
     storage::Store,
 };
@@ -23,12 +23,15 @@ struct Shared {
     checks: mpsc::Sender<(Check, oneshot::Sender<Value>)>,
 }
 
-pub fn routes(store: Store, config: &Config) -> anyhow::Result<Router> {
-    let budget = Budget::new(
+pub fn routes(store: Store, config: &Config, quota_cache: QuotaCache) -> anyhow::Result<Router> {
+    let mut budget = Budget::new(
         store,
         config.budget.clone(),
         config.source.instance_id.clone(),
     )?;
+    if config.source.collect_on_serve {
+        budget = budget.with_quota_cache(quota_cache);
+    }
     let ledger = Arc::new(Mutex::new(budget));
     let (checks, receiver) = mpsc::channel(128);
     tokio::spawn(admissions(ledger.clone(), receiver));
@@ -74,8 +77,8 @@ async fn check(State(state): State<Shared>, Json(request): Json<Check>) -> Reply
 async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<(Check, oneshot::Sender<Value>)>) {
     while let Some(first) = pending.recv().await {
         let mut batch = vec![first];
-        // Let simultaneous callers share a durable commit on the writer.
-        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        // Batch requests already reaching the queue without a timer tick.
+        tokio::task::yield_now().await;
         while batch.len() < 32 {
             let Ok(next) = pending.try_recv() else { break };
             batch.push(next);
