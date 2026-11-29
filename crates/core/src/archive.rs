@@ -277,6 +277,9 @@ pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
     })();
     s.conn
         .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    if result.is_ok() {
+        s.analytics_committed();
+    }
     Ok(
         json!({"restored_records":result?,"capture_quality":"partial","encryption_key_restored":false}),
     )

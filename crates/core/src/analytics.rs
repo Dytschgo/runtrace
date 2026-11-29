@@ -2,11 +2,13 @@ use crate::{cost, storage::Store};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Filter {
     pub limit: Option<u32>,
     pub offset: Option<u32>,
+    /// "start" begins keyset paging, then use the returned next_cursor.
+    pub cursor: Option<String>,
     pub project: Option<String>,
     pub model: Option<String>,
     /// A provider family (openai, anthropic, xai, meta, google, qwen, other), worked out per record as the dashboard does.
@@ -43,6 +45,13 @@ impl Filter {
             "limit must be <= 500, or <= 20000 without full content"
         );
         ensure!(self.offset.unwrap_or(0) <= 1_000_000, "offset too large");
+        if self.cursor.is_some() {
+            ensure!(
+                self.offset.unwrap_or(0) == 0,
+                "cursor cannot be combined with an offset"
+            );
+            self.page_boundary()?;
+        }
         ensure!(
             self.kind.as_ref().is_none_or(
                 |k| k.len() <= 32 && k.chars().all(|c| c.is_ascii_lowercase() || c == '_')
@@ -82,6 +91,32 @@ impl Filter {
         );
         Ok(())
     }
+
+    fn page_boundary(&self) -> Result<Option<(i64, &str)>> {
+        let Some(cursor) = self.cursor.as_deref().filter(|cursor| *cursor != "start") else {
+            return Ok(None);
+        };
+        let (at, id) = cursor
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid cursor"))?;
+        ensure!(
+            id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit()),
+            "invalid cursor"
+        );
+        Ok(Some((
+            at.parse().map_err(|_| anyhow::anyhow!("invalid cursor"))?,
+            id,
+        )))
+    }
+}
+
+const NULL_PAGE_TIME: i64 = i64::MIN;
+
+pub fn supports_cursor(name: &str) -> bool {
+    matches!(
+        name,
+        "projects" | "threads" | "tool-calls" | "agents" | "model-turns" | "search" | "timeline"
+    )
 }
 /// The agent that ran a record, from its own field or from a provider thread id such as provider-thread:provider:codex:native-thread:abc.
 /// agent_provider is stored from the record's own field or its provider thread id; the thread it ran in is the last resort.
@@ -104,8 +139,74 @@ fn harness_match() -> String {
     )
 }
 
+// Give each run a key for every relationship the status filter supports. The
+// lookup joins on equality before it scans candidate records for the result.
+const STATUS_MATCH: &str = "(instance_id,
+    CASE kind WHEN 'run' THEN 0 WHEN 'thread' THEN 1 WHEN 'project' THEN 2 WHEN 'instance' THEN 3 ELSE 4 END,
+    CASE kind WHEN 'run' THEN id WHEN 'thread' THEN source_id WHEN 'project' THEN source_id
+              WHEN 'instance' THEN '' ELSE nullif(run_id,'') END
+) IN (
+    SELECT (instance_id,key_kind,key_value) FROM (
+        SELECT instance_id,
+            unnest([0,1,2,3,4]) AS key_kind,
+            unnest([id,thread_id,project_id,'',source_id]) AS key_value
+        FROM records WHERE kind='run' AND status=?
+    ) matching WHERE key_value IS NOT NULL
+)";
+
+fn record_scope<'a>(
+    name: &str,
+    f: &'a Filter,
+    since: Option<i64>,
+    until: Option<i64>,
+) -> crate::cold::RecordScope<'a> {
+    use crate::cold::RecordScope;
+    let facts_only = match name {
+        "model-turns" => f.shape.as_deref() == Some("lean"),
+        "projects" | "threads" | "tool-calls" | "agents" | "search" | "timeline" => false,
+        _ => true,
+    };
+    // These scopes use related runs or threads that can fall outside the
+    // queried period. A storage report also includes installation-wide totals.
+    if f.harness.is_some() || f.status.is_some() || matches!(name, "storage" | "data-quality") {
+        return RecordScope {
+            facts_only,
+            ..RecordScope::default()
+        };
+    }
+    let kinds: &[&str] = match name {
+        "activity/hourly" => &["prompt", "model_turn"],
+        "models" => &["run", "model_turn", "thread", "agent"],
+        "projects" => &["project", "model_turn"],
+        "threads" => &["thread", "model_turn"],
+        "usage/tools" | "usage/tool-summary" | "usage/tool-hours" | "tool-calls" => &["tool"],
+        "data-quality/fields" => &["tool", "agent"],
+        "usage/efficiency" | "cost/thread" => &["run", "model_turn", "tool"],
+        "model-turns" | "cost/coverage" => &["model_turn"],
+        "agents" => &["agent"],
+        _ => &[],
+    };
+    let identity = match name {
+        "agents" | "model-turns" | "tool-calls" | "timeline" | "search" | "cost/thread" => {
+            f.id.as_deref()
+        }
+        _ => None,
+    };
+    RecordScope {
+        since,
+        until,
+        kinds,
+        identity,
+        facts_only,
+    }
+}
+
 pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     f.validate()?;
+    ensure!(
+        f.cursor.is_none() || supports_cursor(name),
+        "cursor is only supported on record lists"
+    );
     if name == "cost/prices" {
         return Ok(cost::catalog().clone());
     }
@@ -115,33 +216,62 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
             "Thread id is required"
         );
     }
-    let _snapshot = crate::cold::read_snapshot(s)?;
-    let filter = format!(
-        "(? IS NULL OR project_id=?) AND (? IS NULL OR instance_id=?) AND (? IS NULL OR runtrace_time_us(occurred_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(occurred_at)<=runtrace_time_us(?)) AND (? IS NULL OR model=?) AND (? IS NULL OR ({})=?) AND (? IS NULL OR {}) AND (? IS NULL OR EXISTS (SELECT 1 FROM records status_run WHERE status_run.kind='run' AND status_run.instance_id=records.instance_id AND status_run.status=? AND CASE records.kind WHEN 'run' THEN status_run.id=records.id WHEN 'thread' THEN status_run.thread_id=records.source_id WHEN 'project' THEN status_run.project_id=records.source_id WHEN 'instance' THEN true ELSE nullif(records.run_id,'')=status_run.source_id END))",
-        provider_sql(),
-        harness_match()
-    );
+    let boundary = f.page_boundary()?;
+    let instant = |date: &Option<String>| {
+        date.as_deref()
+            .and_then(crate::storage::parse_time)
+            .map(|time| time.timestamp_micros())
+    };
+    let since = instant(&f.since);
+    let until = instant(&f.until);
+    let tables: &[&str] = match name {
+        "quota/notifications" => &[],
+        "quota/current" | "quota/live" | "quota/samples" => &["quota_samples"],
+        "quota/resets" => &["quota_events"],
+        "quota/windows" => &["quota_samples", "quota_events"],
+        _ => &["records"],
+    };
+    let _snapshot = crate::cold::read_selected(s, tables, &record_scope(name, f, since, until))?;
+    let mut conditions = vec!["true".to_string()];
+    let mut args: Vec<&dyn duckdb::ToSql> = Vec::new();
+    for (clause, value) in [
+        (
+            "project_id=?",
+            f.project.as_ref().map(|v| v as &dyn duckdb::ToSql),
+        ),
+        (
+            "instance_id=?",
+            f.instance.as_ref().map(|v| v as &dyn duckdb::ToSql),
+        ),
+        (
+            "runtrace_time_us(occurred_at)>=?",
+            since.as_ref().map(|v| v as &dyn duckdb::ToSql),
+        ),
+        (
+            "runtrace_time_us(occurred_at)<=?",
+            until.as_ref().map(|v| v as &dyn duckdb::ToSql),
+        ),
+        ("model=?", f.model.as_ref().map(|v| v as &dyn duckdb::ToSql)),
+    ] {
+        if let Some(value) = value {
+            conditions.push(clause.to_string());
+            args.push(value);
+        }
+    }
+    if let Some(provider) = &f.provider {
+        conditions.push(format!("({})=?", provider_sql()));
+        args.push(provider);
+    }
+    if let Some(harness) = &f.harness {
+        conditions.push(harness_match());
+        args.extend([harness as &dyn duckdb::ToSql; 3]);
+    }
+    if let Some(status) = &f.status {
+        conditions.push(STATUS_MATCH.to_string());
+        args.push(status);
+    }
+    let filter = conditions.join(" AND ");
     let filter = filter.as_str();
-    let args: Vec<&dyn duckdb::ToSql> = vec![
-        &f.project,
-        &f.project,
-        &f.instance,
-        &f.instance,
-        &f.since,
-        &f.since,
-        &f.until,
-        &f.until,
-        &f.model,
-        &f.model,
-        &f.provider,
-        &f.provider,
-        &f.harness,
-        &f.harness,
-        &f.harness,
-        &f.harness,
-        &f.status,
-        &f.status,
-    ];
     // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
     let clock = crate::storage::clock();
     let now = clock.timestamp_micros();
@@ -165,7 +295,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  // Each count matches how the dashboard reads a record: an empty string is not a value, and an unknown category is not a category.
  "data-quality/fields"=>{
     let tools=s.rows(&format!("SELECT json_object('calls',count(*),'duration',count(elapsed_ms),'status',count(nullif(status,'')),'category',count(*) FILTER(WHERE nullif(tool_category,'') IS NOT NULL AND tool_category<>'unknown'),'shell',count(*) FILTER(WHERE tool_category='shell'),'exit',count(*) FILTER(WHERE tool_category='shell' AND exit_code IS NOT NULL))::VARCHAR FROM records WHERE kind='tool' AND {filter}"),&args)?;
-    let redactions=s.rows(&format!("SELECT json_object('category',category,'records',count(*))::VARCHAR FROM (SELECT DISTINCT id,unnest(json_extract_string(preview_doc,'$.redaction_categories[*]')) category FROM records WHERE kind IN ('tool','agent') AND {filter}) WHERE nullif(category,'') IS NOT NULL GROUP BY category ORDER BY count(*) DESC,category"),&args)?;
+    let redactions=s.rows(&format!("SELECT json_object('category',category,'records',count(*))::VARCHAR FROM (SELECT unnest(list_distinct(json_extract_string(preview_doc,'$.redaction_categories[*]'))) category FROM records WHERE kind IN ('tool','agent') AND {filter}) WHERE nullif(category,'') IS NOT NULL GROUP BY category ORDER BY count(*) DESC,category"),&args)?;
     return Ok(json!({"tools":tools.into_iter().next(),"redactions":redactions,"capture_quality":"partial","null_semantics":"null means unavailable, never zero"}));
  },
  "data-quality"=>{let data=s.rows(&format!("SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',count(*))::VARCHAR FROM records WHERE {filter} GROUP BY kind,capture_quality ORDER BY kind"),&args)?;
@@ -173,7 +303,14 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  let project_checkpoints=s.rows("SELECT json_object('instance_id',instance_id,'project_id',project_id,'source_updated_at',source_updated_at,'last_successful_sync_at',last_successful_sync_at)::VARCHAR FROM project_sync_checkpoints ORDER BY instance_id,project_id LIMIT 500",&[])?;
  let reports=s.rows("SELECT value FROM settings WHERE key LIKE 'import_report:%'",&[])?;
  let progress=s.rows("SELECT value FROM settings WHERE key LIKE 'collector_progress:%'",&[])?;
- let orphans:i64=s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM records WHERE {filter}) r LEFT JOIN records t ON t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id WHERE r.thread_id<>'' AND r.kind<>'thread' AND t.id IS NULL"),args.as_slice(),|r|r.get(0))?;
+ let index=crate::cold::record_index_source(&s.conn)?;
+ let orphan_scope=if f.model.is_none() && f.provider.is_none() && f.harness.is_none() && f.status.is_none() {
+   index.as_str()
+ } else {"records"};
+ let orphans:i64=s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM {orphan_scope} WHERE {filter}) r
+   WHERE r.thread_id<>'' AND r.kind<>'thread' AND NOT EXISTS(
+      SELECT 1 FROM {index} t WHERE t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id
+   )"),args.as_slice(),|r|r.get(0))?;
  let mut report=json!({"data":data,"capture_quality":"partial","checkpoints":checkpoints,"project_checkpoints":project_checkpoints,"import_reports":reports,"sync_progress":progress,"missing_thread_relationships":orphans,"unavailable_fields":["first_token_at","historical_quota"],"partial_fields":["legacy_messages_without_terminal_runs","historical_tools","provider_turn_tokens","native_subagent_tokens","resolved_model","cost"],"quota_status":"unsupported_adapter","null_semantics":"null means unavailable, never zero"});
  if f.instance.is_some() || f.status.is_some() {
    report["scope_reason"]=json!("Record coverage follows the selected machine and run status. Collector checkpoints and import reports remain installation-wide across all machines and run statuses.");
@@ -181,12 +318,8 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  }
  return Ok(report);},
  "storage"=>{
-    if f.instance.is_none() && f.status.is_none() {return s.stats();}
-    let counts=s.rows(&format!("SELECT json_object('table',kind,'rows',count(*))::VARCHAR FROM records WHERE {filter} GROUP BY kind ORDER BY kind"),&args)?;
-    let content=s.rows(&format!("SELECT json_object('redacted_content_characters',coalesce(sum(redacted_characters),0),'normalized_json_characters',coalesce(sum(json_characters),0),'oldest_at',min(occurred_at) FILTER(WHERE kind<>'instance'),'newest_at',max(occurred_at) FILTER(WHERE kind<>'instance'))::VARCHAR FROM records WHERE {filter}"),&args)?;
-    let mut result=s.stats()?;
-    if let Some(content)=content.into_iter().next() {for (key,value) in content.as_object().unwrap() {result[key]=value.clone();}}
-    result["rows"]=json!(counts);
+    if f.instance.is_none() && f.status.is_none() {return s.logical_stats();}
+    let mut result=s.scoped_stats(filter,&args)?;
     result["scope_reason"]=json!("Logical records match the selected machine and run status. File sizes, archive segments, maintenance and event-history totals remain installation-wide across all machines and run statuses.");
     result["physical_scope"]=json!("installation");
     return Ok(result);
@@ -209,7 +342,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let full=f.include_content.unwrap_or(name=="timeline");
     let pattern=f.q.as_ref().map(|q|format!("%{q}%"));
     let mut a=args.clone();
-    a.extend([&kind as &dyn duckdb::ToSql,&kind,&f.id,&f.id,&f.id,&pattern,&pattern,&limit,&offset]);
+    a.extend([&kind as &dyn duckdb::ToSql,&kind,&f.id,&f.id,&f.id,&pattern,&pattern]);
     let projection=if full {
       "data".to_string()
     } else {
@@ -225,24 +358,48 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let lean_turn=kind=="model_turn" && f.shape.as_deref()==Some("lean");
     let fields=if lean_turn {lean} else {full_fields};
     let read=|sql:&str,args:&[&dyn duckdb::ToSql]| if full && !lean_turn {full_record_rows(s,sql,args)} else {s.rows(sql,args)};
-    let predicate=format!("{filter} AND (?='' OR kind=?) AND (? IS NULL OR source_id=? OR thread_id=?) AND (? IS NULL OR search_text LIKE lower(?))");
+    let mut predicate=format!("{filter} AND (?='' OR kind=?) AND (? IS NULL OR source_id=? OR thread_id=?) AND (? IS NULL OR search_text LIKE lower(?))");
+    if let Some((ref at, ref id)) = boundary {
+      let key = format!("coalesce(runtrace_time_us(occurred_at),CAST('{NULL_PAGE_TIME}' AS BIGINT))");
+      predicate.push_str(&format!(" AND ({key}<? OR ({key}=? AND id>?))"));
+      a.extend([at as &dyn duckdb::ToSql, at, id]);
+    }
+    let mut page_source="records".to_string();
+    if f.status.is_none() && f.harness.is_none() && f.id.is_none()
+        && let Some(latest_cold) = crate::cold::latest_cold_record(s, kind)?
+        && since.is_none_or(|since| since <= latest_cold)
+        && until.is_none_or(|until| until > latest_cold) {
+        // If the whole requested page is strictly newer than every eligible
+        // archive row, its ordering and selection can use just native records.
+        let last = limit as i64 + offset as i64 - 1;
+        let mut args = a.clone();
+        args.extend([&latest_cold as &dyn duckdb::ToSql, &last]);
+        let native = format!("{}.main.records", crate::cold::quoted_catalog(&s.conn)?);
+        if s.conn.query_row(&format!(
+            "SELECT EXISTS(SELECT 1 FROM {native} WHERE {predicate}
+                          AND runtrace_time_us(occurred_at)>? LIMIT 1 OFFSET ?)"
+        ), args.as_slice(), |row| row.get(0))? {
+            page_source=native;
+        }
+    }
+    a.extend([&limit as &dyn duckdb::ToSql,&offset]);
     // Measured narrow late-fetch helps small tool pages. Large IN lists force
     // costly random reads. Bulk pages materialize narrow IDs, then join once;
     // this keeps large JSON out of the offset TopN memory at the shared budget.
     if name=="tool-calls" && limit<=100 {
-      let sql=format!("SELECT id FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?");
+      let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?");
       let ids:Vec<String>=s.conn.prepare(&sql)?.query_map(a.as_slice(),|r|r.get(0))?.collect::<duckdb::Result<_>>()?;
       if ids.is_empty() { vec![] } else {
         let placeholders=std::iter::repeat_n("?",ids.len()).collect::<Vec<_>>().join(",");
         let selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
-        read(&format!("SELECT {fields} FROM records WHERE id IN ({placeholders}) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&selected)?
+        read(&format!("SELECT {fields} FROM {page_source} WHERE id IN ({placeholders}) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&selected)?
       }
     } else if name=="tool-calls" {
-      read(&format!("WITH selected_page AS MATERIALIZED (SELECT id FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) SELECT {fields} FROM records JOIN selected_page USING(id) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
+      read(&format!("WITH selected_page AS MATERIALIZED (SELECT id FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) SELECT {fields} FROM {page_source} JOIN selected_page USING(id) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
     } else if with_turn_cost {
-      read(&format!("WITH cost_input AS (SELECT * FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?), {} SELECT {fields} FROM costed ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id",cost::ctes()),&a)?
+      read(&format!("WITH cost_input AS (SELECT * FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?), {} SELECT {fields} FROM costed ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id",cost::ctes()),&a)?
     } else {
-      read(&format!("SELECT {fields} FROM (SELECT * FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
+      read(&format!("SELECT {fields} FROM (SELECT * FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
     }
  },
  _=>anyhow::bail!("Unknown analytics operation")};
@@ -256,7 +413,26 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     if !rows.is_empty() {
         add_cost_totals(s, name, filter, &args, &mut rows)?;
     }
+    let next = if f.cursor.is_some() {
+        Some(
+            rows.last()
+                .filter(|_| rows.len() == f.limit.unwrap_or(100) as usize)
+                .and_then(|row| {
+                    let id = row["id"].as_str()?;
+                    let at = row["occurred_at"]
+                        .as_str()
+                        .and_then(crate::storage::parse_time)
+                        .map_or(NULL_PAGE_TIME, |time| time.timestamp_micros());
+                    Some(format!("{at}:{id}"))
+                }),
+        )
+    } else {
+        None
+    };
     let mut result = json!({"data":rows,"limit":f.limit.unwrap_or(100),"offset":f.offset.unwrap_or(0),"timezone":"UTC","capture_quality":"partial","null_semantics":"null means unavailable, never zero"});
+    if let Some(next) = next {
+        result["next_cursor"] = json!(next);
+    }
     if name.starts_with("quota/") && (f.instance.is_some() || f.status.is_some()) {
         result["scope"] = json!("installation");
         result["scope_reason"] = json!(
@@ -370,7 +546,10 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
 fn efficiency(s: &Store, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
     s.rows(&format!(r#"
 WITH scoped AS MATERIALIZED (
-    SELECT instance_id,thread_id,run_id,kind,capture_source,preview_doc
+    SELECT instance_id,thread_id,run_id,kind,capture_source,
+      CASE WHEN kind='run' THEN json_extract_string(preview_doc,'$.attempts.coverage') END coverage,
+      CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.reattempts') AS BIGINT) END reattempts,
+      CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.steering_restarts') AS BIGINT) END steering
     FROM records WHERE kind IN ('run','model_turn','tool') AND {filter}
 ), turns AS (
     SELECT instance_id,run_id,count(*) n FROM scoped
@@ -380,9 +559,8 @@ WITH scoped AS MATERIALIZED (
     SELECT count(*) n FROM scoped t JOIN turns p USING(instance_id,run_id) WHERE t.kind='tool'
 ), thread_attempts AS (
     SELECT instance_id,thread_id,count(*) runs,
-      count(*) FILTER(WHERE json_extract_string(preview_doc,'$.attempts.coverage')='complete') covered_runs,
-      sum(try_cast(json_extract_string(preview_doc,'$.attempts.reattempts') AS BIGINT)) reattempts,
-      sum(try_cast(json_extract_string(preview_doc,'$.attempts.steering_restarts') AS BIGINT)) steering
+      count(*) FILTER(WHERE coverage='complete') covered_runs,
+      sum(reattempts) reattempts,sum(steering) steering
     FROM scoped WHERE kind='run' AND nullif(thread_id,'') IS NOT NULL GROUP BY instance_id,thread_id
 ), attempt_totals AS (
     SELECT coalesce(sum(runs),0) runs,coalesce(sum(covered_runs),0) covered_runs,count(*) threads,
@@ -574,4 +752,69 @@ fn live_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Val
         }
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyset_pages_keep_timestamp_ties_and_cold_details() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config: crate::config::Config =
+            toml::from_str(include_str!("../../../config/default.toml")).unwrap();
+        config.storage.duckdb_path = temp.path().join("test.duckdb").to_string_lossy().into();
+        config.storage.archive_path = temp.path().join("archive").to_string_lossy().into();
+        let store = Store::open(&config).unwrap();
+        for (id, at) in [
+            ("a", "2020-01-02T00:00:00Z"),
+            ("b", "2020-01-02T01:00:00+01:00"),
+            ("c", "2020-01-01T00:00:00Z"),
+            ("d", "legacy-invalid-time"),
+        ] {
+            store
+                .put(
+                    "local",
+                    "prompt",
+                    id,
+                    "project",
+                    "thread",
+                    "run",
+                    at,
+                    at,
+                    "partial",
+                    "test",
+                    json!({"fixture":id}),
+                )
+                .unwrap();
+        }
+        let scope = Filter {
+            id: Some("thread".into()),
+            ..Filter::default()
+        };
+        let hot = query(&store, "timeline", &scope).unwrap();
+        crate::cold::compact(&config, &store).unwrap();
+        assert_eq!(query(&store, "timeline", &scope).unwrap(), hot);
+        let mut paged = Filter {
+            cursor: Some("start".into()),
+            limit: Some(1),
+            ..scope.clone()
+        };
+        let mut data = Vec::new();
+        loop {
+            let page = query(&store, "timeline", &paged).unwrap();
+            data.extend(page["data"].as_array().unwrap().iter().cloned());
+            paged.cursor = page["next_cursor"].as_str().map(str::to_string);
+            if paged.cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(json!(data), hot["data"]);
+        let since = Filter {
+            since: Some("2020-01-02T00:00:00Z".into()),
+            ..scope
+        };
+        let bounded = query(&store, "timeline", &since).unwrap();
+        assert_eq!(bounded["data"].as_array().unwrap().len(), 2);
+    }
 }

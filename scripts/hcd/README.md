@@ -58,3 +58,15 @@ The source writer appends a thread, completed run and two messages every two sec
 Under `runs/<label>/`, `raw.json` contains one row per scheduled request and the collector evidence. `requests.jsonl` retains completed phases as the run progresses. Server and MCP logs are in the same directory. `elapsed_ms` measures response completion including HTTP or stdio transfer, and `bytes` measures the response body or JSON-RPC line. Any failed or unfinished sample uses at least 2,000 ms for M2 or 3,000 ms for M3. The client deadline is 60 seconds and the trial is bounded at 45 minutes from service launch. Unstarted samples after a startup failure, server exit or run deadline have no observed latency. Their scored latency is the failure anchor.
 
 The scorer uses nearest-rank p50, p95 and p99. It computes the median of the overall p99s of the individual runs and interpolates between 50 and 2,000 ms for M2 and between 100 and 3,000 ms for M3. Per-operation tables in Markdown pool the samples across runs. The summary JSON also includes separate per-operation distributions for each run. Review the collector and failure fields before treating the result as a complete baseline.
+
+## Compare responses
+
+Put the two release binaries and a compacted small fixture in the same
+`hcd-perf*` scratch directory. The comparison uses a fixed clock and disables
+collection. It records both status codes, the SHA-256 of each response body,
+and the top-level JSON fields that differ.
+
+```powershell
+. ./scripts/scratch-env.ps1 -Task hcd-perf2
+python -B scripts/hcd/compare.py --label compare --port 4412 --threads 214 --before "$scratchRoot/merged-baseline.exe" --after "$scratchRoot/cargo-target/release/runtrace.exe"
+```

@@ -78,3 +78,10 @@ paged list of turn costs, related tool calls, and runs with retry counts. The
 thread ID appears on multiple machines. Rows relate through `run_id` and,
 where captured, `provider_turn_id` and `attempt_ordinal`. Tool cost is null
 because the source supplies tool metadata and status without billing.
+
+## List pagination
+
+`projects`, `threads`, `agents`, `tool-calls`, `model-turns`, `search` and
+`timeline` accept `cursor=start` for the first keyset page. Reuse the same
+filters and pass the returned `next_cursor` for the next page. A null cursor
+marks the end. A cursor cannot be combined with a nonzero offset.

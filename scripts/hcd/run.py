@@ -2,11 +2,13 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import datetime as dt
 import hashlib
 import http.client
 import json
 from pathlib import Path
+import os
 from queue import Empty, Queue
 import shutil
 import subprocess
@@ -24,6 +26,14 @@ from workload import DASHBOARD, plan
 ANCHORS = {"M2": 2000.0, "M3": 3000.0}
 CLIENT_TIMEOUT = 60
 HTTP_WORKERS = 4
+
+
+def host_times():
+    idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+    if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel),
+                                            ctypes.byref(user)):
+        return idle.value, kernel.value + user.value
+    return None
 
 
 def get_http(port, route, timeout):
@@ -276,8 +286,15 @@ def run(args, root, source, directory, fixture):
             started_at = iso(utcnow())
             if startup_error is None:
                 def monitor():
+                    previous = host_times()
                     while not stop.is_set():
-                        samples.append(observe(args.port, server.pid))
+                        sample = observe(args.port, server.pid)
+                        current = host_times()
+                        if current and previous and current[1] > previous[1]:
+                            idle = (current[0] - previous[0]) / (current[1] - previous[1])
+                            sample["host_cpu_percent"] = round(100 * (1 - idle), 1)
+                        previous = current
+                        samples.append(sample)
                         stop.wait(1)
 
                 def writer():
@@ -328,6 +345,7 @@ def run(args, root, source, directory, fixture):
         if at and at != last_sync and started_at <= at <= finished_at and collector["state"] == "synced":
             active[at] = collector.get("report", {}).get("changed", 0)
     outcome_summary = {"binary_sha256": binary_sha256, "tool_count": len(tools),
+                       "host_logical_cpus": os.cpu_count(),
                        "http_workers": HTTP_WORKERS, "mcp_workers": 1,
                        "client_timeout_seconds": CLIENT_TIMEOUT, "run_limit_minutes": args.minutes,
                        "seed": args.seed, "phases": args.phases, "http_routes": list(DASHBOARD),

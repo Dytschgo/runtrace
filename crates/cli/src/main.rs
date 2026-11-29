@@ -6,6 +6,7 @@ mod hosts;
 mod mcp;
 mod peers;
 mod power_history;
+mod queries;
 mod quota_notify;
 mod quota_sampler;
 mod update;
@@ -562,7 +563,7 @@ async fn main() -> Result<()> {
     }
     Ok(())
 }
-type Shared = Arc<Mutex<Store>>;
+type Shared = Arc<queries::Queries>;
 async fn serve(c: Config, s: Store, config_path: std::path::PathBuf) -> Result<()> {
     serve_with_quota_refresh(c, s, config_path, refresh_quota).await
 }
@@ -774,7 +775,7 @@ where
             }),
         )
         .route("/api/v1/{*path}", get(api))
-        .with_state(Arc::new(Mutex::new(s)))
+        .with_state(Arc::new(queries::Queries::new(s)?))
         ;
     // The dashboard built into the program; a build without one serves the folder in the settings instead.
     let app = if assets::embedded() {
@@ -838,8 +839,11 @@ async fn api(
     axum::extract::State(s): axum::extract::State<Shared>,
     axum::extract::Path(path): axum::extract::Path<String>,
     query: Result<axum::extract::Query<Filter>, axum::extract::rejection::QueryRejection>,
-) -> (axum::http::StatusCode, axum::Json<Value>) {
-    use axum::http::StatusCode;
+) -> axum::response::Response {
+    use axum::{
+        http::{StatusCode, header},
+        response::IntoResponse,
+    };
     let mut f = match query {
         Ok(axum::extract::Query(f)) => f,
         Err(_) => {
@@ -848,14 +852,15 @@ async fn api(
                 axum::Json(
                     json!({"error":{"code":"invalid_filters","message":"Unknown filter or invalid parameter value"}}),
                 ),
-            );
+            ).into_response();
         }
     };
     if let Err(error) = f.validate() {
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({"error":{"code":"invalid_filters","message":error.to_string()}})),
-        );
+        )
+            .into_response();
     }
     let parts: Vec<_> = path.split('/').collect();
     let name = if let ["threads", id, "cost"] = parts.as_slice() {
@@ -876,24 +881,28 @@ async fn api(
     } else {
         &path
     };
-    let name = name.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        // The lock is held only to open a connection of this request's own, so reads run side by side.
-        let db = s
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Database unavailable"))?
-            .try_clone()?;
-        analytics::query(&db, &name, &f)
-    })
-    .await;
-    match result {
-        Ok(Ok(v)) => (StatusCode::OK, axum::Json(v)),
-        Ok(Err(error)) => {
+    if f.cursor.is_some() && !analytics::supports_cursor(name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(json!({"error":{"code":"invalid_filters","message":"cursor is only supported on record lists"}})),
+        ).into_response();
+    }
+    match s.get(name.to_string(), f).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(error) => {
             if error.to_string() == "Unknown analytics operation" {
                 return (
                     StatusCode::NOT_FOUND,
                     axum::Json(json!({"error":{"code":"unknown_endpoint"}})),
-                );
+                )
+                    .into_response();
+            }
+            if error.is::<tokio::task::JoinError>() {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error":{"code":"query_task_failed"}})),
+                )
+                    .into_response();
             }
             let category = importer::error_category(&error);
             tracing::warn!(operation = "api_query", error_category = category);
@@ -913,11 +922,7 @@ async fn api(
                 axum::Json(
                     json!({"error":{"code":category,"message":message,"retryable":category=="database_memory_limit"}}),
                 ),
-            )
+            ).into_response()
         }
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error":{"code":"query_task_failed"}})),
-        ),
     }
 }
