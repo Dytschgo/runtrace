@@ -25,21 +25,22 @@ pub(crate) struct ChangedRecord {
 }
 
 impl AnalyticsRevision {
-    pub fn current(&self) -> u64 {
-        self.0.lock().unwrap().revision
+    pub fn try_current(&self) -> Option<u64> {
+        Some(self.0.try_lock().ok()?.revision)
     }
 
-    pub fn reusable(&self, revision: u64, route: &str, filter: &Filter) -> bool {
-        let history = self.0.lock().unwrap();
+    pub fn reusable_through(&self, revision: u64, route: &str, filter: &Filter) -> Option<u64> {
+        let history = self.0.try_lock().ok()?;
         let age = history.revision.saturating_sub(revision) as usize;
         if age > history.changes.len() {
-            return false;
+            return None;
         }
-        history.changes.iter().rev().take(age).all(|change| {
+        let reusable = history.changes.iter().rev().take(age).all(|change| {
             change
                 .as_ref()
                 .is_some_and(|records| records.iter().all(|record| !record.affects(route, filter)))
-        })
+        });
+        reusable.then_some(history.revision)
     }
 
     pub(crate) fn commit(
@@ -47,7 +48,7 @@ impl AnalyticsRevision {
         changes: Option<Vec<ChangedRecord>>,
         commit: impl FnOnce() -> duckdb::Result<()>,
     ) -> duckdb::Result<()> {
-        // A cache lookup cannot observe a committed write and its old revision.
+        // Readers bypass the cache while commit and revision publication are in flight.
         let mut history = self.0.lock().unwrap();
         commit()?;
         history.publish(changes);

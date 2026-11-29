@@ -6,7 +6,7 @@ use anyhow::Result;
 use duckdb::{Connection, params};
 
 const VERSION: &str = "analytics:read_model";
-const LAYOUT: &str = "6";
+const LAYOUT: &str = "7";
 
 pub(crate) fn current(s: &Store) -> bool {
     s.setting(VERSION).as_deref() == Some(&format!("{LAYOUT}:{}", cost::version()))
@@ -14,7 +14,12 @@ pub(crate) fn current(s: &Store) -> bool {
 
 pub(crate) fn initialize(s: &Store) -> Result<()> {
     let tx = s.conn.unchecked_transaction()?;
-    rebuild(s)?;
+    if s.setting(VERSION).as_deref() == Some(&format!("6:{}", cost::version())) {
+        rollups::rebuild_record_counters(s)?;
+    } else {
+        rebuild(s)?;
+    }
+    crate::quota::refresh_windows(s)?;
     s.set(VERSION, &format!("{LAYOUT}:{}", cost::version()))?;
     tx.commit()?;
     Ok(())
@@ -297,6 +302,12 @@ mod tests {
             after,
             json!({"tool_name":"shell","tool_category":"shell","status":"failed","duration_ms":27,"exit_code":1,"content_redacted":"Another pearl"}),
         );
+        store.conn.execute_batch(
+            "INSERT INTO quota_samples VALUES
+             ('fixture','hourly','2025-01-01T00:00:00Z',23,'2025-01-01T01:00:00Z',60,NULL,'fixture'),
+             ('fixture','hourly','2025-01-01T01:00:00Z',0,'2025-01-01T02:00:00Z',60,NULL,'fixture'),
+             ('fixture','hourly','2025-01-01T01:20:00Z',NULL,NULL,60,NULL,'fixture')",
+        ).unwrap();
         store.enable_analytics().unwrap();
 
         let assert_equivalent = |raw: &Store, optimized: &Store| {
@@ -313,6 +324,8 @@ mod tests {
                 "model-turns",
                 "data-quality",
                 "data-quality/fields",
+                "storage",
+                "quota/windows",
                 "cost/coverage",
                 "threads",
                 "projects",
@@ -326,6 +339,7 @@ mod tests {
                         since: bounded.then(|| (before + Duration::minutes(5)).to_rfc3339()),
                         until: bounded.then(|| (after + Duration::minutes(5)).to_rfc3339()),
                         project: bounded.then(|| "project-1".into()),
+                        instance: (bounded && route == "storage").then(|| "test".into()),
                         id: (route == "timeline" || route == "cost/thread")
                             .then(|| "thread-1".into()),
                         q: (route == "search").then(|| "pearl".into()),
@@ -340,6 +354,20 @@ mod tests {
             }
         };
         assert_equivalent(&raw, &store);
+        let search = |filter: Filter| {
+            assert_eq!(
+                analytics::query(&raw, "search", &filter).unwrap(),
+                analytics::query(&store, "search", &filter).unwrap()
+            );
+        };
+        for term in ["pearl", "a p%rl", "nonexistent", "_"] {
+            search(Filter {
+                q: Some(term.into()),
+                limit: Some(1),
+                offset: Some(1),
+                ..Filter::default()
+            });
+        }
         cold::compact(&config, &store).unwrap();
         assert_equivalent(&raw, &store);
         write(
@@ -378,5 +406,51 @@ mod tests {
             .unwrap()["data"],
             json!([])
         );
+    }
+
+    #[test]
+    fn orphan_counter_updates_when_thread_metadata_arrives() {
+        let temp = tempfile::tempdir().unwrap();
+        let config: Config = toml::from_str(&crate::config::default_config(temp.path())).unwrap();
+        let store = Store::open(&config).unwrap();
+        store.enable_analytics().unwrap();
+        let at = clock().to_rfc3339();
+        let missing = || {
+            analytics::query(&store, "data-quality", &Filter::default()).unwrap()
+                ["missing_thread_relationships"]
+                .clone()
+        };
+        store
+            .put(
+                "fixture",
+                "prompt",
+                "prompt-1",
+                "project-1",
+                "thread-1",
+                "",
+                &at,
+                &at,
+                "partial",
+                "fixture",
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(missing(), 1);
+        store
+            .put(
+                "fixture",
+                "thread",
+                "thread-1",
+                "project-2",
+                "",
+                "",
+                &at,
+                &at,
+                "partial",
+                "fixture",
+                json!({}),
+            )
+            .unwrap();
+        assert_eq!(missing(), 0);
     }
 }

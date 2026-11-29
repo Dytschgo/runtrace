@@ -69,6 +69,37 @@ pub fn reset_window(samples: &[Sample], start: i64, reset: i64, max_gap: i64) ->
         complete,
     }
 }
+pub(crate) fn window_counts(samples: &str, events: &str) -> String {
+    format!(
+        "WITH windows AS (
+           SELECT provider,window_kind,reset_at,max(used_percent) peak,
+             arg_max(used_percent,sampled_at) last_used,min(sampled_at) first_at,
+             max(sampled_at) last_at,count(*) n,arg_min(window_minutes,sampled_at) window_minutes,
+             list(sampled_at ORDER BY sampled_at) times
+           FROM {samples} GROUP BY provider,window_kind,reset_at
+         ), hits AS (
+           SELECT provider,reset_at,count(*) limit_hits FROM {events} GROUP BY provider,reset_at
+         )
+         SELECT w.*,CASE WHEN w.reset_at IS NOT NULL THEN later.first_at END next_window_at,
+                coalesce(hits.limit_hits,0) limit_hits
+         FROM windows w ASOF LEFT JOIN (SELECT * FROM windows WHERE reset_at IS NOT NULL) later
+           ON w.provider=later.provider AND w.window_kind=later.window_kind AND w.last_at<later.first_at
+         LEFT JOIN hits ON w.provider=hits.provider AND w.reset_at=hits.reset_at"
+    )
+}
+
+/// Store facts separately from the elapsed-window and reading-gap calculations,
+/// which depend on the read clock and the latest power history.
+pub(crate) fn refresh_windows(s: &crate::storage::Store) -> anyhow::Result<()> {
+    let samples = crate::cold::source(&s.conn, "quota_samples", s.content_retention_days)?;
+    let events = crate::cold::source(&s.conn, "quota_events", s.content_retention_days)?;
+    s.conn.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_quota_windows AS {}",
+        window_counts(&samples, &events)
+    ))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
