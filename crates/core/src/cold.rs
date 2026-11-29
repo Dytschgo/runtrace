@@ -708,18 +708,40 @@ fn register_manifest(
     publication: &Publication,
     count: i64,
 ) -> Result<(i64, String)> {
-    let path = &publication.path;
     let digest = crate::compression::checksum(&publication.final_path)?;
-    let generation: i64 = conn.query_row(
+    let generation = next_generation(conn)?;
+    insert_manifest(conn, spec, publication, count, generation, &digest)?;
+    Ok((generation, digest))
+}
+
+fn next_generation(conn: &Connection) -> Result<i64> {
+    Ok(conn.query_row(
         "SELECT coalesce(max(generation),0)+1 FROM cold_segments",
         [],
         |r| r.get(0),
-    )?;
+    )?)
+}
+
+fn insert_manifest(
+    conn: &Connection,
+    spec: Table,
+    publication: &Publication,
+    count: i64,
+    generation: i64,
+    digest: &str,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO cold_segments VALUES (?,?,?,?,?,?)",
-        params![generation, spec.name, path, count, digest, now()],
+        params![
+            generation,
+            spec.name,
+            publication.path,
+            count,
+            digest,
+            now()
+        ],
     )?;
-    Ok((generation, digest))
+    Ok(())
 }
 
 fn register_segment(
@@ -764,7 +786,7 @@ pub(crate) fn publish_import(
     s: &Store,
     rows: Vec<Incoming>,
     hot_cutoff: Option<i64>,
-    parquet: &ImportParquet,
+    parquet: &mut ImportParquet,
     stream_analytics: bool,
     finish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
@@ -796,6 +818,19 @@ pub(crate) fn publish_import(
         );
         crate::read_model::stage_import(&s.conn)?;
     }
+    let prepare = started.elapsed();
+    let conn = &s.conn;
+    let _writer = (!cold.is_empty())
+        .then(|| s.archive_files.write())
+        .transpose()?;
+    let reservation = if cold.is_empty() {
+        None
+    } else {
+        let directory = archive_directory(c, true)?.context("Archive directory missing")?;
+        let publications = parquet.reserve(conn, &directory, stream_analytics)?;
+        Some((directory, publications))
+    };
+    let reserved = started.elapsed();
     let write_hot = |cold_source: Option<&str>| -> Result<()> {
         import::write_hot(&s.conn, parquet, instance, &hot).context("Append initial hot rows")?;
         if s.analytics_ready() {
@@ -808,24 +843,16 @@ pub(crate) fn publish_import(
                 .collect::<Vec<_>>();
             crate::read_model::append_initial_records(s, &ids, cold_source)?;
         }
-        finish()
+        Ok(())
     };
-    if cold.is_empty() {
+    let Some((directory, [records, events])) = reservation else {
         let txn = s.conn.unchecked_transaction()?;
         write_hot(None)?;
+        finish()?;
         s.commit_read_model(txn)
             .context("Commit initial import hot batch")?;
         return Ok(());
-    }
-    let prepare = started.elapsed();
-    let _writer = s.archive_files.write()?;
-    let directory = archive_directory(c, true)?.context("Archive directory missing")?;
-    let conn = &s.conn;
-    let intent = conn.unchecked_transaction()?;
-    let records = Publication::reserve(&intent, &directory, segment_name(TABLES[0]))?;
-    let events = Publication::reserve(&intent, &directory, segment_name(TABLES[1]))?;
-    intent.commit()?;
-    let reserved = started.elapsed();
+    };
     let result = (|| {
         let count = cold.len() as i64;
         let batch = parquet.prepare(conn, instance, &cold, stream_analytics)?;
@@ -833,49 +860,94 @@ pub(crate) fn publish_import(
         // needs only the identity and attribution of each record.
         cold.iter_mut()
             .for_each(import::PreparedRecord::release_payload);
-        let paths = [records.temporary.as_path(), events.temporary.as_path()];
-        let encode = || {
+        let staged = started.elapsed();
+        let write_files = || -> Result<_> {
             batch
-                .write(paths, c.storage.zstd_level)
-                .context("Write direct initial import Parquet")
+                .publish(
+                    [&records, &events],
+                    c.storage.zstd_level,
+                    count,
+                    stream_analytics,
+                )
+                .context("Publish direct initial import Parquet")
         };
-        let txn = if stream_analytics {
+        let txn = conn.unchecked_transaction()?;
+        let records_generation = next_generation(&txn)?;
+        let events_generation = records_generation + 1;
+        let append_keys = || {
+            let started = std::time::Instant::now();
+            import::append_keys(&txn, instance, &cold, records_generation, events_generation)
+                .context("Append initial cold keys")?;
+            tracing::trace!(
+                target: "runtrace_import_profile",
+                operation = "initial_key_append",
+                rows = count,
+                elapsed_us = started.elapsed().as_micros() as u64,
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let ([records_digest, events_digest], finish) = if stream_analytics {
             let has_turns = cold
                 .iter()
                 .any(|prepared| prepared.row.kind == "model_turn");
             let has_threads = cold.iter().any(|prepared| prepared.row.kind == "thread");
-            let txn = conn.unchecked_transaction()?;
-            // The reserved paths are recoverable even if the process dies
-            // while compression and native analytics are both in flight.
-            std::thread::scope(|scope| {
-                let worker = scope.spawn(encode);
-                let analytics = crate::read_model::append_import(&txn, has_turns, has_threads);
-                worker
+            // Source revisions and derived rows are still private until both
+            // files are durable and their manifests commit with these rows.
+            let digests = std::thread::scope(|scope| -> Result<_> {
+                let worker = scope.spawn(write_files);
+                let written = (|| {
+                    crate::read_model::append_import(&txn, has_turns, has_threads)?;
+                    append_keys()?;
+                    finish()
+                })();
+                let waiting = std::time::Instant::now();
+                let digests = worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("Initial Parquet writer stopped"))??;
-                analytics
+                tracing::trace!(
+                    target: "runtrace_import_profile",
+                    operation = "initial_parquet_wait",
+                    elapsed_us = waiting.elapsed().as_micros() as u64,
+                );
+                written?;
+                Ok(digests)
             })?;
-            txn
+            (digests, None)
         } else {
-            encode()?;
-            conn.unchecked_transaction()?
+            (write_files()?, Some(finish))
         };
-        let encoded = started.elapsed();
-        records.publish()?;
-        events.publish()?;
-        let (records_generation, digest) = register_manifest(&txn, TABLES[0], &records, count)?;
-        let (events_generation, _) = register_manifest(&txn, TABLES[1], &events, count)?;
-        let published = started.elapsed();
-        let source = format!(
-            "read_parquet({}, hive_partitioning=false)",
-            literal(&records.path)
-        );
-        import::append_bounds(&txn, &cold, records_generation, &digest)?;
-        import::append_keys(&txn, instance, cold, records_generation, events_generation)
-            .context("Append initial cold keys")?;
+        let finished = started.elapsed();
+        insert_manifest(
+            &txn,
+            TABLES[0],
+            &records,
+            count,
+            records_generation,
+            &records_digest,
+        )?;
+        insert_manifest(
+            &txn,
+            TABLES[1],
+            &events,
+            count,
+            events_generation,
+            &events_digest,
+        )?;
+        import::append_bounds(&txn, &cold, records_generation, &records_digest)?;
+        if !stream_analytics {
+            append_keys()?;
+        }
         records.complete(&txn)?;
         events.complete(&txn)?;
-        write_hot(Some(&source))?;
+        if let Some(finish) = finish {
+            let source = format!(
+                "read_parquet({}, hive_partitioning=false)",
+                literal(&records.path)
+            );
+            write_hot(Some(&source))?;
+            finish()?;
+        }
+        let commit_started = started.elapsed();
         s.commit_read_model(txn)
             .context("Commit initial import mixed batch")?;
         tracing::trace!(
@@ -884,13 +956,17 @@ pub(crate) fn publish_import(
             rows = count,
             prepare_us = prepare.as_micros() as u64,
             reserve_us = (reserved - prepare).as_micros() as u64,
-            encode_us = (encoded - reserved).as_micros() as u64,
-            publish_us = (published - encoded).as_micros() as u64,
-            commit_us = (started.elapsed() - published).as_micros() as u64,
+            stage_us = (staged - reserved).as_micros() as u64,
+            parallel_work_us = (finished - staged).as_micros() as u64,
+            manifest_us = (commit_started - finished).as_micros() as u64,
+            commit_us = (started.elapsed() - commit_started).as_micros() as u64,
         );
         Ok(())
     })();
-    result.map_err(|error| records.rollback(c, s, &directory, error))
+    result.map_err(|error| {
+        parquet.invalidate_reservations();
+        records.rollback(c, s, &directory, error)
+    })
 }
 
 /// Spill only this offline import's committed records, including recent large outputs.

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use duckdb::{Connection, params};
 use serde_json::{Value, json};
 use sha2::Digest;
+use std::{borrow::Cow, collections::BTreeMap};
 mod frozen_indexes;
 
 pub struct Store {
@@ -1182,28 +1183,33 @@ pub(crate) fn content_digest(
     run: &str,
     date: &str,
 ) -> Result<String> {
-    let mut canonical = data.clone();
-    if let Some(o) = canonical.as_object_mut() {
-        o.insert(
-            "_source_attribution".into(),
-            json!({"project_id":project,"thread_id":thread,"run_id":run,"occurred_at":date}),
-        );
-        o.remove("content_ciphertext");
-        o.remove("repository_path_encrypted");
-        o.insert(
-            "_encrypted_repository_path_present".into(),
-            json!(
-                data.get("repository_path_encrypted")
-                    .is_some_and(|v| !v.is_null())
-            ),
-        );
-        o.insert(
-            "_encrypted_content_present".into(),
-            json!(data.get("content_ciphertext").is_some_and(|v| !v.is_null())),
-        );
-    }
     let mut digest = sha2::Sha256::new();
-    serde_json::to_writer(&mut digest, &canonical)?;
+    if let Some(object) = data.as_object() {
+        // Preserve the original sorted JSON without cloning wide document
+        // strings just to add or remove a few top-level fields.
+        let mut canonical: BTreeMap<_, _> = object
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .collect();
+        let attribution =
+            json!({"project_id":project,"thread_id":thread,"run_id":run,"occurred_at":date});
+        let content_encrypted = json!(
+            canonical
+                .remove("content_ciphertext")
+                .is_some_and(|v| !v.is_null())
+        );
+        let path_encrypted = json!(
+            canonical
+                .remove("repository_path_encrypted")
+                .is_some_and(|v| !v.is_null())
+        );
+        canonical.insert("_source_attribution", &attribution);
+        canonical.insert("_encrypted_content_present", &content_encrypted);
+        canonical.insert("_encrypted_repository_path_present", &path_encrypted);
+        serde_json::to_writer(&mut digest, &canonical)?;
+    } else {
+        serde_json::to_writer(&mut digest, data)?;
+    }
     Ok(hex::encode(digest.finalize()))
 }
 
@@ -1301,23 +1307,60 @@ fn provider_in_id(id: &str) -> Option<&str> {
 
 /// The list view of a record, as the version 3 backfill writes it: no full text or encrypted fields, and the first 512 characters of the text.
 pub fn preview_doc(data: &Value) -> String {
-    let mut doc = data.clone();
-    if let Some(o) = doc.as_object_mut() {
-        let text = match o.remove("content_redacted") {
-            Some(Value::String(s)) => Some(s),
-            Some(Value::Null) | None => None,
-            Some(other) => Some(other.to_string()),
-        };
-        o.remove("content_ciphertext");
-        o.remove("repository_path_encrypted");
-        if let Some(text) = text {
-            let mut chars = text.chars();
-            let preview: String = chars.by_ref().take(512).collect();
-            o.insert("content_truncated".into(), json!(chars.next().is_some()));
-            o.insert("content_redacted".into(), json!(preview));
-        }
+    let Some(object) = data.as_object() else {
+        return data.to_string();
+    };
+    let mut doc: BTreeMap<_, _> = object
+        .iter()
+        .map(|(key, value)| (key.as_str(), value))
+        .collect();
+    let text = match doc.remove("content_redacted") {
+        Some(Value::String(text)) => Some(Cow::Borrowed(text.as_str())),
+        Some(Value::Null) | None => None,
+        Some(other) => Some(Cow::Owned(other.to_string())),
+    };
+    doc.remove("content_ciphertext");
+    doc.remove("repository_path_encrypted");
+    let preview;
+    let truncated;
+    if let Some(text) = text {
+        let mut chars = text.chars();
+        preview = Value::String(chars.by_ref().take(512).collect());
+        truncated = Value::Bool(chars.next().is_some());
+        doc.insert("content_truncated", &truncated);
+        doc.insert("content_redacted", &preview);
     }
-    doc.to_string()
+    serde_json::to_string(&doc).expect("JSON values serialize")
+}
+
+#[cfg(test)]
+#[test]
+fn wide_document_keeps_canonical_digest_and_preview() -> Result<()> {
+    let text = "é".repeat(513);
+    let data = json!({
+        "content_ciphertext":"encrypted", "repository_path_encrypted":null,
+        "content_redacted":text, "_source_attribution":"input value",
+        "_encrypted_content_present":false, "other":{"array":[null,2]}
+    });
+    let canonical = json!({
+        "_encrypted_content_present":true, "_encrypted_repository_path_present":false,
+        "_source_attribution":{"project_id":"p","thread_id":"t","run_id":"r","occurred_at":"d"},
+        "content_redacted":text, "other":{"array":[null,2]}
+    });
+    assert_eq!(
+        content_digest(&data, "p", "t", "r", "d")?,
+        hash(&canonical.to_string())
+    );
+    assert_eq!(
+        preview_doc(&data),
+        json!({
+            "_encrypted_content_present":false, "_source_attribution":"input value",
+            "content_redacted":"é".repeat(512), "content_truncated":true,
+            "other":{"array":[null,2]}
+        })
+        .to_string()
+    );
+    Ok(())
 }
 
 /// How long a record ran: its own duration, else the time between its start and end.
