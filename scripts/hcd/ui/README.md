@@ -56,7 +56,7 @@ node scripts/hcd/ui/score.mjs <runDir>      # re-score a finished run
 ```
 
 Ports: fixture service 4440, the suite's own service 4441, Lighthouse's Chrome debugging port the first bindable one
-in 4442–4449 (task `hcd-ui`). One headless Chrome serves all Lighthouse runs; Lighthouse opens a new tab and clears the
+in 4442â€“4449 (task `hcd-ui`). One headless Chrome serves all Lighthouse runs; Lighthouse opens a new tab and clears the
 origin's cache and storage before each run. (A fresh Chrome per run is not used: on this Windows host a killed Chrome
 holds its debugging port for minutes, which exhausts the port range.) Each run records the whole-host CPU busy share
 while it ran (`hostCpuBusyPct`), because simulated throttling still depends on the real CPU and the machine is shared.
