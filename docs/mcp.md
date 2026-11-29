@@ -21,7 +21,7 @@ counts. Use `list_model_turns` to read individual costs and their
 
 `analytics_overview`, `usage_by_model`, `usage_by_project`,
 `usage_by_machine`, and `usage_by_hour` include cost totals and counts of
-priced, local, and unpriced turns. Thread and project listings and detail tools
-also include these fields. Unpriced turns have null cost. The
+priced, local, estimated-tier, and unpriced turns. Thread and project listings
+and detail tools also include these fields. The
 [dashboard contract](dashboard-contract.md#model-turn-cost) describes how
 the reference rates apply to captured telemetry.

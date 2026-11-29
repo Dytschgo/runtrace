@@ -20,6 +20,7 @@ midnight UTC. Resolved turn models take precedence over requested models.
 | `cost_status` | Meaning |
 | --- | --- |
 | `priced` | Complete turn telemetry can be valued at the matching list rate. |
+| `estimated_tier` | The model has a long-context tier, and the turn total could include a long request. The estimate applies the long rate to the turn. |
 | `local` | The catalog identifies a local model with zero provider token cost. |
 | `no_usage` | Turn usage is missing, partial, or fails token consistency checks. Hourly session-log blocks also have this status. |
 | `unpriced_model` | The named model or a reported token category has no applicable public rate on that date. |
@@ -30,20 +31,33 @@ charges, tool and storage charges, regional pricing, and service-tier or plan
 adjustments. Runtrace subtracts cache-read and cache-write tokens from T3's
 inclusive input tokens, then values each category separately. Reasoning tokens
 are valued at the output rate and removed from visible output before pricing.
-The telemetry includes aggregate cache writes. It does not split them by
-duration, so the estimate uses 5-minute writes for Claude and 30-minute writes
-for OpenAI. Missing cache or reasoning counts contribute zero to the estimate.
-Where a rate has a per-request long-context threshold, the turn's aggregate
-input is the available proxy. Long-rate estimates set
-`price_tier_is_estimated` to true because requests within the turn may span
-multiple tiers.
+Runtrace collects token counts from local Codex rollouts, Claude Code logs, and
+Muse journals. It matches Codex requests by native turn ID when present and
+uses a closed window in the provider session for legacy Codex and Claude logs.
+Muse attribution requires a matching native run ID and terminal record.
+When all five token counts match the turn totals exactly, it prices the requests
+individually and sums the costs. A turn can have a `standard`, `long`, or
+`mixed` price tier. Claude requests use recorded 5-minute and 1-hour cache
+writes. Where the split is unavailable, pricing uses the catalog's default
+cache-write duration. Missing cache or reasoning counts contribute zero.
+
+`request_reconciliation` records whether the request rows matched the turn
+totals and `request_pricing_used` identifies turns priced from those rows.
+For a model with a long-context tier, an aggregate below the threshold
+establishes that all requests were standard. At or above the threshold, unresolved
+turns have `price_tier_is_estimated` set to true. To audit the arithmetic, use
+`GET /api/v1/cost/requests?id={record_id}` with the record's top-level `id`.
+The audit returns per-request timestamps, token counts, tiers, and component
+costs in units of $0.0000000001. Components appear in input, cache read, cache
+write, output, and reasoning order.
 
 `models`, `overview`, `activity/hourly`, `usage/projects`, and `usage/machines`
-include costs and the counts `priced_turns`, `local_turns`, and
-`unpriced_turns` on each aggregate row. `projects` and `threads` include
+include costs and the counts `priced_turns`, `local_turns`,
+`estimated_tier_turns`, and `unpriced_turns` on each aggregate row. The last
+count includes estimated-tier turns. `projects` and `threads` include
 these fields under `data` per instance and project or thread. Aggregate cost
-sums observed priced and local turns, excluding hourly session-log blocks.
-It is null when no priced or local turns were observed. `GET /api/v1/cost/coverage`
+sums priced, local, and estimated-tier turns, excluding hourly session-log
+blocks. It is null when no turn has a cost. `GET /api/v1/cost/coverage`
 counts every model-turn record by status, including missing usage and model
 identities and legacy session-log blocks.
 
@@ -51,9 +65,8 @@ T3 imports resolve models from the provider-turn model or a single model
 reported with turn usage. Run and unlinked-thread selections remain available
 as requested or fallback identities. A provider session's current model can
 change between turns. It cannot establish a historical model on its own.
-The frozen Grok projections contain neither numeric `turnTokenUsage` nor a
-legacy `tokenUsage` object. The session-log importer reads an older,
-hourly-grouped Codex and Claude usage cache and has no Grok turn mapping.
+Grok turns with no usable token telemetry retain `no_usage`. The older
+hourly-grouped usage cache remains a separate source of historical totals.
 
 `GET /api/v1/threads/{id}/cost` or `GET /api/v1/cost/thread?id={id}` returns a
 paged list of turn costs, related tool calls, and runs with retry counts. The

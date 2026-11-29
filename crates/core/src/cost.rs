@@ -16,27 +16,102 @@ pub(crate) fn catalog() -> &'static Value {
         .get_or_init(|| serde_json::from_str(CATALOG).expect("valid bundled price catalog"))
 }
 
+pub(crate) fn version() -> &'static str {
+    catalog()["version"].as_str().expect("catalog version")
+}
+
 fn literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
+}
+
+fn rate(value: &Value) -> Option<i64> {
+    let decimal = value.as_number()?.to_string();
+    let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
+    assert!(fraction.len() <= 4, "Price rate exceeds catalog precision");
+    Some(
+        format!("{whole}{fraction:0<4}")
+            .parse()
+            .expect("decimal price"),
+    )
 }
 
 fn rates(value: &Value) -> String {
     ["input", "cache_read", "cache_write", "output"]
         .map(|key| {
-            value[key]
-                .as_number()
-                .map(|number| {
-                    let decimal = number.to_string();
-                    let (whole, fraction) = decimal.split_once('.').unwrap_or((&decimal, ""));
-                    assert!(fraction.len() <= 4, "Price rate exceeds catalog precision");
-                    format!("{whole}{fraction:0<4}")
-                        .parse::<u64>()
-                        .expect("nonnegative decimal price")
-                        .to_string()
-                })
+            rate(&value[key])
+                .map(|number| number.to_string())
                 .unwrap_or_else(|| "NULL".into())
         })
         .join(",")
+}
+
+pub(crate) fn request_price(
+    model: &str,
+    at: &str,
+    tokens: [i64; 5],
+    write_1h: i64,
+) -> Option<(&'static str, [i64; 5])> {
+    static SUFFIXES: OnceLock<(regex::Regex, regex::Regex)> = OnceLock::new();
+    let (effort, date) = SUFFIXES.get_or_init(|| {
+        (
+            regex::Regex::new("-(minimal|low|medium|high|xhigh|max|none)$").unwrap(),
+            regex::Regex::new("-(20[0-9]{2}-[0-9]{2}-[0-9]{2}|20[0-9]{6})$").unwrap(),
+        )
+    });
+    let model = model.trim().to_ascii_lowercase();
+    let key = effort.replace(&model, "");
+    let key = date.replace(&key, "");
+    let at = chrono::DateTime::parse_from_rfc3339(at).ok()?.to_utc();
+    let day = at.format("%Y-%m-%d").to_string();
+    let row = catalog()["rates"]
+        .as_array()?
+        .iter()
+        .filter(|row| {
+            (row["model"].as_str() == Some(key.as_ref())
+                || row["aliases"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|a| a.as_str() == Some(key.as_ref())))
+                && row["effective_from"]
+                    .as_str()
+                    .is_some_and(|start| start <= day.as_str())
+        })
+        .max_by_key(|row| row["effective_from"].as_str())?;
+    if row["effective_until"]
+        .as_str()
+        .is_some_and(|end| end <= day.as_str())
+    {
+        return None;
+    }
+    let [input, reads, writes, output, thinking] = tokens;
+    let long = &row["long_context"];
+    let use_long = long["min_input_tokens"]
+        .as_i64()
+        .is_some_and(|min| input >= min);
+    let prices = if use_long {
+        &long["usd_per_million"]
+    } else {
+        &row["usd_per_million"]
+    };
+    let charge = |n: i64, key: &str| {
+        if n == 0 {
+            Some(0)
+        } else {
+            n.checked_mul(rate(&prices[key])?)
+        }
+    };
+    let write_1h_units = charge(write_1h, "long_cache_write")?;
+    Some((
+        if use_long { "long" } else { "standard" },
+        [
+            charge(input.checked_sub(reads)?.checked_sub(writes)?, "input")?,
+            charge(reads, "cache_read")?,
+            charge(writes.checked_sub(write_1h)?, "cache_write")?.checked_add(write_1h_units)?,
+            charge(output.checked_sub(thinking)?, "output")?,
+            charge(thinking, "output")?,
+        ],
+    ))
 }
 
 fn price_values() -> &'static str {
@@ -99,12 +174,17 @@ pub(crate) fn ctes() -> &'static str {
     ),
     matched_prices AS (
       SELECT k.*,p.* EXCLUDE(alias,starts_us,ends_us,expires_us),
+        e.units AS request_units,e.tier AS request_tier,
+        CASE WHEN e.reconciled THEN 'reconciled' WHEN e.turn_id IS NOT NULL THEN 'unreconciled'
+          ELSE 'unavailable' END AS request_reconciliation,
         coalesce(cached_input_tokens,0)::HUGEINT AS cache_reads,
         coalesce(cache_write_tokens,0)::HUGEINT AS cache_writes,
         coalesce(reasoning_tokens,0)::HUGEINT AS thinking
       FROM price_keys k LEFT JOIN prices p
         ON k.price_key=p.alias AND k.price_time>=p.starts_us
           AND (p.ends_us IS NULL OR k.price_time<p.ends_us)
+      LEFT JOIN request_cost_evidence e ON k.id=e.turn_id AND k.payload_hash=e.payload_hash
+        AND e.price_version={version}
     ),
     billing_tokens AS (
       SELECT *,
@@ -118,27 +198,29 @@ pub(crate) fn ctes() -> &'static str {
         CASE WHEN kind<>'model_turn' THEN NULL
           WHEN is_local THEN 'local'
           WHEN price_key IS NULL THEN 'unknown_model'
+          WHEN request_units IS NOT NULL THEN 'priced'
           WHEN capture_source IS NOT DISTINCT FROM 'session_logs'
             OR usage_status IS DISTINCT FROM 'complete'
             OR input_tokens IS NULL OR output_tokens IS NULL
             OR least(uncached,cache_reads,cache_writes,visible_output,thinking)<0 THEN 'no_usage'
           WHEN short_input IS NULL OR (cache_writes>0 AND short_write IS NULL)
             OR (cache_reads>0 AND short_read IS NULL) THEN 'unpriced_model'
+          WHEN use_long THEN 'estimated_tier'
           ELSE 'priced' END AS cost_status
       FROM billing_tokens
     ),
     cost_components AS (
       SELECT *,
-        CASE cost_status WHEN 'local' THEN 0 WHEN 'priced' THEN
-          uncached * CASE WHEN use_long THEN long_input ELSE short_input END END AS units_input,
-        CASE cost_status WHEN 'local' THEN 0 WHEN 'priced' THEN
-          cache_reads * coalesce(CASE WHEN use_long THEN long_read ELSE short_read END,0) END AS units_cached_input,
-        CASE cost_status WHEN 'local' THEN 0 WHEN 'priced' THEN
-          cache_writes * coalesce(CASE WHEN use_long THEN long_write ELSE short_write END,0) END AS units_cache_write,
-        CASE cost_status WHEN 'local' THEN 0 WHEN 'priced' THEN
-          visible_output * CASE WHEN use_long THEN long_output ELSE short_output END END AS units_output,
-        CASE cost_status WHEN 'local' THEN 0 WHEN 'priced' THEN
-          thinking * CASE WHEN use_long THEN long_output ELSE short_output END END AS units_reasoning
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+          coalesce(request_units[1],uncached * CASE WHEN use_long THEN long_input ELSE short_input END) END AS units_input,
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+          coalesce(request_units[2],cache_reads * coalesce(CASE WHEN use_long THEN long_read ELSE short_read END,0)) END AS units_cached_input,
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+          coalesce(request_units[3],cache_writes * coalesce(CASE WHEN use_long THEN long_write ELSE short_write END,0)) END AS units_cache_write,
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+          coalesce(request_units[4],visible_output * CASE WHEN use_long THEN long_output ELSE short_output END) END AS units_output,
+        CASE WHEN cost_status='local' THEN 0 WHEN cost_status IN ('priced','estimated_tier') THEN
+          coalesce(request_units[5],thinking * CASE WHEN use_long THEN long_output ELSE short_output END) END AS units_reasoning
       FROM classified_costs
     ),
     costed AS (
@@ -146,6 +228,7 @@ pub(crate) fn ctes() -> &'static str {
       FROM cost_components
     )",
             values = price_values(),
+            version = literal(version()),
         )
     })
 }
@@ -178,9 +261,10 @@ pub(crate) fn turn_json() -> String {
     format!(
         "CASE WHEN kind='model_turn' THEN json_object({},'cost_status',cost_status,
           'price_version',{},'price_model',price_model,'price_effective_from',price_effective_from,
-          'price_tier',CASE cost_status WHEN 'priced' THEN CASE WHEN use_long THEN 'long' ELSE 'standard' END
+          'price_tier',CASE cost_status WHEN 'priced' THEN coalesce(request_tier,'standard') WHEN 'estimated_tier' THEN 'long'
             WHEN 'local' THEN 'local' END,
-          'price_tier_is_estimated',CASE WHEN cost_status='priced' THEN coalesce(use_long,false) END) END",
+          'price_tier_is_estimated',CASE WHEN cost_status IN ('priced','estimated_tier') THEN cost_status='estimated_tier' END,
+          'request_reconciliation',request_reconciliation,'request_pricing_used',request_units IS NOT NULL) END",
         cost_fields(false),
         literal(catalog()["version"].as_str().expect("catalog version"))
     )
@@ -190,6 +274,7 @@ pub(crate) fn totals_json() -> String {
     format!(
         "json_object({},'priced_turns',count(*) FILTER(WHERE cost_status='priced'),
           'local_turns',count(*) FILTER(WHERE cost_status='local'),
+          'estimated_tier_turns',count(*) FILTER(WHERE cost_status='estimated_tier'),
           'unpriced_turns',count(*) FILTER(WHERE cost_status NOT IN ('priced','local')),
           'price_version',{})",
         cost_fields(true),
@@ -199,7 +284,7 @@ pub(crate) fn totals_json() -> String {
 
 pub(crate) fn empty_totals() -> Value {
     let mut total = json!({"cost_usd":null,"priced_turns":0,"local_turns":0,
-        "unpriced_turns":0,"price_version":catalog()["version"]});
+        "unpriced_turns":0,"estimated_tier_turns":0,"price_version":catalog()["version"]});
     for part in CATEGORIES {
         total[format!("cost_{part}_usd")] = Value::Null;
     }
@@ -234,8 +319,10 @@ mod tests {
     fn effective_rates_aliases_and_token_accounting() {
         let db = duckdb::Connection::open_in_memory().unwrap();
         crate::time_sql::register(&db).unwrap();
+        db.execute_batch(include_str!("../../../migrations/010_request_cost.sql"))
+            .unwrap();
         let sql = format!(
-            "WITH cost_input(kind,model,resolved_model,occurred_at,input_tokens,cached_input_tokens,
+            "WITH fixture(kind,model,resolved_model,occurred_at,input_tokens,cached_input_tokens,
                cache_write_tokens,output_tokens,reasoning_tokens,usage_status,capture_source) AS (VALUES
               ('model_turn','gpt-6.1-sol',' GPT-6.2-SOL-High ','2026-11-20',100000,25000,5000,4000,1000,'complete','fixture'),
               ('model_turn','gpt-6.2-sol',NULL,'2026-11-16',100000,25000,5000,4000,1000,'complete','fixture'),
@@ -245,7 +332,8 @@ mod tests {
               ('model_turn','qwen3:8b',NULL,'2026-11-20',NULL,NULL,NULL,NULL,NULL,'unavailable','fixture'),
               ('model_turn','grok-4.7',NULL,'2026-11-20',NULL,NULL,NULL,NULL,NULL,'unavailable','fixture'),
               ('model_turn',NULL,NULL,'2026-11-20',40000,10000,0,500,0,'complete','fixture')
-            ), {} SELECT {}::VARCHAR FROM costed",
+            ), cost_input AS (SELECT *,'' AS id,'' AS payload_hash FROM fixture),
+            {} SELECT {}::VARCHAR FROM costed",
             ctes(),
             turn_json()
         );
@@ -272,6 +360,8 @@ mod tests {
         assert_eq!(by_amount(0.059)["price_effective_from"], "2026-09-28");
         assert_eq!(by_amount(0.057)["price_effective_from"], "2026-10-07");
         assert_eq!(by_amount(1.17)["price_tier"], "long");
+        assert_eq!(by_amount(1.17)["cost_status"], "estimated_tier");
+        assert_eq!(by_amount(1.17)["price_tier_is_estimated"], true);
         assert_eq!(by_amount(0.0)["cost_status"], "local");
         for status in ["unknown_model", "unpriced_model", "no_usage"] {
             assert!(

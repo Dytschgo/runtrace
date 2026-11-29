@@ -647,7 +647,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     let attempt_ordinal = attempt_ordinals.get(&source_id);
                     // The thread's model only joins the revision when it is used, so every other turn keeps its cache.
                     let revision = privacy::hash(&format!(
-                        "provider_turn2:{version}:{policy}:{rid}:{raw}:{}{}:{attempt_ordinal:?}",
+                        "provider_turn3:{version}:{policy}:{rid}:{raw}:{}{}:{attempt_ordinal:?}",
                         run.map(Value::to_string).unwrap_or_default(),
                         fallback
                             .map(|m| format!(":thread-model:{m}"))
@@ -691,6 +691,9 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                     data["completed_at"] = v["completedAt"].clone();
                     data["node_id"] = v["nodeId"].clone();
                     data["provider_thread_id"] = v["providerThreadId"].clone();
+                    if text(&v["nativeTurnRef"], "strength") == "strong" {
+                        data["native_turn_id"] = v["nativeTurnRef"]["nativeId"].clone();
+                    }
                     data["prompt_id"] = run
                         .map(|r| r["userMessageId"].clone())
                         .unwrap_or(Value::Null);
@@ -1105,7 +1108,11 @@ pub fn import_while(
         return Ok(json!({"deferred":true}));
     }
     if o.project.is_some() || o.thread_limit.is_some() {
-        return import_project(c, s, o);
+        let report = import_project(c, s, o)?;
+        if !o.dry_run && report["paused"] != true {
+            collect_request_usage(c, s);
+        }
+        return Ok(report);
     }
     if o.archive_batches && !o.dry_run {
         resume_instance_spills(c, s)?;
@@ -1232,6 +1239,7 @@ pub fn import_while(
     }
     let report = json!({"changed":changed,"changed_scope":"successful_projects_only","failed_project_committed_batches_not_in_total":!project_errors.is_empty(),"threads_discovered":threads,"projects_synced":synced,"projects_discovered":projects.len(),"partial_sync":!project_errors.is_empty(),"project_errors":project_errors,"unchanged_source_rows_skipped":cached,"skipped_incomplete_or_purged":skipped,"checkpoint":checkpoint,"duration_ms":start.elapsed().as_millis(),"dry_run":o.dry_run,"capture_quality":"partial"});
     if !o.dry_run {
+        collect_request_usage(c, s);
         s.set(&format!("collector_progress:{}",c.source.instance_id),&json!({"state":if project_errors.is_empty(){"synced"}else{"partial"},"projects_discovered":projects.len(),"projects_completed_this_pass":synced,"finished_at":now()}).to_string())?;
         s.set(
             &format!("import_report:{}", c.source.instance_id),
@@ -1239,6 +1247,15 @@ pub fn import_while(
         )?;
     }
     Ok(report)
+}
+
+fn collect_request_usage(c: &Config, s: &Store) {
+    if let Err(error) = crate::session_logs::collect_request_usage(c, s) {
+        tracing::warn!(
+            operation = "request_usage",
+            error_category = error_category(&error)
+        );
+    }
 }
 pub fn error_category(error: &anyhow::Error) -> &'static str {
     let message = error.to_string().to_lowercase();

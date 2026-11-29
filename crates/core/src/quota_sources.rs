@@ -108,14 +108,18 @@ fn iso_ms(text: &str) -> Option<i64> {
 }
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    files_with_extension(dir, "jsonl", out);
+}
+
+pub(crate) fn files_with_extension(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
-            files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "jsonl") {
+            files_with_extension(&p, extension, out);
+        } else if p.extension().is_some_and(|x| x == extension) {
             out.push(p);
         }
     }
