@@ -1,5 +1,6 @@
 pub mod analytics;
 pub mod archive;
+pub mod budget;
 pub mod cold;
 pub mod compression;
 pub mod config;

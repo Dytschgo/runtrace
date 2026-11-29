@@ -30,6 +30,48 @@ pub const TOOLS: &[(&str, &str)] = &[
 pub fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,"properties":{"include_content":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500},"offset":{"type":"integer","minimum":0,"maximum":1000000},"project":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string","enum":["openai","anthropic","xai","meta","google","qwen","other"]},"harness":{"type":"string","maxLength":64,"description":"Agent program that ran it, as T3 names it: codex, claudeAgent, grok…"},"instance":{"type":"string"},"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"q":{"type":"string","maxLength":500},"id":{"type":"string"}}})
 }
+const BUDGET_TOOLS: &[(&str, &str, &str)] = &[
+    (
+        "can_i_spend",
+        "can-i-spend",
+        "Check current quota and budgets, and reserve an allowed estimate. Requires a running Runtrace service.",
+    ),
+    (
+        "report_spend",
+        "report-spend",
+        "Replace a reservation with actual spend. Report all estimated units.",
+    ),
+    (
+        "release_spend",
+        "release",
+        "Release a reservation for work that never ran.",
+    ),
+];
+
+fn budget_schema(name: &str) -> Value {
+    let amount = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
+        "tokens":{"type":"integer","minimum":0,"maximum":1000000000000u64},
+        "usd":{"type":"number","minimum":0,"maximum":1000000000},
+        "quota_pct":{"type":"number","minimum":0,"maximum":100}
+    }});
+    let id = json!({"type":"string","format":"uuid"});
+    let text = json!({"type":"string","minLength":1,"maxLength":256});
+    match name {
+        "can_i_spend" => {
+            json!({"type":"object","additionalProperties":false,"required":["provider","estimate"],"properties":{
+                "provider":text,"estimate":amount,"model":text,"thread_id":text,"session_id":text,"purpose":text
+            }})
+        }
+        "report_spend" => {
+            json!({"type":"object","additionalProperties":false,"required":["reservation_id","actual"],"properties":{
+            "reservation_id":id,"actual":amount,"record_id":{"type":"string","pattern":"^[0-9a-f]{64}$"}
+            }})
+        }
+        _ => {
+            json!({"type":"object","additionalProperties":false,"required":["reservation_id"],"properties":{"reservation_id":id}})
+        }
+    }
+}
 const PROMPTS: &[&str] = &[
     "analyse-my-day",
     "analyse-my-week",
@@ -78,7 +120,7 @@ pub fn serve(s: Option<&Store>, base: &str) -> Result<()> {
             match dispatch(s, base, &r) {
                 Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
                 Err(_) =>
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid request. Only redacted read-only analytics is authorized."}}),
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid request. See the tool schema for valid arguments."}}),
             }
         );
         std::io::stdout().flush()?;
@@ -89,13 +131,21 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
     let p = &r["params"];
     Ok(match r["method"].as_str().unwrap_or("") {
         "initialize" => {
-            json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"t3-usage-intelligence","version":"0.1.0"},"instructions":"Read-only redacted analytics. Null means unavailable; full-content scope unsupported."})
+            json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"t3-usage-intelligence","version":"0.1.0"},"instructions":"Redacted analytics and spend reservations. Null means unavailable. Only proceed with a spend when allowed is true."})
         }
         "ping" => json!({}),
         "tools/list" => {
-            json!({"tools":TOOLS.iter().map(|(n,_)|json!({"name":n,"description":"Read-only redacted T3 usage. Missing telemetry is null. Up to 500 rows.","inputSchema":schema()})).collect::<Vec<_>>()})
+            let mut tools: Vec<_> = TOOLS.iter().map(|(n,_)|json!({"name":n,"description":"Read-only redacted T3 usage. Missing telemetry is null. Up to 500 rows.","inputSchema":schema()})).collect();
+            tools.extend(BUDGET_TOOLS.iter().map(|(name, _, description)| json!({"name":name,"description":description,"inputSchema":budget_schema(name)})));
+            json!({"tools":tools})
         }
         "tools/call" => {
+            if let Some((_, route, _)) = BUDGET_TOOLS
+                .iter()
+                .find(|(name, _, _)| Some(*name) == p["name"].as_str())
+            {
+                return Ok(call_budget(s, base, route, &p["arguments"]));
+            }
             let op = TOOLS
                 .iter()
                 .find(|(n, _)| Some(*n) == p["name"].as_str())
@@ -136,6 +186,29 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
         }
         _ => anyhow::bail!("Unsupported method"),
     })
+}
+fn call_budget(s: Option<&Store>, base: &str, route: &str, args: &Value) -> Value {
+    let response = if s.is_some() {
+        None
+    } else {
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        (|| {
+            let mut response = client
+                .post(format!("{base}/budget/{route}"))
+                .send_json(args)?;
+            let failed = !response.status().is_success();
+            Ok::<_, ureq::Error>((failed, response.body_mut().read_json::<Value>()?))
+        })()
+        .ok()
+    };
+    let (failed, value) = response.unwrap_or_else(|| (true, json!({
+        "allowed":false,"reason":"The configured Runtrace service is unavailable. Start it to manage spend reservations."
+    })));
+    json!({"content":[{"type":"text","text":value.to_string()}],"isError":failed})
 }
 fn query(s: Option<&Store>, base: &str, op: &str, f: &Filter) -> Result<Value> {
     if let Some(s) = s {

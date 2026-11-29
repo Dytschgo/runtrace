@@ -83,18 +83,24 @@ struct StoredReadings {
 
 impl History {
     /// The analytics read snapshot exposes the union of hot and archived rows.
-    pub(crate) fn load(store: &Store, now: DateTime<Utc>) -> Result<Self> {
+    pub(crate) fn load_for(
+        store: &Store,
+        now: DateTime<Utc>,
+        provider: Option<&str>,
+    ) -> Result<Self> {
         let mut query = store.conn.prepare(
             "SELECT provider, window_kind, runtrace_time_us(reset_at), window_minutes,
                     runtrace_time_us(sampled_at), used_percent
              FROM quota_samples
              WHERE runtrace_time_us(reset_at) >= ? AND runtrace_time_us(sampled_at) <= ?
-                   AND used_percent IS NOT NULL",
+                   AND used_percent IS NOT NULL AND (? IS NULL OR provider=?)",
         )?;
         let rows = query.query_map(
             duckdb::params![
                 now.timestamp_micros() - HISTORY_MS * 1000,
-                now.timestamp_micros()
+                now.timestamp_micros(),
+                provider,
+                provider,
             ],
             |row| {
                 Ok((
@@ -131,6 +137,7 @@ impl History {
         provider: &str,
         sampled_at: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
+        reported: &[(i64, f64)],
     ) -> Result<()> {
         let forecast = (|| {
             let kind = row["window"].as_str()?;
@@ -140,7 +147,8 @@ impl History {
             if !used.is_finite() || used < 0.0 || sampled > now {
                 return None;
             }
-            let projection = self.project(provider, kind, reset, now.timestamp_millis())?;
+            let mut projection = self.project(provider, kind, reset, now.timestamp_millis())?;
+            projection.exclude_reported_pace(reported);
             (!projection.prefix.is_empty() && projection.current >= used.min(100.0))
                 .then(|| projection.summary())
         })();
@@ -310,6 +318,23 @@ pub struct Forecast {
 }
 
 impl Projection<'_> {
+    fn exclude_reported_pace(&mut self, reported: &[(i64, f64)]) {
+        let (Some(first), Some(last)) = (self.prefix.first(), self.prefix.last()) else {
+            return;
+        };
+        let from = (self.now - HOUR_MS).max(first.at);
+        let base = self.prefix[self.prefix.partition_point(|reading| reading.at <= from) - 1];
+        // A completed local step already reflected in the meter should
+        // not also project future background work at the same pace.
+        let reflected: f64 = reported
+            .iter()
+            .filter(|(at, _)| base.at < *at && *at < last.at)
+            .map(|(_, quota)| quota)
+            .sum();
+        let reflected_rate = 0.4 * reflected / (self.now - from).max(30 * MINUTE_MS) as f64;
+        self.recent_rate = (self.recent_rate - reflected_rate).max(0.0);
+    }
+
     fn prior_increments(&self, horizon: i64) -> Vec<(f64, f64)> {
         let mut values: Vec<_> = self
             .prior
@@ -432,6 +457,20 @@ mod tests {
                 .map(|&(at, used)| Reading { at, used })
                 .collect(),
         );
+    }
+
+    #[test]
+    fn budget_forecast_excludes_only_reported_spend_between_observations() {
+        let mut history = History::default();
+        let now = 30 * MINUTE_MS;
+        let reset = now + HOUR_MS;
+        insert(&mut history, reset, &[(0, 20.0), (now, 40.0)]);
+        let mut forecast = history.project("neutral", "five_hour", reset, now).unwrap();
+        let before = forecast.used_at(reset);
+        forecast.exclude_reported_pace(&[(0, 10.0), (now / 2, 15.0), (now + 1, 10.0)]);
+        assert_eq!(before, 56.0);
+        assert_eq!(forecast.used_at(reset), 44.0);
+        assert_eq!(forecast.used_at(now), 40.0);
     }
 
     #[test]

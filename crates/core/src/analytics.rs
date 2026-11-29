@@ -410,16 +410,26 @@ fn window_coverage(s: &Store, rows: Vec<Value>) -> Result<Vec<Value>> {
 }
 
 fn current_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Value>> {
+    current_quota_for(s, clock, None, &[])
+}
+
+pub(crate) fn current_quota_for(
+    s: &Store,
+    clock: chrono::DateTime<chrono::Utc>,
+    provider: Option<&str>,
+    reported: &[(i64, f64)],
+) -> Result<Vec<Value>> {
     let now = clock.timestamp_micros();
-    let mut rows = s.rows(&format!("SELECT json_object('provider',provider,'window',window_kind,'used_percentage',used_percent,'remaining_percentage',CASE WHEN runtrace_time_us(reset_at)>{now} THEN 100-used_percent END,'reset_at',reset_at,'reset_passed',runtrace_time_us(reset_at)<={now},'window_minutes',window_minutes,'sampled_at',sampled_at,'plan',plan,'source',source,'capture_quality','partial')::VARCHAR FROM (SELECT *,row_number() OVER (PARTITION BY provider,window_kind ORDER BY sampled_at DESC) rn FROM quota_samples) WHERE rn=1 ORDER BY provider,window_kind"),&[])?;
+    let mut rows = s.rows(&format!("SELECT json_object('provider',provider,'window',window_kind,'used_percentage',used_percent,'remaining_percentage',CASE WHEN runtrace_time_us(reset_at)>{now} THEN 100-used_percent END,'reset_at',reset_at,'reset_passed',runtrace_time_us(reset_at)<={now},'window_minutes',window_minutes,'sampled_at',sampled_at,'plan',plan,'source',source,'capture_quality','partial')::VARCHAR FROM (SELECT *,row_number() OVER (PARTITION BY provider,window_kind ORDER BY sampled_at DESC) rn FROM quota_samples WHERE (? IS NULL OR provider=?)) WHERE rn=1 ORDER BY provider,window_kind"),&[&provider,&provider])?;
     if !rows.is_empty() {
-        let history = crate::quota_forecast::History::load(s, clock)?;
+        let reported = if rows.len() == 1 { reported } else { &[] };
+        let history = crate::quota_forecast::History::load_for(s, clock, provider)?;
         for row in &mut rows {
             let provider = row["provider"].as_str().unwrap_or_default().to_string();
             let sampled = row["sampled_at"]
                 .as_str()
                 .and_then(crate::storage::parse_time);
-            history.enrich(row, &provider, sampled, clock)?;
+            history.enrich(row, &provider, sampled, clock, reported)?;
         }
     }
     Ok(rows)
@@ -427,6 +437,15 @@ fn current_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<
 
 /// The live snapshot the collector keeps, one row per harness, each carrying when it was read.
 fn live_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Value>> {
+    live_quota_for(s, clock, None, &[])
+}
+
+pub(crate) fn live_quota_for(
+    s: &Store,
+    clock: chrono::DateTime<chrono::Utc>,
+    provider: Option<&str>,
+    reported: &[(i64, f64)],
+) -> Result<Vec<Value>> {
     let Some(v) = s
         .setting(crate::quota_sources::LIVE)
         .and_then(|v| serde_json::from_str::<Value>(&v).ok())
@@ -434,8 +453,11 @@ fn live_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Val
         return Ok(vec![]);
     };
     let mut rows = v["harnesses"].as_array().cloned().unwrap_or_default();
+    if let Some(provider) = provider {
+        rows.retain(|row| row["quota_key"].as_str() == Some(provider));
+    }
     if !rows.is_empty() {
-        let history = crate::quota_forecast::History::load(s, clock)?;
+        let history = crate::quota_forecast::History::load_for(s, clock, provider)?;
         for harness in &mut rows {
             harness["read_at"] = v["read_at"].clone();
             let provider = harness["quota_key"]
@@ -445,8 +467,16 @@ fn live_quota(s: &Store, clock: chrono::DateTime<chrono::Utc>) -> Result<Vec<Val
             let sampled = harness["checked_at"]
                 .as_str()
                 .and_then(crate::storage::parse_time);
+            let reported = if harness["windows"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 1)
+            {
+                reported
+            } else {
+                &[]
+            };
             for row in harness["windows"].as_array_mut().into_iter().flatten() {
-                history.enrich(row, &provider, sampled, clock)?;
+                history.enrich(row, &provider, sampled, clock, reported)?;
             }
         }
     }

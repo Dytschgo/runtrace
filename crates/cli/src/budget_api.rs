@@ -1,0 +1,186 @@
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use t3ui_core::{
+    budget::{Budget, Check, Finish, Policy},
+    config::Config,
+    storage::Store,
+};
+use tokio::sync::{mpsc, oneshot};
+
+type Ledger = Arc<Mutex<Budget>>;
+type Reply = (StatusCode, Json<Value>);
+
+#[derive(Clone)]
+struct Shared {
+    ledger: Ledger,
+    checks: mpsc::Sender<(Check, oneshot::Sender<Value>)>,
+}
+
+pub fn routes(store: Store, config: &Config) -> anyhow::Result<Router> {
+    let budget = Budget::new(
+        store,
+        config.budget.clone(),
+        config.source.instance_id.clone(),
+    )?;
+    let ledger = Arc::new(Mutex::new(budget));
+    let (checks, receiver) = mpsc::channel(128);
+    tokio::spawn(admissions(ledger.clone(), receiver));
+    Ok(Router::new()
+        .route("/api/v1/budget", get(policy).put(set_policy))
+        .route("/api/v1/budget/can-i-spend", post(check))
+        .route("/api/v1/budget/report-spend", post(report))
+        .route("/api/v1/budget/release", post(release))
+        .with_state(Shared { ledger, checks }))
+}
+
+async fn policy(State(state): State<Shared>) -> Reply {
+    run(state.ledger, |budget| {
+        Ok(serde_json::to_value(budget.policy()?)?)
+    })
+    .await
+}
+
+async fn set_policy(State(state): State<Shared>, Json(policy): Json<Policy>) -> Reply {
+    if let Err(error) = policy.validate() {
+        return invalid(error);
+    }
+    run(state.ledger, |budget| {
+        Ok(serde_json::to_value(budget.set_policy(policy)?)?)
+    })
+    .await
+}
+
+async fn check(State(state): State<Shared>, Json(request): Json<Check>) -> Reply {
+    if let Err(error) = request.validate() {
+        return invalid(error);
+    }
+    let (respond, result) = oneshot::channel();
+    if state.checks.try_send((request, respond)).is_err() {
+        return unavailable();
+    }
+    match result.await {
+        Ok(value) => (StatusCode::OK, Json(value)),
+        Err(_) => unavailable(),
+    }
+}
+
+async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<(Check, oneshot::Sender<Value>)>) {
+    while let Some(first) = pending.recv().await {
+        let mut batch = vec![first];
+        // Let simultaneous callers share a durable commit on the writer.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        while batch.len() < 32 {
+            let Ok(next) = pending.try_recv() else { break };
+            batch.push(next);
+        }
+        let (checks, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let ledger = ledger.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            ledger
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?
+                .check_batch(checks)
+        })
+        .await;
+        match result {
+            Ok(Ok(decisions)) => {
+                for (reply, decision) in replies.into_iter().zip(decisions) {
+                    let _ = reply.send(decision);
+                }
+            }
+            Ok(Err(error)) => tracing::warn!(operation = "budget_check", error = %error),
+            Err(error) => tracing::warn!(operation = "budget_check", error = %error),
+        }
+    }
+}
+
+async fn report(State(state): State<Shared>, Json(request): Json<Finish>) -> Reply {
+    if request.actual.is_none() {
+        return invalid("Supply actual spend amounts");
+    }
+    finish(state.ledger, request).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    reservation_id: String,
+}
+
+async fn release(State(state): State<Shared>, Json(request): Json<Release>) -> Reply {
+    finish(
+        state.ledger,
+        Finish {
+            reservation_id: request.reservation_id,
+            actual: None,
+            record_id: None,
+        },
+    )
+    .await
+}
+
+async fn finish(state: Ledger, request: Finish) -> Reply {
+    if let Err(error) = request.validate() {
+        return invalid(error);
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?
+            .finish(request)
+    })
+    .await;
+    match result {
+        Ok(Ok(Some(value))) => (StatusCode::OK, Json(value)),
+        Ok(Ok(None)) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error":{"code":"reservation_not_found"}})),
+        ),
+        Ok(Err(error)) if error.is::<t3ui_core::budget::InvalidSettlement>() => invalid(error),
+        _ => unavailable(),
+    }
+}
+
+fn invalid(error: impl std::fmt::Display) -> Reply {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error":{"code":"invalid_budget_request","message":error.to_string()}})),
+    )
+}
+
+fn unavailable() -> Reply {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(
+            json!({"allowed":false,"reason":"Budget data is unavailable.","error":{"code":"budget_unavailable"}}),
+        ),
+    )
+}
+
+async fn run(
+    state: Ledger,
+    f: impl FnOnce(&mut Budget) -> anyhow::Result<Value> + Send + 'static,
+) -> Reply {
+    let result = tokio::task::spawn_blocking(move || {
+        let mut budget = state
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?;
+        f(&mut budget)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => (StatusCode::OK, Json(value)),
+        Ok(Err(error)) => {
+            tracing::warn!(operation = "budget", error = %error);
+            unavailable()
+        }
+        _ => unavailable(),
+    }
+}

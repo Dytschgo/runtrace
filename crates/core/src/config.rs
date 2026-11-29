@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub quota: Quota,
     #[serde(default)]
+    pub budget: crate::budget::Policy,
+    #[serde(default)]
     pub sync: Sync,
 }
 /// Several computers in one dashboard. A computer that shares lets one other Runtrace (the hub) read its history over the
@@ -302,6 +304,7 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("Cannot read settings at {}: {e}", path.display()))?;
         let mut c: Self = toml::from_str(&text)
             .map_err(|e| anyhow::anyhow!("Settings at {} are not valid: {e}", path.display()))?;
+        c.budget.validate()?;
         // A temporary restore database must still obey this installation's purges.
         if c.storage.purge_ledger_path.is_none() {
             c.storage.purge_ledger_path = std::path::Path::new(&c.storage.duckdb_path)
