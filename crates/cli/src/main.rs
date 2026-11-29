@@ -840,7 +840,10 @@ async fn api(
         );
     }
     let parts: Vec<_> = path.split('/').collect();
-    let name = if parts.len() >= 2
+    let name = if let ["threads", id, "cost"] = parts.as_slice() {
+        f.id = Some((*id).into());
+        "cost/thread"
+    } else if parts.len() >= 2
         && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
     {
         f.id = Some(parts[1].into());

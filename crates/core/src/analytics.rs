@@ -1,4 +1,4 @@
-use crate::storage::Store;
+use crate::{cost, storage::Store};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -106,6 +106,15 @@ fn harness_match() -> String {
 
 pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     f.validate()?;
+    if name == "cost/prices" {
+        return Ok(cost::catalog().clone());
+    }
+    if name == "cost/thread" {
+        ensure!(
+            f.id.as_deref().is_some_and(|id| !id.is_empty()),
+            "Thread id is required"
+        );
+    }
     let _snapshot = crate::cold::read_snapshot(s)?;
     let filter = format!(
         "(? IS NULL OR project_id=?) AND (? IS NULL OR instance_id=?) AND (? IS NULL OR runtrace_time_us(occurred_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(occurred_at)<=runtrace_time_us(?)) AND (? IS NULL OR model=?) AND (? IS NULL OR ({})=?) AND (? IS NULL OR {}) AND (? IS NULL OR EXISTS (SELECT 1 FROM records status_run WHERE status_run.kind='run' AND status_run.instance_id=records.instance_id AND status_run.status=? AND CASE records.kind WHEN 'run' THEN status_run.id=records.id WHEN 'thread' THEN status_run.thread_id=records.source_id WHEN 'project' THEN status_run.project_id=records.source_id WHEN 'instance' THEN true ELSE nullif(records.run_id,'')=status_run.source_id END))",
@@ -135,14 +144,16 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     ];
     // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
     let now = crate::storage::now_sql();
-    let rows=match name{
+    let mut rows=match name{
  // Session-log hours are not provider turns, so they are never counted as records here.
  "overview"=>s.rows(&format!("SELECT json_object('kind',kind,'count',count(*))::VARCHAR FROM records WHERE {filter} AND NOT (kind='model_turn' AND capture_source IS NOT DISTINCT FROM 'session_logs') GROUP BY kind ORDER BY kind"),&args)?,
  "usage/efficiency"=>efficiency(s,filter,&args)?,
  // Session-log hours add their tokens but are never provider turns, so turn counts, coverage and latency leave them out.
  // Threads and sub-agents per model come in the same pass, so the Models page needs no query per model. A model is listed only when it ran.
  "models"=>s.rows(&format!("SELECT json_object('model',model,'calls',NULL,'observed_runs',count(*) FILTER(WHERE kind='run'),'observed_provider_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'session_log_blocks',count(*) FILTER(WHERE kind='model_turn' AND capture_source='session_logs'),'input_tokens',sum(CASE WHEN kind='model_turn' THEN input_tokens END),'cached_input_tokens',sum(CASE WHEN kind='model_turn' THEN cached_input_tokens END),'cache_write_tokens',sum(CASE WHEN kind='model_turn' THEN cache_write_tokens END),'cache_write_observed_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND cache_write_tokens IS NOT NULL),'output_tokens',sum(CASE WHEN kind='model_turn' THEN output_tokens END),'reasoning_tokens',sum(CASE WHEN kind='model_turn' THEN reasoning_tokens END),'total_tokens',sum(CASE WHEN kind='model_turn' THEN total_tokens END),'complete_usage_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND usage_status='complete'),'turns_with_usage',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND (input_tokens IS NOT NULL OR cached_input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR reasoning_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL)),'median_latency_ms',median(duration_ms) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'p95_latency_ms',quantile_cont(duration_ms,0.95) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'observed_threads',count(*) FILTER(WHERE kind='thread'),'observed_agents',count(*) FILTER(WHERE kind='agent'),'capture_quality','partial')::VARCHAR FROM records WHERE kind IN ('run','model_turn','thread','agent') AND {filter} GROUP BY model HAVING count(*) FILTER(WHERE kind IN ('run','model_turn'))>0 ORDER BY count(*) FILTER(WHERE kind='run') DESC,model ASC NULLS LAST LIMIT 500"),&args)?,
- "activity/hourly"=>s.rows(&format!("SELECT json_object('hour',substr(occurred_at,1,13)||':00:00Z','prompts',count(*))::VARCHAR FROM records WHERE kind='prompt' AND {filter} GROUP BY substr(occurred_at,1,13) ORDER BY substr(occurred_at,1,13) LIMIT 500"),&args)?,
+ "activity/hourly"=>s.rows(&format!("SELECT json_object('hour',substr(occurred_at,1,13)||':00:00Z','prompts',count(*) FILTER(WHERE kind='prompt'))::VARCHAR FROM records WHERE (kind='prompt' OR (kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs')) AND {filter} GROUP BY substr(occurred_at,1,13) ORDER BY substr(occurred_at,1,13) LIMIT 500"),&args)?,
+ "cost/coverage"=>s.rows(&format!("WITH cost_input AS (SELECT * FROM records WHERE kind='model_turn' AND {filter}), {} SELECT json_object('cost_status',cost_status,'count',count(*))::VARCHAR FROM costed GROUP BY cost_status ORDER BY cost_status",cost::ctes()),&args)?,
+ "cost/thread"=>return thread_cost(s, f, filter, &args),
  "usage/projects"|"usage/machines"=>{let dimension=if name=="usage/projects"{"project_id"}else{"instance_id"};s.rows(&format!("SELECT json_object('dimension','{dimension}','identity',{dimension},'observed_threads',count(*) FILTER(WHERE kind='thread'),'observed_prompts',count(*) FILTER(WHERE kind='prompt'),'observed_answers',count(*) FILTER(WHERE kind='answer'),'observed_runs',count(*) FILTER(WHERE kind='run'),'observed_provider_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'reported_turns',count(total_tokens) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'observed_tool_calls',count(*) FILTER(WHERE kind='tool'),'observed_agents',count(*) FILTER(WHERE kind='agent'),'input_tokens',sum(CASE WHEN kind='model_turn' THEN input_tokens END),'output_tokens',sum(CASE WHEN kind='model_turn' THEN output_tokens END),'total_tokens',sum(CASE WHEN kind='model_turn' THEN total_tokens END),'capture_quality','partial')::VARCHAR FROM records WHERE {filter} AND {dimension}<>'' GROUP BY {dimension} ORDER BY count(*) FILTER(WHERE kind='prompt') DESC,{dimension} ASC LIMIT 500"),&args)?},
  "usage/tools"=>s.rows(&format!("SELECT json_object('name',coalesce(tool_name,'Tool not recorded'),'category',CASE WHEN count(DISTINCT tool_category)>1 THEN 'mixed' ELSE coalesce(min(tool_category),'unknown') END,'calls',count(*),'failed',count(*) FILTER(WHERE status='failed'),'statusKnown',count(status),'p50',median(duration_ms),'p95',quantile_cont(duration_ms,0.95),'max',max(duration_ms),'timed',count(duration_ms),'chars',coalesce(sum(redacted_characters),0),'capture_quality','partial')::VARCHAR FROM records WHERE kind='tool' AND {filter} GROUP BY tool_name ORDER BY count(*) DESC,tool_name LIMIT 500"),&args)?,
  // One row summarising every tool call in the window, so headline rates never come from a sample.
@@ -162,7 +173,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  let reports=s.rows("SELECT value FROM settings WHERE key LIKE 'import_report:%'",&[])?;
  let progress=s.rows("SELECT value FROM settings WHERE key LIKE 'collector_progress:%'",&[])?;
  let orphans:i64=s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM records WHERE {filter}) r LEFT JOIN records t ON t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id WHERE r.thread_id<>'' AND r.kind<>'thread' AND t.id IS NULL"),args.as_slice(),|r|r.get(0))?;
- let mut report=json!({"data":data,"capture_quality":"partial","checkpoints":checkpoints,"project_checkpoints":project_checkpoints,"import_reports":reports,"sync_progress":progress,"missing_thread_relationships":orphans,"unavailable_fields":["resolved_model","first_token_at","cost","historical_quota"],"partial_fields":["legacy_messages_without_terminal_runs","historical_tools","provider_turn_tokens","native_subagent_tokens"],"quota_status":"unsupported_adapter","null_semantics":"null means unavailable, never zero"});
+ let mut report=json!({"data":data,"capture_quality":"partial","checkpoints":checkpoints,"project_checkpoints":project_checkpoints,"import_reports":reports,"sync_progress":progress,"missing_thread_relationships":orphans,"unavailable_fields":["first_token_at","historical_quota"],"partial_fields":["legacy_messages_without_terminal_runs","historical_tools","provider_turn_tokens","native_subagent_tokens","resolved_model","cost"],"quota_status":"unsupported_adapter","null_semantics":"null means unavailable, never zero"});
  if f.instance.is_some() || f.status.is_some() {
    report["scope_reason"]=json!("Record coverage follows the selected machine and run status. Collector checkpoints and import reports remain installation-wide across all machines and run statuses.");
    report["collection_scope"]=json!("installation");
@@ -196,7 +207,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let offset=f.offset.unwrap_or(0);
     let full=f.include_content.unwrap_or(name=="timeline");
     let pattern=f.q.as_ref().map(|q|format!("%{q}%"));
-    let mut a=args;
+    let mut a=args.clone();
     a.extend([&kind as &dyn duckdb::ToSql,&kind,&f.id,&f.id,&f.id,&pattern,&pattern,&limit,&offset]);
     let projection=if full {
       "data".to_string()
@@ -204,10 +215,12 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
       // The stored list view, so a page never reads the full documents. Opening the database fills it for every row, and each write stores it.
       "CASE WHEN kind='model_turn' THEN json_merge_patch(preview_doc::JSON,json_object('total_tokens',CASE WHEN usage_status='complete' THEN total_tokens ELSE NULL END)) ELSE preview_doc::JSON END".to_string()
     };
+    let with_turn_cost=kind=="model_turn" || kind.is_empty();
+    let cost_projection=if with_turn_cost {format!(",'_cost',{}",cost::turn_json())} else {String::new()};
     // A lean turn carries what a chart and a list need: the token columns, the model, the provider worked out here, and how long it ran.
-    let lean=format!("json_object('id',id,'source_id',source_id,'kind',kind,'instance_id',instance_id,'project_id',project_id,'thread_id',thread_id,'run_id',run_id,'occurred_at',occurred_at,'capture_quality',capture_quality,'data',json_object('provider',{DRIVER},'model',nullif(model,''),'resolved_model',resolved_model,'status',status,'usage_status',usage_status,'usage_scope',usage_scope,'usage_source',usage_source,'has_subagents',has_subagents,'duration_ms',elapsed_ms,'input_tokens',input_tokens,'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'output_tokens',output_tokens,'reasoning_tokens',reasoning_tokens,'total_tokens',CASE WHEN usage_status='complete' THEN total_tokens END))::VARCHAR");
+    let lean=format!("json_object('id',id,'source_id',source_id,'kind',kind,'instance_id',instance_id,'project_id',project_id,'thread_id',thread_id,'run_id',run_id,'occurred_at',occurred_at,'capture_quality',capture_quality{cost_projection},'data',json_object('provider',{DRIVER},'model',nullif(model,''),'resolved_model',resolved_model,'status',status,'usage_status',usage_status,'usage_scope',usage_scope,'usage_source',usage_source,'has_subagents',has_subagents,'duration_ms',elapsed_ms,'input_tokens',input_tokens,'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'output_tokens',output_tokens,'reasoning_tokens',reasoning_tokens,'total_tokens',CASE WHEN usage_status='complete' THEN total_tokens END))::VARCHAR");
     let metadata="'id',id,'source_id',source_id,'kind',kind,'instance_id',instance_id,'project_id',project_id,'thread_id',thread_id,'run_id',run_id,'occurred_at',occurred_at,'source_updated_at',source_updated_at,'capture_quality',capture_quality,'capture_source',capture_source,'source_version',source_version,'captured_at',captured_at,'payload_hash',payload_hash";
-    let full_fields=if full {format!("json_object({metadata})::VARCHAR,data::VARCHAR,total_tokens,usage_status")} else {format!("json_object({metadata},'data',{projection})::VARCHAR")};
+    let full_fields=if full {format!("json_object({metadata}{cost_projection})::VARCHAR,data::VARCHAR,total_tokens,usage_status")} else {format!("json_object({metadata}{cost_projection},'data',{projection})::VARCHAR")};
     let lean_turn=kind=="model_turn" && f.shape.as_deref()==Some("lean");
     let fields=if lean_turn {lean} else {full_fields};
     let read=|sql:&str,args:&[&dyn duckdb::ToSql]| if full && !lean_turn {full_record_rows(s,sql,args)} else {s.rows(sql,args)};
@@ -225,11 +238,23 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
       }
     } else if name=="tool-calls" {
       read(&format!("WITH selected_page AS MATERIALIZED (SELECT id FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) SELECT {fields} FROM records JOIN selected_page USING(id) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
+    } else if with_turn_cost {
+      read(&format!("WITH cost_input AS (SELECT * FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?), {} SELECT {fields} FROM costed ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id",cost::ctes()),&a)?
     } else {
       read(&format!("SELECT {fields} FROM (SELECT * FROM records WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
     }
  },
  _=>anyhow::bail!("Unknown analytics operation")};
+    for row in &mut rows {
+        if let Some(Value::Object(cost)) = row.as_object_mut().and_then(|row| row.remove("_cost"))
+            && let Some(data) = row["data"].as_object_mut()
+        {
+            data.extend(cost);
+        }
+    }
+    if !rows.is_empty() {
+        add_cost_totals(s, name, filter, &args, &mut rows)?;
+    }
     let mut result = json!({"data":rows,"limit":f.limit.unwrap_or(100),"offset":f.offset.unwrap_or(0),"timezone":"UTC","capture_quality":"partial","null_semantics":"null means unavailable, never zero"});
     if name.starts_with("quota/") && (f.instance.is_some() || f.status.is_some()) {
         result["scope"] = json!("installation");
@@ -238,6 +263,104 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         );
     }
     Ok(result)
+}
+
+fn add_cost_totals(
+    s: &Store,
+    name: &str,
+    filter: &str,
+    args: &[&dyn duckdb::ToSql],
+    rows: &mut [Value],
+) -> Result<()> {
+    let (key_sql, fields) = match name {
+        "overview" => ("json_array(kind)", &["kind"][..]),
+        "models" => ("json_array(model)", &["model"][..]),
+        "activity/hourly" => (
+            "json_array(substr(occurred_at,1,13)||':00:00Z')",
+            &["hour"][..],
+        ),
+        "usage/projects" => ("json_array(project_id)", &["identity"][..]),
+        "usage/machines" => ("json_array(instance_id)", &["identity"][..]),
+        "projects" => (
+            "json_array(instance_id,project_id)",
+            &["instance_id", "source_id"][..],
+        ),
+        "threads" => (
+            "json_array(instance_id,thread_id)",
+            &["instance_id", "source_id"][..],
+        ),
+        _ => return Ok(()),
+    };
+    let keys: Vec<_> = rows
+        .iter()
+        .map(|row| fields.iter().map(|k| &row[*k]).collect::<Vec<_>>())
+        .collect();
+    let keys = serde_json::to_string(&keys)?;
+    let mut params = args.to_vec();
+    params.push(&keys);
+    let totals = s.rows(
+        &format!(
+            "WITH cost_input AS (
+           SELECT *, {key_sql}::VARCHAR AS cost_group FROM records
+           WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND {filter}
+             AND {key_sql}::VARCHAR IN (SELECT unnest(json_extract(?,'$[*]'))::VARCHAR)
+         ), {}
+         SELECT json_object('key',cost_group,'total',{})::VARCHAR FROM costed GROUP BY cost_group",
+            cost::ctes(),
+            cost::totals_json()
+        ),
+        &params,
+    )?;
+    let mut by_key: std::collections::HashMap<_, _> = totals
+        .into_iter()
+        .filter_map(|mut row| Some((row["key"].as_str()?.to_owned(), row["total"].take())))
+        .collect();
+    for row in rows {
+        let key = serde_json::to_string(&fields.iter().map(|k| &row[*k]).collect::<Vec<_>>())?;
+        let target = if matches!(name, "threads" | "projects") {
+            &mut row["data"]
+        } else {
+            row
+        };
+        if let Some(target) = target.as_object_mut() {
+            let total = by_key.remove(&key).unwrap_or_else(cost::empty_totals);
+            target.extend(total.as_object().expect("cost totals object").clone());
+        }
+    }
+    Ok(())
+}
+
+fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Value> {
+    let mut args = args.to_vec();
+    args.push(&f.id);
+    let scope = format!("WITH cost_input AS (SELECT * FROM records WHERE {filter} AND thread_id=?
+        AND kind IN ('model_turn','run','tool') AND capture_source IS DISTINCT FROM 'session_logs'), {}", cost::ctes());
+    let summary = s.rows(
+        &format!(
+            "{scope} SELECT {}::VARCHAR FROM costed WHERE kind='model_turn'",
+            cost::totals_json()
+        ),
+        &args,
+    )?;
+    let limit = f.limit.unwrap_or(100);
+    let offset = f.offset.unwrap_or(0);
+    args.extend([&limit as &dyn duckdb::ToSql, &offset]);
+    let rows = s.rows(&format!("{scope}
+      SELECT json_object(
+        'kind',kind,'id',source_id,'instance_id',instance_id,'run_id',nullif(run_id,''),
+        'occurred_at',occurred_at,'status',status,'model',coalesce(nullif(resolved_model,''),model),
+        'provider_turn_id',CASE WHEN kind='model_turn' THEN source_id ELSE json_extract_string(preview_doc,'$.provider_turn_id') END,
+        'attempt_ordinal',json_extract(preview_doc,'$.attempt_ordinal'),
+        'tool_name',tool_name,'attempts',json_extract(preview_doc,'$.attempts'),
+        'cost_usd',CASE WHEN kind='model_turn' THEN units_total * 0.0000000001::DECIMAL(11,10) END,
+        'turn_cost',{}
+      )::VARCHAR FROM costed ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?",
+        cost::turn_json()), &args)?;
+    Ok(
+        json!({"data":rows,"summary":summary.into_iter().next(),"limit":limit,"offset":offset,
+        "currency":"USD","capture_quality":"partial","tool_cost_status":"unavailable",
+        "null_semantics":"null means unavailable, never zero"}),
+    )
 }
 
 /// Ratios of captured work, with separate denominators for supported coverage.
