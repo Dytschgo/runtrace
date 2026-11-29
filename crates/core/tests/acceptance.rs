@@ -3884,6 +3884,23 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
         assert_eq!(api_digest(&service, route), expected, "collector {route}");
         assert_eq!(api_digest(&cli, route), expected, "offline {route}");
     }
+    write_message("snapshot-cli-catch-up");
+    let follow_up = importer::import_frozen(&c, &mut cli, &options).unwrap();
+    assert_eq!(follow_up["partial_sync"], false, "{follow_up}");
+    assert_eq!(follow_up["changed"], 1, "{follow_up}");
+    for table in ["records", "analytics_records"] {
+        assert_eq!(
+            row_count(
+                &cli,
+                &format!("SELECT count(*) FROM {table} WHERE source_id='snapshot-cli-catch-up'")
+            ),
+            1
+        );
+    }
+    assert_eq!(
+        importer::import_frozen(&c, &mut cli, &options).unwrap()["changed"],
+        0
+    );
 }
 
 #[test]

@@ -66,16 +66,16 @@ fn pending_spill_prefix(c: &Config) -> String {
 }
 /// Full offline recovery includes queues whose projects were deleted or whose
 /// original import selected threads without an explicit project.
-fn resume_instance_spills(c: &Config, s: &Store) -> Result<()> {
+fn resume_instance_spills(c: &Config, s: &Store) -> Result<bool> {
     let keys: Vec<String> = s
         .conn
         .prepare("SELECT key FROM settings WHERE starts_with(key,?) ORDER BY key")?
         .query_map([pending_spill_prefix(c)], |r| r.get(0))?
         .collect::<duckdb::Result<_>>()?;
-    for key in keys {
-        resume_pending_spill(c, s, &key)?;
+    for key in &keys {
+        resume_pending_spill(c, s, key)?;
     }
-    Ok(())
+    Ok(!keys.is_empty())
 }
 /// Hot commits and their pending publication intent are atomic. Publication and
 /// acknowledgement are idempotent, including a restart between those two steps.
@@ -93,7 +93,7 @@ fn resume_pending_spill(c: &Config, s: &Store, key: &str) -> Result<()> {
         ids.len() <= 1000,
         "Pending cold batch exceeds its row bound"
     );
-    crate::cold::spill_committed(c, s, &ids)?;
+    crate::cold::spill_committed(c, s, &ids).context("Publish the committed import batch")?;
     s.conn.execute("DELETE FROM settings WHERE key=?", [key])?;
     Ok(())
 }
@@ -175,7 +175,8 @@ impl ImportBatch {
         })();
         let changed = match result {
             Ok(changed) => {
-                s.commit_record_batch()?;
+                s.commit_record_batch()
+                    .context("Commit imported records and analytics")?;
                 changed
             }
             Err(error) => {
@@ -413,6 +414,13 @@ struct InitialImport {
 }
 
 impl InitialImport {
+    fn empty(s: &Store) -> Result<bool> {
+        Ok(s.conn.query_row(
+            "SELECT NOT (EXISTS(FROM records) OR EXISTS(FROM events) OR EXISTS(FROM cold_record_keys) OR EXISTS(FROM cold_event_keys) OR EXISTS(FROM source_revisions))",
+            [], |row| row.get(0),
+        )?)
+    }
+
     fn progress_key(c: &Config, o: &Options) -> Result<String> {
         Ok(format!(
             "cold:initial:{}",
@@ -429,10 +437,7 @@ impl InitialImport {
         if o.dry_run || o.since.is_some() || (!o.archive_batches && !collector) {
             return Ok(None);
         }
-        let empty = s.conn.query_row(
-            "SELECT NOT (EXISTS(FROM records) OR EXISTS(FROM events) OR EXISTS(FROM cold_record_keys) OR EXISTS(FROM cold_event_keys) OR EXISTS(FROM source_revisions))",
-            [], |row| row.get::<_, bool>(0),
-        )?;
+        let empty = Self::empty(s)?;
         let progress_key = Self::progress_key(c, o)?;
         if !empty && s.setting(&progress_key).is_none() {
             return Ok(None);
@@ -589,7 +594,11 @@ impl ProjectState {
                 &format!("SELECT source_updated_at FROM {index} WHERE instance_id=? AND (? IS NULL OR project_id=?) AND kind<>'instance' ORDER BY runtrace_time_us(source_updated_at) DESC NULLS LAST LIMIT 1"),
                 duckdb::params![c.source.instance_id, project, project], |r| r.get::<_,String>(0),
             ).unwrap_or_default();
-            (checkpoint, s.revisions(&c.source.instance_id, project)?)
+            (
+                checkpoint,
+                s.revisions(&c.source.instance_id, project)
+                    .context("Load project source revisions")?,
+            )
         };
         let overrides = s
             .conn
@@ -1836,11 +1845,29 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         report["duration_ms"] = json!(started.elapsed().as_millis());
         return Ok(report);
     }
-    let report = import_while(c, s, o, || true)?;
+    let progress = InitialImport::progress_key(c, o)?;
+    let mut options = o.clone();
+    // The normal catch-up path leaves new rows hot for scheduled retention.
+    // Replaying an older offline batch still completes its durable publication.
+    if !o.dry_run
+        && o.archive_batches
+        && o.project.is_none()
+        && o.since.is_none()
+        && o.thread_limit.is_none()
+        && o.immutable_source_readers.is_none()
+        && s.analytics_ready()
+        && s.setting(&progress).is_none()
+        && !InitialImport::empty(s)?
+    {
+        if resume_instance_spills(c, s)? {
+            s.reopen_import_writer(c)?;
+        }
+        options.archive_batches = false;
+    }
+    let report = import_while(c, s, &options, || true)?;
     if !completed(&report) {
         return Ok(report);
     }
-    let progress = InitialImport::progress_key(c, o)?;
     let pending = s.setting(&progress).is_some();
     let deferred = s.frozen_indexes_deferred();
     let indexes_started = Instant::now();
@@ -2073,7 +2100,7 @@ fn import_with_admission(
                         tracing::debug!(
                             target: "runtrace_import_profile",
                             operation = "import_memory_failure",
-                            statement = %error,
+                            statement = %format!("{error:#}"),
                         );
                     }
                     let failures = retry
