@@ -271,7 +271,7 @@ fn usd(value: &str) -> String {
     format!("({value}) * 0.0000000001::DECIMAL(11,10)")
 }
 
-fn cost_fields(aggregate: bool) -> String {
+fn cost_fields(aggregate: bool, predicate: Option<&str>) -> String {
     std::iter::once("total")
         .chain(CATEGORIES)
         .map(|part| {
@@ -281,7 +281,8 @@ fn cost_fields(aggregate: bool) -> String {
                 format!("_{part}")
             };
             let units = if aggregate {
-                format!("sum(units_{part})")
+                let filter = predicate.map_or_else(String::new, |p| format!(" FILTER(WHERE {p})"));
+                format!("sum(units_{part}){filter}")
             } else {
                 format!("units_{part}")
             };
@@ -302,7 +303,7 @@ pub(crate) fn turn_json() -> String {
           'cache_write_ttl_minutes',CASE WHEN units_total IS NOT NULL AND infer_ttl THEN CASE WHEN assume_1h THEN 60 ELSE 5 END END,
           'cache_write_ttl_is_estimated',CASE WHEN units_total IS NOT NULL AND infer_ttl THEN NOT ttl_supported END,
           'request_reconciliation',request_reconciliation,'request_pricing_used',request_units IS NOT NULL) END",
-        cost_fields(false),
+        cost_fields(false, None),
         literal(catalog()["version"].as_str().expect("catalog version"))
     )
 }
@@ -315,8 +316,25 @@ pub(crate) fn totals_json() -> String {
           'estimated_cache_ttl_turns',count(*) FILTER(WHERE cost_status='estimated_cache_ttl'),
           'unpriced_turns',count(*) FILTER(WHERE cost_status NOT IN ('priced','local')),
           'price_version',{})",
-        cost_fields(true),
+        cost_fields(true, None),
         literal(catalog()["version"].as_str().expect("catalog version"))
+    )
+}
+
+pub(crate) fn bucket_totals_json() -> String {
+    format!("json_object({})", bucket_cost_fields("true"))
+}
+
+pub(crate) fn bucket_cost_fields(predicate: &str) -> String {
+    format!(
+        "{},'priced_turns',coalesce(sum(n) FILTER(WHERE ({predicate}) AND cost_status='priced'),0),
+          'local_turns',coalesce(sum(n) FILTER(WHERE ({predicate}) AND cost_status='local'),0),
+          'estimated_tier_turns',coalesce(sum(n) FILTER(WHERE ({predicate}) AND cost_status='estimated_tier'),0),
+          'estimated_cache_ttl_turns',coalesce(sum(n) FILTER(WHERE ({predicate}) AND cost_status='estimated_cache_ttl'),0),
+          'unpriced_turns',coalesce(sum(n) FILTER(WHERE ({predicate}) AND cost_status NOT IN ('priced','local')),0),
+          'price_version',{}",
+        cost_fields(true, Some(predicate)),
+        literal(version()),
     )
 }
 

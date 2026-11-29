@@ -29,9 +29,12 @@ TOOLS = {
     "quota_live": "quota/live", "quota_history": "quota/windows", "quota_waste": "quota/resets",
     "list_projects": "projects", "get_project": "projects", "list_threads": "threads", "get_thread": "threads",
     "get_thread_timeline": "timeline", "get_agent_tree": "agents", "list_tool_calls": "tool-calls",
+    "list_model_turns": "model-turns", "thread_cost": "cost/thread",
     "search_conversations": "search", "compare_models": "models", "compare_projects": "usage/projects",
     "data_quality_report": "data-quality", "storage_statistics": "storage",
 }
+BUDGET_PROVIDER = "runtrace-benchmark"
+BUDGET_ESTIMATE = {"quota_pct": 0.01}
 MODELS = ("gpt-5.4", "claude-sonnet-4-6", "grok-4", "gpt-5.3-codex")
 PROVIDERS = ("openai", "anthropic", "xai", "openai")
 HARNESSES = ("codex", "claudeAgent", "grok", "codex")
@@ -87,6 +90,12 @@ def filters(route, phase, rng, fixture, mcp=False):
 
 def tool_args(tool, phase, rng, fixture):
     name = tool["name"]
+    if name == "can_i_spend":
+        return {"provider": BUDGET_PROVIDER, "estimate": BUDGET_ESTIMATE}, True
+    if name == "report_spend":
+        return {"actual": BUDGET_ESTIMATE}, True
+    if name == "release_spend":
+        return {}, True
     schema = tool.get("inputSchema", {})
     known = name in TOOLS
     route = TOOLS.get(name, "overview")
@@ -97,6 +106,8 @@ def tool_args(tool, phase, rng, fixture):
                   "get_project": f"project-{rng.randrange(fixture['projects'])}"}[name]
         query = {"id": source, "limit": 100 if name == "get_agent_tree" else 1,
                  "include_content": phase % 2 == 0}
+    if name == "thread_cost":
+        query = {"id": f"thread-{rng.randrange(fixture['threads'])}", "limit": 100}
     props = schema.get("properties", {})
     query = {key: value for key, value in query.items() if key in props}
     for key in schema.get("required", []):

@@ -2,11 +2,14 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import datetime as dt
 import datetime as dt
 import hashlib
 import http.client
 import json
 from pathlib import Path
+import os
 from queue import Empty, Queue
 import shutil
 import subprocess
@@ -18,12 +21,20 @@ from common import (SOURCE, config, executable, inside, iso, isolated_env, read_
                     store_path, utcnow, write_json)
 from generate import DATABASE, connect
 import live_source
-from workload import DASHBOARD, plan
+from workload import BUDGET_ESTIMATE, BUDGET_PROVIDER, DASHBOARD, plan
 
 
 ANCHORS = {"M2": 2000.0, "M3": 3000.0}
 CLIENT_TIMEOUT = 60
 HTTP_WORKERS = 4
+
+
+def host_times():
+    idle, kernel, user = (ctypes.c_ulonglong() for _ in range(3))
+    if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel),
+                                            ctypes.byref(user)):
+        return idle.value, kernel.value + user.value
+    return None
 
 
 def get_http(port, route, timeout):
@@ -235,6 +246,15 @@ def run(args, root, source, directory, fixture):
         binary_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     copy_fixture(root, source, directory)
     path = config(directory, args.port, collect=True)
+    with connect(directory / DATABASE) as db:
+        at = utcnow()
+        db.execute("""INSERT INTO quota_samples BY NAME SELECT ? AS provider,
+                     'five_hour' AS window_kind, ? AS sampled_at, ? AS reset_at,
+                     15.0 AS used_percent, 300 AS window_minutes, 'synthetic' AS source""",
+                   [BUDGET_PROVIDER, iso(at), iso(at + dt.timedelta(hours=5))])
+        db.execute("CHECKPOINT")
+    with path.open("a", encoding="utf-8") as settings:
+        settings.write("\n[budget]\nmax_quota_age_seconds = 3600\n")
     env = isolated_env(directory)
     sqlite = directory / SOURCE
     sqlite.parent.mkdir(parents=True)
@@ -276,8 +296,15 @@ def run(args, root, source, directory, fixture):
             started_at = iso(utcnow())
             if startup_error is None:
                 def monitor():
+                    previous = host_times()
                     while not stop.is_set():
-                        samples.append(observe(args.port, server.pid))
+                        sample = observe(args.port, server.pid)
+                        current = host_times()
+                        if current and previous and current[1] > previous[1]:
+                            idle = (current[0] - previous[0]) / (current[1] - previous[1])
+                            sample["host_cpu_percent"] = round(100 * (1 - idle), 1)
+                        previous = current
+                        samples.append(sample)
                         stop.wait(1)
 
                 def writer():
@@ -295,7 +322,24 @@ def run(args, root, source, directory, fixture):
                 return measure(item, server, args.port, mcp, deadline, startup_error)
 
             def run_tools(items):
-                return [request(item) for item in items]
+                results = []
+                for item in items:
+                    if startup_error is None and item["operation"] in {"report_spend", "release_spend"}:
+                        setup_deadline = min(deadline, time.monotonic() + CLIENT_TIMEOUT)
+                        try:
+                            mcp.open(setup_deadline)
+                            reply, _ = mcp.rpc("tools/call", {"name": "can_i_spend", "arguments": {
+                                "provider": BUDGET_PROVIDER, "estimate": BUDGET_ESTIMATE}}, setup_deadline)
+                            decision = json.loads(reply["result"]["content"][0]["text"])
+                            reservation = decision.get("reservation_id")
+                            if not reservation:
+                                raise ValueError(decision.get("reason", "Budget reservation was unavailable"))
+                            item["arguments"]["reservation_id"] = reservation
+                        except (OSError, EOFError, ValueError, KeyError) as error:
+                            results.append(outcome(item, "budget_setup_error", detail=str(error)))
+                            continue
+                    results.append(request(item))
+                return results
 
             with (ThreadPoolExecutor(max_workers=HTTP_WORKERS) as http_workers,
                   ThreadPoolExecutor(max_workers=1) as mcp_worker):
@@ -328,6 +372,7 @@ def run(args, root, source, directory, fixture):
         if at and at != last_sync and started_at <= at <= finished_at and collector["state"] == "synced":
             active[at] = collector.get("report", {}).get("changed", 0)
     outcome_summary = {"binary_sha256": binary_sha256, "tool_count": len(tools),
+                       "host_logical_cpus": os.cpu_count(),
                        "http_workers": HTTP_WORKERS, "mcp_workers": 1,
                        "client_timeout_seconds": CLIENT_TIMEOUT, "run_limit_minutes": args.minutes,
                        "seed": args.seed, "phases": args.phases, "http_routes": list(DASHBOARD),

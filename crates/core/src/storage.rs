@@ -1,8 +1,10 @@
+pub use crate::analytics_revision::AnalyticsRevision;
 use crate::{config::Config, privacy::hash};
 use anyhow::Result;
 use duckdb::{Connection, params};
 use serde_json::{Value, json};
 use sha2::Digest;
+
 pub struct Store {
     pub conn: Connection,
     pub(crate) content_retention_days: i64,
@@ -12,6 +14,9 @@ pub struct Store {
     purge_ledger: Option<std::path::PathBuf>,
     /// Where records being written came from. Only a one-time import of an older source changes this.
     pub capture_source: std::cell::Cell<&'static str>,
+    revision: AnalyticsRevision,
+    analytics_ready: std::cell::Cell<bool>,
+    record_batch: std::cell::RefCell<Option<Vec<String>>>,
 }
 /// The instant RUNTRACE_NOW (or T3UI_NOW) pins the service's clock to, for repeatable tests. Unset, the system clock is used.
 pub fn pinned_now() -> Option<chrono::DateTime<chrono::Utc>> {
@@ -54,6 +59,7 @@ impl Store {
                 .with("autoload_known_extensions", "false")?,
         )?;
         crate::time_sql::register(&conn)?;
+        crate::search_index::register(&conn)?;
         conn.execute_batch(include_str!("../../../migrations/001_initial.sql"))?;
         conn.execute_batch("ALTER TABLE schema_migrations ALTER COLUMN applied_at DROP DEFAULT")?;
         mark_migration(&conn, 1)?;
@@ -103,10 +109,13 @@ impl Store {
             archive_files: Default::default(),
             purge_ledger,
             capture_source: std::cell::Cell::new("t3_sqlite_v2"),
+            revision: AnalyticsRevision::default(),
+            analytics_ready: std::cell::Cell::new(false),
+            record_batch: Default::default(),
         };
         crate::cold::anchor_relative_segments(c, &store)?;
         crate::cold::recover_archive(c, &store)?;
-        store.apply_purge_ledger()?;
+        crate::cold::backfill_record_bounds(&store.conn)?;
         let conn = &store.conn;
         // Added before the first analytic pass, which fills these too.
         conn.execute_batch(include_str!("../../../migrations/003_analytic_columns.sql"))?;
@@ -132,6 +141,12 @@ impl Store {
         for version in [4, 5, 6, 7, 8, 9, 10] {
             mark_migration(conn, version)?;
         }
+        store
+            .analytics_ready
+            .set(crate::read_model::current(&store));
+        let tx = conn.unchecked_transaction()?;
+        store.apply_purge_ledger()?;
+        tx.commit()?;
         Ok(store)
     }
     pub fn setting(&self, k: &str) -> Option<String> {
@@ -146,19 +161,88 @@ impl Store {
             archive_files: self.archive_files.clone(),
             purge_ledger: self.purge_ledger.clone(),
             capture_source: std::cell::Cell::new(self.capture_source.get()),
+            revision: self.revision.clone(),
+            analytics_ready: self.analytics_ready.clone(),
+            record_batch: Default::default(),
         })
+    }
+    pub fn analytics_revision(&self) -> AnalyticsRevision {
+        self.revision.clone()
+    }
+    pub(crate) fn commit_analytics(&self) -> duckdb::Result<()> {
+        self.revision
+            .commit(None, || self.conn.execute_batch("COMMIT"))
+    }
+    pub(crate) fn commit_pricing(&self, tx: duckdb::Transaction<'_>) -> duckdb::Result<()> {
+        self.revision.commit(None, || tx.commit())
+    }
+    /// Build the dashboard read model before opening the service's reader pool.
+    pub fn enable_analytics(&self) -> Result<()> {
+        if !self.analytics_ready() {
+            crate::read_model::initialize(self)?;
+            self.analytics_ready.set(true);
+        }
+        Ok(())
+    }
+    pub(crate) fn analytics_ready(&self) -> bool {
+        self.analytics_ready.get()
+    }
+    pub(crate) fn begin_record_batch(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        self.record_batch.replace(Some(Vec::new()));
+        Ok(())
+    }
+    pub(crate) fn commit_record_batch(&self) -> Result<()> {
+        let ids = self.record_batch.take().expect("record batch was started");
+        let commit = (|| {
+            let changes = if self.analytics_ready() {
+                crate::read_model::refresh_records(self, &ids)?
+            } else if ids.is_empty() {
+                Some(Vec::new())
+            } else {
+                None
+            };
+            self.revision
+                .commit(changes, || self.conn.execute_batch("COMMIT"))?;
+            Ok(())
+        })();
+        if commit.is_err() {
+            let _ = self.conn.execute_batch("ROLLBACK");
+        }
+        commit
+    }
+    pub(crate) fn rollback_record_batch(&self) -> duckdb::Result<()> {
+        self.record_batch.take();
+        self.conn.execute_batch("ROLLBACK")
     }
     pub fn revisions(
         &self,
         instance: &str,
         project: Option<&str>,
     ) -> Result<std::collections::HashMap<(String, String), String>> {
-        let index = crate::cold::record_index_source(&self.conn)?;
-        let mut stmt = self.conn.prepare(&format!("SELECT kind,source_id,revision FROM source_revisions s WHERE instance_id=? AND (? IS NULL OR EXISTS (SELECT 1 FROM {index} r WHERE r.instance_id=s.instance_id AND r.project_id=? AND r.source_id=s.source_id AND (r.kind=s.kind OR (s.kind='message' AND r.kind IN ('prompt','answer')))))"))?;
-        let rows = stmt.query_map(params![instance, project, project], |r| {
-            Ok(((r.get(0)?, r.get(1)?), r.get(2)?))
-        })?;
-        Ok(rows.collect::<duckdb::Result<_>>()?)
+        let map = |r: &duckdb::Row<'_>| Ok(((r.get(0)?, r.get(1)?), r.get(2)?));
+        if let Some(project) = project {
+            let index = crate::cold::record_index_source(&self.conn)?;
+            let mut stmt = self.conn.prepare(&format!(
+                "WITH member AS MATERIALIZED (
+                   SELECT kind,source_id FROM {index} WHERE instance_id=? AND project_id=?
+                 ), keys AS (
+                   SELECT kind,source_id FROM member
+                   UNION ALL SELECT 'message',source_id FROM member WHERE kind IN ('prompt','answer')
+                 )
+                 SELECT s.kind,s.source_id,s.revision FROM source_revisions s
+                 SEMI JOIN keys USING(kind,source_id) WHERE s.instance_id=?"
+            ))?;
+            return Ok(stmt
+                .query_map(params![instance, project, instance], map)?
+                .collect::<duckdb::Result<_>>()?);
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind,source_id,revision FROM source_revisions WHERE instance_id=?")?;
+        Ok(stmt
+            .query_map([instance], map)?
+            .collect::<duckdb::Result<_>>()?)
     }
     pub fn save_revision(
         &self,
@@ -195,6 +279,42 @@ impl Store {
         updated: &str,
         quality: &str,
         version: &str,
+        data: Value,
+    ) -> Result<bool> {
+        let write = || {
+            self.put_record(
+                instance, kind, source, project, thread, run, date, updated, quality, version, data,
+            )
+        };
+        if !self.analytics_ready() || self.record_batch.borrow().is_some() {
+            return write();
+        }
+        self.begin_record_batch()?;
+        match write() {
+            Ok(changed) => {
+                self.commit_record_batch()?;
+                Ok(changed)
+            }
+            Err(error) => {
+                let _ = self.rollback_record_batch();
+                Err(error)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn put_record(
+        &self,
+        instance: &str,
+        kind: &str,
+        source: &str,
+        project: &str,
+        thread: &str,
+        run: &str,
+        date: &str,
+        updated: &str,
+        quality: &str,
+        version: &str,
         mut data: Value,
     ) -> Result<bool> {
         self.strip_expired(kind, date, &mut data);
@@ -219,6 +339,7 @@ impl Store {
                     )?
                     .execute(params![updated, version, key])?;
                 self.conn.prepare_cached("UPDATE cold_record_keys SET source_updated_at=?,source_version=? WHERE id=? AND payload_hash=?")?.execute(params![updated,version,key,digest])?;
+                self.update_analytics_metadata(&key, &digest, updated, version)?;
             }
             return Ok(false);
         }
@@ -247,7 +368,23 @@ impl Store {
                 updated,
                 event_id
             ])?;
+        if let Some(batch) = self.record_batch.borrow_mut().as_mut() {
+            batch.push(key);
+        }
         Ok(true)
+    }
+
+    fn update_analytics_metadata(
+        &self,
+        id: &str,
+        digest: &str,
+        updated: &str,
+        version: &str,
+    ) -> Result<()> {
+        if self.analytics_ready() {
+            self.conn.prepare_cached("UPDATE analytics_records SET source_updated_at=?,source_version=? WHERE id=? AND payload_hash=?")?.execute(params![updated,version,id,digest])?;
+        }
+        Ok(())
     }
 
     /// Content older than the retention window is not kept, whichever path writes it.
@@ -330,6 +467,12 @@ impl Store {
                             .prepare_cached("UPDATE records SET source_updated_at=?,source_version=? WHERE id=?")?
                             .execute(params![r.row.updated, r.row.version, r.key])?;
                         self.conn.prepare_cached("UPDATE cold_record_keys SET source_updated_at=?,source_version=? WHERE id=? AND payload_hash=?")?.execute(params![r.row.updated, r.row.version, r.key, r.digest])?;
+                        self.update_analytics_metadata(
+                            &r.key,
+                            &r.digest,
+                            &r.row.updated,
+                            &r.row.version,
+                        )?;
                     }
                 }
                 _ => changed.push(r),
@@ -423,6 +566,10 @@ impl Store {
             appender.flush()?;
         }
         self.conn.execute_batch("INSERT INTO events SELECT e.event_id,s.id,s.kind||'.observed',s.occurred_at,s.captured_at,s.payload_hash,s.instance_id,s.project_id,s.thread_id,s.capture_quality,s.capture_source,s.source_version,s.source_updated_at FROM put_many_stage s JOIN put_many_events e USING(id) WHERE NOT EXISTS(SELECT 1 FROM cold_event_keys c WHERE c.event_id=e.event_id) ON CONFLICT DO NOTHING; DELETE FROM put_many_stage; DELETE FROM put_many_events")?;
+        if self.analytics_ready() {
+            let ids: Vec<_> = changed.iter().map(|row| row.key.clone()).collect();
+            let _ = crate::read_model::refresh_records(self, &ids)?;
+        }
         Ok(changed.len())
     }
     pub fn rows(&self, sql: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
@@ -432,17 +579,39 @@ impl Store {
     }
     pub fn stats(&self) -> Result<Value> {
         let read = self.try_clone()?;
-        let _snapshot = crate::cold::read_snapshot(&read)?;
+        let _snapshot = crate::cold::read_selected(&read, &["records"], &Default::default())?;
         read.logical_stats()
     }
-    fn logical_stats(&self) -> Result<Value> {
-        let counts=self.rows("SELECT json_object('table',kind,'rows',count(*))::VARCHAR FROM records GROUP BY kind ORDER BY kind",&[])?;
+    pub(crate) fn logical_stats(&self) -> Result<Value> {
+        self.scoped_stats("true", &[])
+    }
+
+    pub(crate) fn retain_record_content(&self, days: i64) -> Result<()> {
+        if !self.analytics_ready() {
+            return retain_content(&self.conn, days);
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        retain_content(&self.conn, days)?;
+        crate::read_model::retain_content(self, days)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn scoped_stats(&self, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Value> {
+        let mut metrics = self.rows(&format!(
+            "SELECT CASE WHEN grouping(kind)=0 THEN json_object('table',kind,'rows',count(*))
+                    ELSE json_object('redacted_content_characters',coalesce(sum(redacted_characters),0),
+                         'normalized_json_characters',coalesce(sum(json_characters),0),
+                         'oldest_at',min(occurred_at) FILTER(WHERE kind<>'instance'),
+                         'newest_at',max(occurred_at) FILTER(WHERE kind<>'instance')) END::VARCHAR
+             FROM records WHERE {filter} GROUP BY GROUPING SETS ((kind),())
+             ORDER BY grouping(kind),kind"
+        ), args)?;
+        let mut report = metrics.pop().expect("grand total is always returned");
         let db_bytes = self
             .conn
             .path()
             .and_then(|p| std::fs::metadata(p).ok())
             .map(|m| m.len());
-        let content=self.conn.query_row("SELECT coalesce(sum(redacted_characters),0),coalesce(sum(json_characters),0),min(occurred_at) FILTER(WHERE kind<>'instance'),max(occurred_at) FILTER(WHERE kind<>'instance') FROM records",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?)))?;
         let segments: Vec<String> = self
             .conn
             .prepare("SELECT path FROM cold_segments")?
@@ -454,9 +623,17 @@ impl Store {
             .collect::<std::io::Result<Vec<_>>>()?
             .into_iter()
             .sum::<u64>();
-        Ok(
-            json!({"rows":counts,"events":self.conn.query_row("SELECT count(*) FROM events",[],|r|r.get::<_,i64>(0))?,"duckdb_bytes":db_bytes,"archive_bytes":archive_bytes,"cold_segments":segments.len(),"maintenance":self.setting("storage:maintenance").and_then(|v|serde_json::from_str::<Value>(&v).ok()),"redacted_content_characters":content.0,"normalized_json_characters":content.1,"oldest_at":content.2,"newest_at":content.3,"capture_source":"t3_sqlite_v2"}),
-        )
+        report["rows"] = json!(metrics);
+        report["events"] = json!(crate::cold::event_count(self)?);
+        report["duckdb_bytes"] = json!(db_bytes);
+        report["archive_bytes"] = json!(archive_bytes);
+        report["cold_segments"] = json!(segments.len());
+        report["maintenance"] = self
+            .setting("storage:maintenance")
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or(Value::Null);
+        report["capture_source"] = json!("t3_sqlite_v2");
+        Ok(report)
     }
 
     pub fn purge(&self, scope: &str, source: &str) -> Result<()> {
@@ -502,7 +679,8 @@ impl Store {
             self.apply_purge_entry(scope, source, &purged_at, &record_ids)
         })();
         if result.is_ok() {
-            self.conn.execute_batch("COMMIT; CHECKPOINT")?
+            self.commit_analytics()?;
+            self.conn.execute_batch("CHECKPOINT")?;
         } else {
             let _ = self.conn.execute_batch("ROLLBACK");
         }
@@ -545,6 +723,9 @@ impl Store {
             "INSERT INTO tombstones VALUES (?,?,?) ON CONFLICT DO NOTHING",
             params![scope, source, purged_at],
         )?;
+        if self.analytics_ready() {
+            crate::read_model::purge(self, condition, source, record_ids)?;
+        }
         // Cold indexes describe immutable physical files, including purged
         // identities. Keep them verifiable; durable tombstones control visibility.
         for record_id in record_ids {

@@ -833,7 +833,7 @@ impl Budget {
                 "$.actual.tokens",
             ),
             Resource::Usd => (
-                crate::cost::ctes(),
+                crate::read_model::cost_ctes(&self.reader),
                 "costed",
                 "(units_total * 0.0000000001::DECIMAL(11,10))::DOUBLE",
                 "cost_status IN ('estimated_tier','estimated_cache_ttl')",
@@ -842,10 +842,16 @@ impl Budget {
             Resource::QuotaPct => unreachable!(),
         };
         let separator = if cost_ctes.is_empty() { "" } else { "," };
+        let materialized = self.reader.analytics_ready();
+        let time_column = if materialized {
+            "at_us"
+        } else {
+            "runtrace_time_us(occurred_at)"
+        };
         let sql = format!(
             "WITH cost_input AS (
                 SELECT * FROM records WHERE instance_id=? AND kind='model_turn'
-                AND (? IS NULL OR thread_id=?) AND runtrace_time_us(occurred_at) BETWEEN ? AND ?
+                AND (? IS NULL OR thread_id=?) AND {time_column} BETWEEN ? AND ?
             ), {cost_ctes}{separator} turns AS (
                 SELECT id,thread_id,{amount} AS amount,{PROVIDER_SQL} AS provider,{estimated} AS estimated
                 FROM {input}
@@ -860,7 +866,14 @@ impl Budget {
                 AND json_extract_string(s.payload,'{actual_path}') IS NOT NULL
             WHERE ? IS NULL OR provider=? OR provider IS NULL"
         );
-        let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("records"))?;
+        let _snapshot = crate::cold::read_selected(
+            &self.reader,
+            &["records"],
+            &crate::cold::RecordScope {
+                materialized,
+                ..Default::default()
+            },
+        )?;
         let (recorded, unknown, estimated): (Option<f64>, i64, i64) =
             self.reader.conn.prepare_cached(&sql)?.query_row(
                 params![
@@ -1005,7 +1018,7 @@ impl Budget {
                 ))
             })
             .collect();
-        let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("quota_samples"))?;
+        let _snapshot = crate::cold::read_snapshot_for(&self.reader, "quota_samples")?;
         let live = crate::analytics::live_quota_for(&self.reader, now, Some(provider), &reported)?;
         let latest = live
             .iter()

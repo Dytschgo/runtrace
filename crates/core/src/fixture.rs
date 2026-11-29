@@ -875,12 +875,15 @@ pub fn build(s: &Store, instance: &str, now: &str) -> Result<Value> {
         serial: 0,
         counts: BTreeMap::new(),
     };
-    s.conn.execute_batch("BEGIN")?;
+    s.begin_record_batch()?;
     let result = fill(&mut fx);
     match &result {
-        Ok(()) => s.conn.execute_batch("COMMIT; CHECKPOINT")?,
+        Ok(()) => {
+            s.commit_record_batch()?;
+            s.conn.execute_batch("CHECKPOINT")?;
+        }
         Err(_) => {
-            let _ = s.conn.execute_batch("ROLLBACK");
+            let _ = s.rollback_record_batch();
         }
     }
     s.capture_source.set("t3_sqlite_v2");

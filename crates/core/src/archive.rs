@@ -274,13 +274,21 @@ pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
         crate::storage::retain_content(&s.conn, s.content_retention_days)?;
         crate::storage::hydrate_facts(&s.conn)?;
         crate::storage::hydrate_search(&s.conn)?;
+        if s.analytics_ready() {
+            crate::read_model::rebuild(s)?;
+        } else {
+            crate::read_model::invalidate(s)?;
+        }
         let restored: i64 = s
             .conn
             .query_row("SELECT count(*) FROM records", [], |r| r.get(0))?;
         Ok::<_, anyhow::Error>(restored)
     })();
-    s.conn
-        .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    if result.is_ok() {
+        s.commit_analytics()?;
+    } else {
+        s.conn.execute_batch("ROLLBACK")?;
+    }
     Ok(
         json!({"restored_records":result?,"capture_quality":"partial","encryption_key_restored":false}),
     )

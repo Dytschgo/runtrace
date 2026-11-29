@@ -1,4 +1,5 @@
 pub mod analytics;
+mod analytics_revision;
 pub mod archive;
 pub mod budget;
 pub mod cold;
@@ -14,6 +15,9 @@ pub mod quota_alerts;
 pub mod quota_checks;
 pub mod quota_forecast;
 pub mod quota_sources;
+mod read_model;
+mod rollups;
+mod search_index;
 pub mod session_logs;
 pub mod storage;
 pub mod sync;

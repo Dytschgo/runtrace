@@ -239,7 +239,7 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     let cached = std::cell::Cell::new(0usize);
     let mut newest = checkpoint;
     if !o.dry_run {
-        s.conn.execute_batch("BEGIN")?;
+        s.begin_record_batch()?;
     }
     let transaction_active = std::cell::Cell::new(!o.dry_run);
     let result = (|| {
@@ -334,13 +334,13 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
                             &serde_json::to_string(&batch_record_ids)?,
                         )?;
                     }
-                    s.conn.execute_batch("COMMIT")?;
+                    s.commit_record_batch()?;
                     transaction_active.set(false);
                     if o.archive_batches {
                         resume_pending_spill(c, s, &pending_spill_key)?;
                     }
                     batch_record_ids.clear();
-                    s.conn.execute_batch("BEGIN")?;
+                    s.begin_record_batch()?;
                     transaction_active.set(true);
                     batch_content_bytes = 0;
                     tracing::info!(
@@ -939,8 +939,8 @@ fn import_project(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     })();
     if transaction_active.get() {
         if result.is_ok() {
-            s.conn.execute_batch("COMMIT")?;
-        } else if let Err(error) = s.conn.execute_batch("ROLLBACK") {
+            s.commit_record_batch()?;
+        } else if let Err(error) = s.rollback_record_batch() {
             // Preserve the initiating error if a failed commit/checkpoint has
             // already invalidated the transaction or connection.
             tracing::warn!(operation="import_rollback",error=%error);

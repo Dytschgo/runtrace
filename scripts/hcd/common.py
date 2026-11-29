@@ -18,9 +18,12 @@ SOURCE = Path("profile/.t3/userdata/statev2.sqlite")
 
 
 def scratch():
-    root = Path("D:/Scratch/Runtrace/hcd-perf")
-    if root.resolve() != root or Path(os.environ.get("TMP", ".")).resolve() != root / "tmp":
-        raise RuntimeError("Dot-source scripts/scratch-env.ps1 -Task hcd-perf first")
+    base = Path("D:/Scratch/Runtrace")
+    temp = Path(os.environ.get("TMP", "."))
+    root = temp.parent
+    if (root.parent != base or temp.name != "tmp" or root.resolve() != root
+            or temp.resolve() != temp or not re.fullmatch(r"hcd-perf[\w-]*", root.name)):
+        raise RuntimeError("Dot-source scripts/scratch-env.ps1 with an hcd-perf task name first")
     return root
 
 

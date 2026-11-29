@@ -197,7 +197,7 @@ pub fn import(
     let (mut written, mut with_project, mut pending) = (0u64, 0u64, 0u32);
     if let Some(s) = s {
         s.capture_source.set(SOURCE);
-        s.conn.execute_batch("BEGIN")?;
+        s.begin_record_batch()?;
     }
     let result = (|| -> Result<()> {
         for ((session, hour, model), b) in &blocks {
@@ -241,7 +241,8 @@ pub fn import(
             )?;
             pending += 1;
             if pending >= 2000 {
-                s.conn.execute_batch("COMMIT; BEGIN")?;
+                s.commit_record_batch()?;
+                s.begin_record_batch()?;
                 pending = 0;
             }
         }
@@ -250,9 +251,12 @@ pub fn import(
     if let Some(s) = s {
         s.capture_source.set("t3_sqlite_v2");
         match &result {
-            Ok(()) => s.conn.execute_batch("COMMIT; CHECKPOINT")?,
+            Ok(()) => {
+                s.commit_record_batch()?;
+                s.conn.execute_batch("CHECKPOINT")?;
+            }
             Err(_) => {
-                let _ = s.conn.execute_batch("ROLLBACK");
+                let _ = s.rollback_record_batch();
             }
         }
     }

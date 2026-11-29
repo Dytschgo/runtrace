@@ -268,7 +268,7 @@ pub fn import_v1(c: &crate::config::Config, s: Option<&Store>, path: &str) -> Re
     let mut pending = 0u32;
     if let Some(s) = s {
         s.capture_source.set(SOURCE);
-        s.conn.execute_batch("BEGIN")?;
+        s.begin_record_batch()?;
     }
     let mut put = |kind: &'static str,
                    source_id: &str,
@@ -294,7 +294,8 @@ pub fn import_v1(c: &crate::config::Config, s: Option<&Store>, path: &str) -> Re
             )?;
             pending += 1;
             if pending >= 2000 {
-                s.conn.execute_batch("COMMIT; BEGIN")?;
+                s.commit_record_batch()?;
+                s.begin_record_batch()?;
                 pending = 0;
             }
         }
@@ -521,9 +522,12 @@ pub fn import_v1(c: &crate::config::Config, s: Option<&Store>, path: &str) -> Re
     if let Some(s) = s {
         s.capture_source.set("t3_sqlite_v2");
         match &result {
-            Ok(()) => s.conn.execute_batch("COMMIT; CHECKPOINT")?,
+            Ok(()) => {
+                s.commit_record_batch()?;
+                s.conn.execute_batch("CHECKPOINT")?;
+            }
             Err(_) => {
-                let _ = s.conn.execute_batch("ROLLBACK");
+                let _ = s.rollback_record_batch();
             }
         }
     }

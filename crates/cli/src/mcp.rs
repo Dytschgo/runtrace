@@ -30,7 +30,7 @@ pub const TOOLS: &[(&str, &str)] = &[
     ("storage_statistics", "storage"),
 ];
 pub fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,"properties":{"include_content":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500},"offset":{"type":"integer","minimum":0,"maximum":1000000},"project":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string","enum":["openai","anthropic","xai","meta","google","qwen","other"]},"harness":{"type":"string","maxLength":64,"description":"Agent program that ran it, as T3 names it: codex, claudeAgent, grok…"},"instance":{"type":"string"},"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"q":{"type":"string","maxLength":500},"id":{"type":"string"}}})
+    json!({"type":"object","additionalProperties":false,"properties":{"include_content":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500},"offset":{"type":"integer","minimum":0,"maximum":1000000},"cursor":{"type":"string","description":"For list tools, pass start or the returned next_cursor. Do not combine with a nonzero offset."},"project":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string","enum":["openai","anthropic","xai","meta","google","qwen","other"]},"harness":{"type":"string","maxLength":64,"description":"Agent program that ran it, as T3 names it: codex, claudeAgent, grokâ€¦"},"instance":{"type":"string"},"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"q":{"type":"string","maxLength":500},"id":{"type":"string"}}})
 }
 const BUDGET_TOOLS: &[(&str, &str, &str)] = &[
     (
@@ -86,17 +86,20 @@ const PROMPTS: &[&str] = &[
 ];
 pub fn serve_remote(c: &t3ui_core::config::Config) -> Result<()> {
     let local = Store::open(c).ok();
+    if let Some(store) = &local {
+        store.enable_analytics()?;
+    }
     let base = format!("http://{}:{}/api/v1", c.server.host, c.server.port);
+    let client = ureq::Agent::new_with_defaults();
     if local.is_none() {
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .build()
-            .into();
         let health: Value = client
             .get(format!(
                 "http://{}:{}/health/ready",
                 c.server.host, c.server.port
             ))
+            .config()
+            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .build()
             .call()?
             .body_mut()
             .read_json()?;
@@ -105,9 +108,21 @@ pub fn serve_remote(c: &t3ui_core::config::Config) -> Result<()> {
             "MCP proxy refused: running service does not own the configured analytics database"
         );
     }
-    serve(local.as_ref(), &base)
+    serve(
+        |route, args| call_budget(local.as_ref(), &client, &base, route, args),
+        |op, filter| {
+            if let Some(store) = &local {
+                Ok(analytics::query(store, op, filter)?.to_string())
+            } else {
+                query_remote(&client, &base, op, filter)
+            }
+        },
+    )
 }
-pub fn serve(s: Option<&Store>, base: &str) -> Result<()> {
+fn serve(
+    budget: impl Fn(&str, &Value) -> Value,
+    query: impl Fn(&str, &Filter) -> Result<String>,
+) -> Result<()> {
     use std::io::{BufRead, Write};
     for line in std::io::stdin().lock().lines() {
         let line = line?;
@@ -119,7 +134,7 @@ pub fn serve(s: Option<&Store>, base: &str) -> Result<()> {
         let Some(id) = r.get("id") else { continue };
         println!(
             "{}",
-            match dispatch(s, base, &r) {
+            match dispatch(&r, &budget, &query) {
                 Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
                 Err(_) =>
                     json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid request. See the tool schema for valid arguments."}}),
@@ -129,7 +144,11 @@ pub fn serve(s: Option<&Store>, base: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
+fn dispatch(
+    r: &Value,
+    budget: &impl Fn(&str, &Value) -> Value,
+    query: &impl Fn(&str, &Filter) -> Result<String>,
+) -> Result<Value> {
     let p = &r["params"];
     Ok(match r["method"].as_str().unwrap_or("") {
         "initialize" => {
@@ -137,8 +156,11 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
         }
         "ping" => json!({}),
         "tools/list" => {
-            let mut tools: Vec<_> = TOOLS.iter().map(|(n,_)| {
+            let mut tools: Vec<_> = TOOLS.iter().map(|(n,op)| {
                 let mut input = schema();
+                if !analytics::supports_cursor(op) {
+                    input["properties"].as_object_mut().unwrap().remove("cursor");
+                }
                 let description = if *n == "thread_cost" {
                     input["required"] = json!(["id"]);
                     "Estimated model token costs for a thread, with model turns, tools and run retries. Supply the thread id."
@@ -155,7 +177,7 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
                 .iter()
                 .find(|(name, _, _)| Some(*name) == p["name"].as_str())
             {
-                return Ok(call_budget(s, base, route, &p["arguments"]));
+                return Ok(budget(route, &p["arguments"]));
             }
             let op = TOOLS
                 .iter()
@@ -164,7 +186,7 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
                 .1;
             let f: Filter =
                 serde_json::from_value(p.get("arguments").cloned().unwrap_or(json!({})))?;
-            json!({"content":[{"type":"text","text":query(s,base,op,&f)?.to_string()}],"isError":false})
+            json!({"content":[{"type":"text","text":query(op,&f)?}],"isError":false})
         }
         "resources/list" => {
             json!({"resources":(["overview","projects","quota/current","quota/resets","data-quality"].iter().map(|x|json!({"uri":format!("t3analytics://{x}"),"name":x,"mimeType":"application/json"})).collect::<Vec<_>>())})
@@ -185,7 +207,7 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
             } else {
                 path
             };
-            json!({"contents":[{"uri":uri,"mimeType":"application/json","text":query(s,base,route,&f)?.to_string()}]})
+            json!({"contents":[{"uri":uri,"mimeType":"application/json","text":query(route,&f)?}]})
         }
         "prompts/list" => {
             json!({"prompts":PROMPTS.iter().map(|n|json!({"name":n,"description":"Analyse observed usage with explicit telemetry gaps"})).collect::<Vec<_>>()})
@@ -198,18 +220,23 @@ pub fn dispatch(s: Option<&Store>, base: &str, r: &Value) -> Result<Value> {
         _ => anyhow::bail!("Unsupported method"),
     })
 }
-fn call_budget(s: Option<&Store>, base: &str, route: &str, args: &Value) -> Value {
+fn call_budget(
+    s: Option<&Store>,
+    client: &ureq::Agent,
+    base: &str,
+    route: &str,
+    args: &Value,
+) -> Value {
     let response = if s.is_some() {
         None
     } else {
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .http_status_as_error(false)
-            .build()
-            .into();
         (|| {
             let mut response = client
                 .post(format!("{base}/budget/{route}"))
+                .config()
+                .timeout_global(Some(std::time::Duration::from_secs(5)))
+                .http_status_as_error(false)
+                .build()
                 .send_json(args)?;
             let failed = !response.status().is_success();
             Ok::<_, ureq::Error>((failed, response.body_mut().read_json::<Value>()?))
@@ -221,12 +248,9 @@ fn call_budget(s: Option<&Store>, base: &str, route: &str, args: &Value) -> Valu
     })));
     json!({"content":[{"type":"text","text":value.to_string()}],"isError":failed})
 }
-fn query(s: Option<&Store>, base: &str, op: &str, f: &Filter) -> Result<Value> {
-    if let Some(s) = s {
-        return analytics::query(s, op, f);
-    }
+fn query_remote(client: &ureq::Agent, base: &str, op: &str, f: &Filter) -> Result<String> {
     f.validate()?;
-    let mut request = ureq::get(format!("{base}/{op}"));
+    let mut request = client.get(format!("{base}/{op}"));
     let value = serde_json::to_value(f)?;
     for (k, v) in value.as_object().unwrap() {
         if !v.is_null() {
@@ -234,7 +258,7 @@ fn query(s: Option<&Store>, base: &str, op: &str, f: &Filter) -> Result<Value> {
             request = request.query(k, &text);
         }
     }
-    Ok(request.call()?.body_mut().read_json::<Value>()?)
+    Ok(request.call()?.body_mut().read_to_string()?)
 }
 
 #[cfg(test)]
@@ -243,7 +267,12 @@ mod tests {
     fn strict_schema() {
         assert_eq!(super::schema()["additionalProperties"], false);
         assert_eq!(super::TOOLS.len(), 23);
-        let listed = super::dispatch(None, "", &super::json!({"method":"tools/list"})).unwrap();
+        let listed = super::dispatch(
+            &super::json!({"method":"tools/list"}),
+            &|_, _| unreachable!(),
+            &|_, _| unreachable!(),
+        )
+        .unwrap();
         let thread_cost = listed["tools"]
             .as_array()
             .unwrap()
