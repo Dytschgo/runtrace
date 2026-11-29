@@ -1,6 +1,12 @@
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
+# Unmaintained-crate notices only, never vulnerabilities. chrono is used directly and by DuckDB's Arrow
+# crates (arrow-array, arrow-cast and others); there is no maintained version and Arrow still requires it.
+# Revisit when Arrow moves off chrono. Vulnerability advisories for chrono would still fail this check.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; required by duckdb/arrow, no patched version exists" },
+]
 
 [licenses]
 allow = [
