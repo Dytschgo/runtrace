@@ -593,7 +593,14 @@ where
     let ready_status = status.clone();
     let collector_poll_seconds = c.source.poll_seconds;
     let storage_identity = c.storage_identity()?;
-    let (quota_status, _quota_task) = quota_sampler::spawn(c.clone(), s.try_clone()?, refresh);
+    let budget_quota = t3ui_core::budget::QuotaCache::default();
+    let quota_for_budget = budget_quota.clone();
+    let (quota_status, _quota_task) =
+        quota_sampler::spawn(c.clone(), s.try_clone()?, move |config, store| {
+            let report = refresh(config, store)?;
+            quota_for_budget.refresh(store)?;
+            Ok(report)
+        });
     // Other computers: pulls from added peers, and the listener a hub reads this computer from.
     let peer_status = peers::spawn_pulls(&c, s.try_clone()?);
     let sync_health = {
@@ -713,7 +720,7 @@ where
     let apply_config = c.clone();
     let apply_path = config_path.clone();
     let port = c.server.port;
-    let budgets = budget_api::routes(s.try_clone()?, &c)?;
+    let budgets = budget_api::routes(s.try_clone()?, &c, budget_quota)?;
     let app = Router::new()
         .route(
             "/api/v1/update",
