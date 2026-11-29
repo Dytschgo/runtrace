@@ -6,8 +6,8 @@ Plan and anchors are in [the hill-climb plan](hill-climb-delusional.md). Each sc
 
 | Round | M1 import | M2 API p99 | M3 MCP p99 | M4 cold kills | M5 forecast | M6 warnings | M7 cost | M8 dashboard | M9 budget | M10 release | Mean |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 baseline (`0c5b132`) | 1.00 | 1.00 | 1.00 | 1.00 | 1.06 | 1.00 | 1.00 | pending | 1.00 | 1.00 | pending |
-| 1 (merged branch) | 1.00 | 1.00 | 1.00 | 10.00 | 1.69 | 4.33 | 8.71 | pending | 9.39 | 6.67 | pending (5.09 over the nine measured) |
+| 0 baseline (`0c5b132`) | 1.00 | 1.00 | 1.00 | 1.00 | 1.06 | 1.00 | 1.00 | 8.08 | 1.00 | 1.00 | 1.71 |
+| 1 (merged branch) | 1.00 | 1.00 | 1.00 | 10.00 | 1.69 | 4.33 | 8.71 | 8.08† | 9.39 | 6.67 | 5.39 |
 
 ## Round 0 — baseline before any product change
 
@@ -24,7 +24,7 @@ The import and pricing benchmarks used a read-only copy of a large T3 Code histo
 | M5 | `scripts/hcd/quota/` replay of the dashboard's own `quotaPace`; chronological held-out replay | Window-mean error was about 20 percentage points. | 1.06 |
 | M6 | same replay through the real `quota_alerts::dispatch` (20 % / 5 % remaining notices) | Warnings missed some limit windows. The baseline exceeded the false-alarm target. | 1.00 |
 | M7 | inspection | Cost was an explicit `unavailable_field`; no turn had a price. | 1.00 |
-| M8 | `scripts/hcd/ui/` (Lighthouse mobile ×3 per page, axe on every page at desktop/phone, full Playwright suite) | pending | pending |
+| M8 | `scripts/hcd/ui/` (release binary over the synthetic fixture; Lighthouse mobile ×3 per page on all 13 navigation pages with `range=all`, axe WCAG A/AA + best practice on 61 page-states incl. interactive states at desktop and phone, full Playwright suite without retries) | Lighthouse performance **60.77** (per-page medians 48–75; LCP 4.8–16 s, CLS 0.13–0.60), accessibility **99.77**, axe **96.72** (59/61 page-states; one `label-content-name-mismatch` on an Overview hint), suite **100** (189/189). Mean 89.31. Host CPU ~92 % busy during Lighthouse, so performance is probably understated. | 8.08 |
 | M9 | inspection | No `can_i_spend` tool existed. | 1.00 |
 | M10 | inspection | No fuzzing, no cargo-audit/cargo-deny in CI, updater without health-based rollback: sub-scores 0/0/0. | 1.00 |
 
@@ -51,9 +51,11 @@ Delegates worked in parallel worktrees on M1, M4, M5/M6, M7, M9 and M10. The orc
 | M5 | Window-mean error was about 19 percentage points in held-out quota replay. | 1.69 |
 | M6 | Warnings missed some limit windows in the held-out replay. | 4.33 |
 | M7 | About 90% of sampled model turns were priced exactly. A manual sample agreed with provider prices and request evidence. | 8.71 |
-| M8 | pending | pending |
+| M8 | Dashboard unchanged since the baseline. | 8.08† |
 | M9 | Orchestrator run, HEAD release build, 5 seeds × 100 sessions: 100, 91, 100, 100, 92 successes. Median 100 %; **pooled 483/500 = 96.6 %**, used for the score because the seeds are different workloads, not repeats. Every failure is a session that stopped short of its oracle-allowed work; no budget was exceeded. Decision p99 per seed 47–129 ms. | 9.39 |
 | M10 | Fuzzing 0 h (sub-score 0). `cargo deny check` and `cargo audit` exit 0 locally with the CI job's exact commands (10; hosted CI not run, no push). Orchestrator rerun of the rollback qualification on HEAD: **10/10** faulty builds (exit at start, panic after ready, never ready, wrong version, hang, exit in grace period, failed migration, truncated download, health 500, interrupted updater) ended with the previous version healthy and identical API digests (10). Mean of 0/10/10. | 6.67 |
+
+† carried from the baseline measurement because the dashboard did not change.
 
 Full suites on the merged branch before the cost-round-3 merge: fmt clean, clippy `-D warnings` clean, **154 Rust tests**, **265 dashboard tests** passed.
 
