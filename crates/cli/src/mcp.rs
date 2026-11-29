@@ -86,6 +86,9 @@ const PROMPTS: &[&str] = &[
 ];
 pub fn serve_remote(c: &t3ui_core::config::Config) -> Result<()> {
     let local = Store::open(c).ok();
+    if let Some(store) = &local {
+        store.enable_analytics()?;
+    }
     let base = format!("http://{}:{}/api/v1", c.server.host, c.server.port);
     let client = ureq::Agent::new_with_defaults();
     if local.is_none() {
@@ -106,7 +109,7 @@ pub fn serve_remote(c: &t3ui_core::config::Config) -> Result<()> {
         );
     }
     serve(
-        |route, args| call_budget(local.as_ref(), &base, route, args),
+        |route, args| call_budget(local.as_ref(), &client, &base, route, args),
         |op, filter| {
             if let Some(store) = &local {
                 Ok(analytics::query(store, op, filter)?.to_string())
@@ -217,18 +220,23 @@ fn dispatch(
         _ => anyhow::bail!("Unsupported method"),
     })
 }
-fn call_budget(s: Option<&Store>, base: &str, route: &str, args: &Value) -> Value {
+fn call_budget(
+    s: Option<&Store>,
+    client: &ureq::Agent,
+    base: &str,
+    route: &str,
+    args: &Value,
+) -> Value {
     let response = if s.is_some() {
         None
     } else {
-        let client: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
-            .http_status_as_error(false)
-            .build()
-            .into();
         (|| {
             let mut response = client
                 .post(format!("{base}/budget/{route}"))
+                .config()
+                .timeout_global(Some(std::time::Duration::from_secs(5)))
+                .http_status_as_error(false)
+                .build()
                 .send_json(args)?;
             let failed = !response.status().is_success();
             Ok::<_, ureq::Error>((failed, response.body_mut().read_json::<Value>()?))

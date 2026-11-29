@@ -557,6 +557,13 @@ fn scan(
     cursor.modified = modified;
     cursor.windows = fingerprint(turns, horizon);
     let tx = s.conn.unchecked_transaction()?;
+    let mut changed_turns = Vec::new();
+    if s.analytics_ready() && reset {
+        changed_turns = tx
+            .prepare("SELECT turn_id FROM request_cost_evidence WHERE file_key=?")?
+            .query_map([&file_key], |row| row.get(0))?
+            .collect::<duckdb::Result<_>>()?;
+    }
     if reset {
         tx.execute(
             "DELETE FROM request_cost_evidence WHERE file_key=?",
@@ -568,6 +575,7 @@ fn scan(
             continue;
         }
         let turn = &turns[index];
+        changed_turns.push(turn.id.clone());
         let existing: Option<String> = if reset {
             None
         } else {
@@ -658,7 +666,16 @@ fn scan(
     }
     tx.execute("INSERT INTO request_cost_cursors VALUES (?,?,?) ON CONFLICT(instance_id,file_key) DO UPDATE SET cursor_json=excluded.cursor_json",
         params![instance, file_key, serde_json::to_string(&cursor)?])?;
-    tx.commit()?;
+    if s.analytics_ready() && !changed_turns.is_empty() {
+        crate::read_model::stage(&tx, &changed_turns)?;
+        crate::rollups::start_refresh(&tx)?;
+        crate::read_model::refresh_prices(&tx, true)?;
+    }
+    if changed_turns.is_empty() {
+        tx.commit()?;
+    } else {
+        s.commit_pricing(tx)?;
+    }
     Ok(parsed)
 }
 
@@ -676,9 +693,30 @@ fn provider(id: &str) -> Option<(Provider, &str)> {
 }
 
 pub(super) fn collect(s: &Store, instance: &str, home: &Path, source: &Path) -> Result<usize> {
+    let roots = [
+        (".codex/sessions", Provider::Codex),
+        (".codex/archived_sessions", Provider::Codex),
+        (".codex-meta/sessions", Provider::Codex),
+        (".codex-meta/archived_sessions", Provider::Codex),
+        (".codex-ollama/sessions", Provider::Codex),
+        (".codex-ollama/archived_sessions", Provider::Codex),
+        (".claude/projects", Provider::Claude),
+        (".local/share/muse/sessions", Provider::Muse),
+    ];
+    if !roots.iter().any(|(root, _)| home.join(root).is_dir()) {
+        return Ok(0);
+    }
     let aliases = session_aliases(source);
     let mut by_session: HashMap<(Provider, String), Vec<Turn>> = HashMap::new();
-    let snapshot = crate::cold::read_snapshot(s)?;
+    let snapshot = crate::cold::read_selected(
+        s,
+        &["records"],
+        &crate::cold::RecordScope {
+            kinds: &["model_turn"],
+            materialized: s.analytics_ready(),
+            ..Default::default()
+        },
+    )?;
     let mut stmt = s.conn.prepare("SELECT id,payload_hash,thread_id,project_id,
         json_extract_string(preview_doc,'$.provider_thread_id'),
         json_extract_string(preview_doc,'$.started_at'),json_extract_string(preview_doc,'$.completed_at'),
@@ -734,16 +772,7 @@ pub(super) fn collect(s: &Store, instance: &str, home: &Path, source: &Path) -> 
     }
     let mut parsed = 0;
     let mut seen = HashSet::new();
-    for (root, driver) in [
-        (".codex/sessions", Provider::Codex),
-        (".codex/archived_sessions", Provider::Codex),
-        (".codex-meta/sessions", Provider::Codex),
-        (".codex-meta/archived_sessions", Provider::Codex),
-        (".codex-ollama/sessions", Provider::Codex),
-        (".codex-ollama/archived_sessions", Provider::Codex),
-        (".claude/projects", Provider::Claude),
-        (".local/share/muse/sessions", Provider::Muse),
-    ] {
+    for (root, driver) in roots {
         let mut paths = Vec::new();
         let dir = home.join(root);
         crate::quota_sources::files_with_extension(&dir, "jsonl", &mut paths);
@@ -942,6 +971,8 @@ mod tests {
             "started_at":start,"completed_at":end,"model":model,"usage_status":"complete",
             "input_tokens":400000,"output_tokens":20
         })).unwrap();
+        let raw = s.try_clone().unwrap();
+        s.enable_analytics().unwrap();
         let dir = tmp.path().join(".codex/sessions");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("rollout-demo-{SESSION}.jsonl"));
@@ -970,6 +1001,10 @@ mod tests {
         assert_eq!(refresh(), 1);
         assert_eq!(refresh(), 0);
         let result = query();
+        assert_eq!(
+            result,
+            analytics::query(&raw, "model-turns", &Default::default()).unwrap()
+        );
         let row = &result["data"][0];
         assert_eq!(row["data"]["price_tier"], "standard");
         assert_eq!(row["data"]["cost_status"], "priced");

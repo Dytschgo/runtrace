@@ -13,7 +13,7 @@ pub struct Filter {
     pub model: Option<String>,
     /// A provider family (openai, anthropic, xai, meta, google, qwen, other), worked out per record as the dashboard does.
     pub provider: Option<String>,
-    /// The agent program that ran a record (codex, claudeAgent, grok…), as T3 names its provider instance.
+    /// The agent program that ran a record (codex, claudeAgent, grokÃƒÂ¢Ã¢â€šÂ¬Ã‚Â¦), as T3 names its provider instance.
     /// A turn or run matches by its own; anything else by the thread it ran in, so prompts, tools and sub-agents follow.
     pub harness: Option<String>,
     pub instance: Option<String>,
@@ -133,9 +133,9 @@ pub fn provider_sql() -> String {
 /// Whether a record belongs to the harness given as the next three parameters. A turn or run by its own; a record of a run
 /// (a prompt, answer, tool call or sub-agent) by that run's; anything else by the harness that ran most of its thread.
 /// Each record belongs to one harness, so the counts of all harnesses add up to the whole.
-fn harness_match() -> String {
+fn harness_match(driver: &str) -> String {
     format!(
-        "CASE WHEN kind IN ('model_turn','run') THEN {DRIVER} IS NOT DISTINCT FROM ?          WHEN nullif(run_id,'') IS NOT NULL AND (instance_id,run_id) IN (SELECT instance_id,source_id FROM records WHERE kind='run') THEN (instance_id,run_id) IN (SELECT instance_id,source_id FROM records WHERE kind='run' AND {DRIVER}=?)          ELSE (instance_id,thread_id) IN (SELECT instance_id,thread_id FROM (SELECT instance_id,thread_id,d,row_number() OVER (PARTITION BY instance_id,thread_id ORDER BY n DESC,d) rn FROM (SELECT instance_id,thread_id,{DRIVER} d,count(*) n FROM records WHERE kind IN ('model_turn','run') GROUP BY ALL HAVING d IS NOT NULL)) WHERE rn=1 AND d=?) END"
+        "CASE WHEN kind IN ('model_turn','run') THEN {driver} IS NOT DISTINCT FROM ?          WHEN nullif(run_id,'') IS NOT NULL AND (instance_id,run_id) IN (SELECT instance_id,source_id FROM records WHERE kind='run') THEN (instance_id,run_id) IN (SELECT instance_id,source_id FROM records WHERE kind='run' AND {driver}=?)          ELSE (instance_id,thread_id) IN (SELECT instance_id,thread_id FROM (SELECT instance_id,thread_id,d,row_number() OVER (PARTITION BY instance_id,thread_id ORDER BY n DESC,d) rn FROM (SELECT instance_id,thread_id,{driver} d,count(*) n FROM records WHERE kind IN ('model_turn','run') GROUP BY ALL HAVING d IS NOT NULL)) WHERE rn=1 AND d=?) END"
     )
 }
 
@@ -241,6 +241,12 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         _ => &["records"],
     };
     let mut scope = record_scope(name, f, since, until);
+    scope.materialized = s.analytics_ready();
+    let time_key = if scope.materialized {
+        "at_us"
+    } else {
+        "runtrace_time_us(occurred_at)"
+    };
     // Pricing can infer cache-write duration from other turns for the same
     // harness. Keep those turns visible even when the response is scoped.
     if matches!(
@@ -258,9 +264,12 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
             | "timeline"
             | "search"
     ) {
-        scope.needs_cost_evidence = true;
+        scope.needs_cost_evidence = !s.analytics_ready();
     }
     let _snapshot = crate::cold::read_selected(s, tables, &scope)?;
+    let use_rollups = scope.materialized && crate::rollups::supports(name, f);
+    let lower = format!("{time_key}>=?");
+    let upper = format!("{time_key}<=?");
     let mut conditions = vec!["true".to_string()];
     let mut args: Vec<&dyn duckdb::ToSql> = Vec::new();
     for (clause, value) in [
@@ -273,12 +282,18 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
             f.instance.as_ref().map(|v| v as &dyn duckdb::ToSql),
         ),
         (
-            "runtrace_time_us(occurred_at)>=?",
-            since.as_ref().map(|v| v as &dyn duckdb::ToSql),
+            lower.as_str(),
+            since
+                .as_ref()
+                .filter(|_| !use_rollups)
+                .map(|v| v as &dyn duckdb::ToSql),
         ),
         (
-            "runtrace_time_us(occurred_at)<=?",
-            until.as_ref().map(|v| v as &dyn duckdb::ToSql),
+            upper.as_str(),
+            until
+                .as_ref()
+                .filter(|_| !use_rollups)
+                .map(|v| v as &dyn duckdb::ToSql),
         ),
         ("model=?", f.model.as_ref().map(|v| v as &dyn duckdb::ToSql)),
     ] {
@@ -288,11 +303,19 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         }
     }
     if let Some(provider) = &f.provider {
-        conditions.push(format!("({})=?", provider_sql()));
+        conditions.push(if scope.materialized {
+            "provider_family=?".to_string()
+        } else {
+            format!("({})=?", provider_sql())
+        });
         args.push(provider);
     }
     if let Some(harness) = &f.harness {
-        conditions.push(harness_match());
+        conditions.push(harness_match(if scope.materialized {
+            "driver"
+        } else {
+            DRIVER
+        }));
         args.extend([harness as &dyn duckdb::ToSql; 3]);
     }
     if let Some(status) = &f.status {
@@ -304,7 +327,14 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
     let clock = crate::storage::clock();
     let now = clock.timestamp_micros();
+    let expiry = (name == "usage/tools")
+        .then(|| (clock - chrono::Duration::days(s.content_retention_days)).timestamp_micros());
+    let bucket_input = use_rollups.then(|| crate::rollups::scoped(filter, since, until, expiry));
+    if use_rollups && (since.is_some() || until.is_some() || expiry.is_some()) {
+        args.extend_from_within(..);
+    }
     let mut rows=match name{
+ _ if name!="data-quality" && bucket_input.is_some()=>crate::rollups::read(s,name,bucket_input.as_deref().unwrap(),&args)?,
  // Session-log hours are not provider turns, so they are never counted as records here.
  "overview"=>s.rows(&format!("SELECT json_object('kind',kind,'count',count(*))::VARCHAR FROM records WHERE {filter} AND NOT (kind='model_turn' AND capture_source IS NOT DISTINCT FROM 'session_logs') GROUP BY kind ORDER BY kind"),&args)?,
  "usage/efficiency"=>efficiency(s,filter,&args)?,
@@ -312,7 +342,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  // Threads and sub-agents per model come in the same pass, so the Models page needs no query per model. A model is listed only when it ran.
  "models"=>s.rows(&format!("SELECT json_object('model',model,'calls',NULL,'observed_runs',count(*) FILTER(WHERE kind='run'),'observed_provider_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'session_log_blocks',count(*) FILTER(WHERE kind='model_turn' AND capture_source='session_logs'),'input_tokens',sum(CASE WHEN kind='model_turn' THEN input_tokens END),'cached_input_tokens',sum(CASE WHEN kind='model_turn' THEN cached_input_tokens END),'cache_write_tokens',sum(CASE WHEN kind='model_turn' THEN cache_write_tokens END),'cache_write_observed_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND cache_write_tokens IS NOT NULL),'output_tokens',sum(CASE WHEN kind='model_turn' THEN output_tokens END),'reasoning_tokens',sum(CASE WHEN kind='model_turn' THEN reasoning_tokens END),'total_tokens',sum(CASE WHEN kind='model_turn' THEN total_tokens END),'complete_usage_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND usage_status='complete'),'turns_with_usage',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND (input_tokens IS NOT NULL OR cached_input_tokens IS NOT NULL OR output_tokens IS NOT NULL OR reasoning_tokens IS NOT NULL OR cache_write_tokens IS NOT NULL)),'median_latency_ms',median(duration_ms) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'p95_latency_ms',quantile_cont(duration_ms,0.95) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'observed_threads',count(*) FILTER(WHERE kind='thread'),'observed_agents',count(*) FILTER(WHERE kind='agent'),'capture_quality','partial')::VARCHAR FROM records WHERE kind IN ('run','model_turn','thread','agent') AND {filter} GROUP BY model HAVING count(*) FILTER(WHERE kind IN ('run','model_turn'))>0 ORDER BY count(*) FILTER(WHERE kind='run') DESC,model ASC NULLS LAST LIMIT 500"),&args)?,
  "activity/hourly"=>s.rows(&format!("SELECT json_object('hour',substr(occurred_at,1,13)||':00:00Z','prompts',count(*) FILTER(WHERE kind='prompt'))::VARCHAR FROM records WHERE (kind='prompt' OR (kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs')) AND {filter} GROUP BY substr(occurred_at,1,13) ORDER BY substr(occurred_at,1,13) LIMIT 500"),&args)?,
- "cost/coverage"=>s.rows(&format!("WITH cost_input AS (SELECT * FROM records WHERE kind='model_turn' AND {filter}), {} SELECT json_object('cost_status',cost_status,'count',count(*),'reconciled',count(*) FILTER (WHERE request_reconciliation='reconciled'),'unreconciled',count(*) FILTER (WHERE request_reconciliation='unreconciled'))::VARCHAR FROM costed GROUP BY cost_status ORDER BY cost_status",cost::ctes()),&args)?,
+ "cost/coverage"=>s.rows(&format!("WITH cost_input AS (SELECT * FROM records WHERE kind='model_turn' AND {filter}), {} SELECT json_object('cost_status',cost_status,'count',count(*),'reconciled',count(*) FILTER (WHERE request_reconciliation='reconciled'),'unreconciled',count(*) FILTER (WHERE request_reconciliation='unreconciled'))::VARCHAR FROM costed GROUP BY cost_status ORDER BY cost_status",crate::read_model::cost_ctes(s)),&args)?,
  "cost/thread"=>return thread_cost(s, f, filter, &args),
  "usage/projects"|"usage/machines"=>{let dimension=if name=="usage/projects"{"project_id"}else{"instance_id"};s.rows(&format!("SELECT json_object('dimension','{dimension}','identity',{dimension},'observed_threads',count(*) FILTER(WHERE kind='thread'),'observed_prompts',count(*) FILTER(WHERE kind='prompt'),'observed_answers',count(*) FILTER(WHERE kind='answer'),'observed_runs',count(*) FILTER(WHERE kind='run'),'observed_provider_turns',count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'reported_turns',count(total_tokens) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'),'observed_tool_calls',count(*) FILTER(WHERE kind='tool'),'observed_agents',count(*) FILTER(WHERE kind='agent'),'input_tokens',sum(CASE WHEN kind='model_turn' THEN input_tokens END),'output_tokens',sum(CASE WHEN kind='model_turn' THEN output_tokens END),'total_tokens',sum(CASE WHEN kind='model_turn' THEN total_tokens END),'capture_quality','partial')::VARCHAR FROM records WHERE {filter} AND {dimension}<>'' GROUP BY {dimension} ORDER BY count(*) FILTER(WHERE kind='prompt') DESC,{dimension} ASC LIMIT 500"),&args)?},
  "usage/tools"=>s.rows(&format!("SELECT json_object('name',coalesce(tool_name,'Tool not recorded'),'category',CASE WHEN count(DISTINCT tool_category)>1 THEN 'mixed' ELSE coalesce(min(tool_category),'unknown') END,'calls',count(*),'failed',count(*) FILTER(WHERE status='failed'),'statusKnown',count(status),'p50',median(duration_ms),'p95',quantile_cont(duration_ms,0.95),'max',max(duration_ms),'timed',count(duration_ms),'chars',coalesce(sum(redacted_characters),0),'capture_quality','partial')::VARCHAR FROM records WHERE kind='tool' AND {filter} GROUP BY tool_name ORDER BY count(*) DESC,tool_name LIMIT 500"),&args)?,
@@ -324,22 +354,32 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  // Each count matches how the dashboard reads a record: an empty string is not a value, and an unknown category is not a category.
  "data-quality/fields"=>{
     let tools=s.rows(&format!("SELECT json_object('calls',count(*),'duration',count(elapsed_ms),'status',count(nullif(status,'')),'category',count(*) FILTER(WHERE nullif(tool_category,'') IS NOT NULL AND tool_category<>'unknown'),'shell',count(*) FILTER(WHERE tool_category='shell'),'exit',count(*) FILTER(WHERE tool_category='shell' AND exit_code IS NOT NULL))::VARCHAR FROM records WHERE kind='tool' AND {filter}"),&args)?;
-    let redactions=s.rows(&format!("SELECT json_object('category',category,'records',count(*))::VARCHAR FROM (SELECT unnest(list_distinct(json_extract_string(preview_doc,'$.redaction_categories[*]'))) category FROM records WHERE kind IN ('tool','agent') AND {filter}) WHERE nullif(category,'') IS NOT NULL GROUP BY category ORDER BY count(*) DESC,category"),&args)?;
+    let categories=if scope.materialized { "redaction_categories" } else { "list_distinct(json_extract_string(preview_doc,'$.redaction_categories[*]'))" };
+    let redactions=s.rows(&format!("SELECT json_object('category',category,'records',count(*))::VARCHAR FROM (SELECT unnest({categories}) category FROM records WHERE kind IN ('tool','agent') AND {filter}) WHERE nullif(category,'') IS NOT NULL GROUP BY category ORDER BY count(*) DESC,category"),&args)?;
     return Ok(json!({"tools":tools.into_iter().next(),"redactions":redactions,"capture_quality":"partial","null_semantics":"null means unavailable, never zero"}));
  },
- "data-quality"=>{let data=s.rows(&format!("SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',count(*))::VARCHAR FROM records WHERE {filter} GROUP BY kind,capture_quality ORDER BY kind"),&args)?;
- let checkpoints=s.rows("SELECT json_object('instance_id',instance_id,'source_updated_at',source_updated_at,'last_successful_sync_at',last_successful_sync_at)::VARCHAR FROM checkpoints",&[])?;
+ "data-quality"=>{let data=if let Some(input)=&bucket_input { crate::rollups::read(s,name,input,&args)? } else { s.rows(&format!("SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',count(*))::VARCHAR FROM records WHERE {filter} GROUP BY kind,capture_quality ORDER BY kind,capture_quality"),&args)? };
+ let checkpoints=s.rows("SELECT json_object('instance_id',instance_id,'source_updated_at',source_updated_at,'last_successful_sync_at',last_successful_sync_at)::VARCHAR FROM checkpoints ORDER BY instance_id",&[])?;
  let project_checkpoints=s.rows("SELECT json_object('instance_id',instance_id,'project_id',project_id,'source_updated_at',source_updated_at,'last_successful_sync_at',last_successful_sync_at)::VARCHAR FROM project_sync_checkpoints ORDER BY instance_id,project_id LIMIT 500",&[])?;
- let reports=s.rows("SELECT value FROM settings WHERE key LIKE 'import_report:%'",&[])?;
- let progress=s.rows("SELECT value FROM settings WHERE key LIKE 'collector_progress:%'",&[])?;
- let index=crate::cold::record_index_source(&s.conn)?;
+ let reports=s.rows("SELECT value FROM settings WHERE key LIKE 'import_report:%' ORDER BY key",&[])?;
+ let progress=s.rows("SELECT value FROM settings WHERE key LIKE 'collector_progress:%' ORDER BY key",&[])?;
+ let index=if scope.materialized { "records".to_string() } else { crate::cold::record_index_source(&s.conn)? };
  let orphan_scope=if f.model.is_none() && f.provider.is_none() && f.harness.is_none() && f.status.is_none() {
    index.as_str()
  } else {"records"};
- let orphans:i64=s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM {orphan_scope} WHERE {filter}) r
+ let mut orphan_filter=filter.to_string();
+ let mut orphan_args=if use_rollups && (since.is_some() || until.is_some()) { args[..args.len()/2].to_vec() } else { args.clone() };
+ if use_rollups {
+    if let Some(ref since)=since { orphan_filter.push_str(" AND at_us>=?"); orphan_args.push(since); }
+    if let Some(ref until)=until { orphan_filter.push_str(" AND at_us<=?"); orphan_args.push(until); }
+ }
+ let orphans:i64=if use_rollups && f.model.is_none() && f.provider.is_none() && since.is_none() && until.is_none() {
+   s.conn.query_row(&format!("SELECT coalesce(sum(n),0)::BIGINT FROM (SELECT * FROM analytics_threads WHERE {filter}) r
+       WHERE NOT EXISTS(SELECT 1 FROM analytics_records t WHERE t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id)"),orphan_args.as_slice(),|r|r.get(0))?
+ } else { s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM {orphan_scope} WHERE {orphan_filter}) r
    WHERE r.thread_id<>'' AND r.kind<>'thread' AND NOT EXISTS(
       SELECT 1 FROM {index} t WHERE t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id
-   )"),args.as_slice(),|r|r.get(0))?;
+   )"),orphan_args.as_slice(),|r|r.get(0))? };
  let mut report=json!({"data":data,"capture_quality":"partial","checkpoints":checkpoints,"project_checkpoints":project_checkpoints,"import_reports":reports,"sync_progress":progress,"missing_thread_relationships":orphans,"unavailable_fields":["first_token_at","historical_quota"],"partial_fields":["legacy_messages_without_terminal_runs","historical_tools","provider_turn_tokens","native_subagent_tokens","resolved_model","cost"],"quota_status":"unsupported_adapter","null_semantics":"null means unavailable, never zero"});
  if f.instance.is_some() || f.status.is_some() {
    report["scope_reason"]=json!("Record coverage follows the selected machine and run status. Collector checkpoints and import reports remain installation-wide across all machines and run statuses.");
@@ -356,13 +396,13 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  // The latest reading per provider and window. Once its reset has passed, what is left is unknown until the next reading.
  "quota/current"=>current_quota(s,clock)?,
  // One row per window that reset or will reset. The last reading before a reset is the most that is known to have been used.
- "quota/windows"=>window_coverage(s,s.rows(&format!("WITH w AS (SELECT provider,window_kind,reset_at,max(used_percent) peak,arg_max(used_percent,sampled_at) last_used,min(sampled_at) first_at,max(sampled_at) last_at,count(*) n,any_value(window_minutes) window_minutes,list(sampled_at ORDER BY sampled_at) times FROM quota_samples GROUP BY provider,window_kind,reset_at), e AS (SELECT *, runtrace_time_us(reset_at)<={now} OR EXISTS (SELECT 1 FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) ended, CASE WHEN runtrace_time_us(reset_at)>{now} THEN (SELECT min(later.first_at) FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) END ended_early_at FROM w) SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'ended',ended,'ended_early_at',ended_early_at,'peak_used_percentage',peak,'unused_percentage_before_reset',CASE WHEN ended THEN 100-last_used END,'first_sample_at',first_at,'last_sample_at',last_at,'samples',n,'window_minutes',window_minutes,'sample_times',times,'limit_hits',(SELECT count(*) FROM quota_events x WHERE x.provider=e.provider AND x.reset_at=e.reset_at))::VARCHAR FROM e ORDER BY reset_at DESC LIMIT 200"),&[])?)?,
+ "quota/windows"=>window_coverage(s,s.rows(&format!("WITH w AS (SELECT provider,window_kind,reset_at,max(used_percent) peak,arg_max(used_percent,sampled_at) last_used,min(sampled_at) first_at,max(sampled_at) last_at,count(*) n,arg_min(window_minutes,sampled_at) window_minutes,list(sampled_at ORDER BY sampled_at) times FROM quota_samples GROUP BY provider,window_kind,reset_at), e AS (SELECT *, runtrace_time_us(reset_at)<={now} OR EXISTS (SELECT 1 FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) ended, CASE WHEN runtrace_time_us(reset_at)>{now} THEN (SELECT min(later.first_at) FROM w later WHERE later.provider=w.provider AND later.window_kind=w.window_kind AND later.first_at>w.last_at AND later.reset_at<>w.reset_at) END ended_early_at FROM w) SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'ended',ended,'ended_early_at',ended_early_at,'peak_used_percentage',peak,'unused_percentage_before_reset',CASE WHEN ended THEN 100-last_used END,'first_sample_at',first_at,'last_sample_at',last_at,'samples',n,'window_minutes',window_minutes,'sample_times',times,'limit_hits',(SELECT count(*) FROM quota_events x WHERE x.provider=e.provider AND x.reset_at=e.reset_at))::VARCHAR FROM e ORDER BY reset_at DESC,provider,window_kind LIMIT 200"),&[])?)?,
  "quota/notifications"=>s.setting("quota:notifications").map(|v|serde_json::from_str(&v)).transpose()?.into_iter().collect(),
  // What T3 last heard from every harness about its limits, as read on the last sync.
  "quota/live"=>live_quota(s,clock)?,
  // Every time a provider refused work for a reached limit, grouped by the reset it was waiting for.
- "quota/resets"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'first_hit_at',min(happened_at),'last_hit_at',max(happened_at),'hits',count(*),'capture_quality','partial')::VARCHAR FROM quota_events GROUP BY provider,window_kind,reset_at ORDER BY min(happened_at) DESC LIMIT 200",&[])?,
- "quota/samples"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'sampled_at',sampled_at,'used_percentage',used_percent,'reset_at',reset_at)::VARCHAR FROM quota_samples WHERE (? IS NULL OR runtrace_time_us(sampled_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(sampled_at)<=runtrace_time_us(?)) ORDER BY sampled_at",&[&f.since,&f.since,&f.until,&f.until])?,
+ "quota/resets"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'reset_at',reset_at,'first_hit_at',min(happened_at),'last_hit_at',max(happened_at),'hits',count(*),'capture_quality','partial')::VARCHAR FROM quota_events GROUP BY provider,window_kind,reset_at ORDER BY min(happened_at) DESC,provider,window_kind,reset_at LIMIT 200",&[])?,
+ "quota/samples"=>s.rows("SELECT json_object('provider',provider,'window',window_kind,'sampled_at',sampled_at,'used_percentage',used_percent,'reset_at',reset_at)::VARCHAR FROM quota_samples WHERE (? IS NULL OR runtrace_time_us(sampled_at)>=runtrace_time_us(?)) AND (? IS NULL OR runtrace_time_us(sampled_at)<=runtrace_time_us(?)) ORDER BY sampled_at,provider,window_kind",&[&f.since,&f.since,&f.until,&f.until])?,
  "projects"|"threads"|"tool-calls"|"agents"|"model-turns"|"search"|"timeline"=>{
     let timeline_kind=if name=="timeline"{f.kind.clone().unwrap_or_default()}else{String::new()};
     let kind=match name{"projects"=>"project","threads"=>"thread","tool-calls"=>"tool","agents"=>"agent","model-turns"=>"model_turn",_=>timeline_kind.as_str()};
@@ -388,13 +428,25 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let fields=if lean_turn {lean} else {full_fields};
     let read=|sql:&str,args:&[&dyn duckdb::ToSql]| if full && !lean_turn {full_record_rows(s,sql,args)} else {s.rows(sql,args)};
     let mut predicate=format!("{filter} AND (?='' OR kind=?) AND (? IS NULL OR source_id=? OR thread_id=?) AND (? IS NULL OR search_text LIKE lower(?))");
+    let signature=if scope.materialized { f.q.as_deref().and_then(crate::search_index::needle) } else { None };
+    if let Some(ref signature)=signature {
+      predicate.push_str(" AND (search_signature & CAST(? AS UHUGEINT))=CAST(? AS UHUGEINT)");
+      a.extend([signature as &dyn duckdb::ToSql, signature]);
+    }
     if let Some((ref at, ref id)) = boundary {
-      let key = format!("coalesce(runtrace_time_us(occurred_at),CAST('{NULL_PAGE_TIME}' AS BIGINT))");
+      let key = format!("coalesce({time_key},CAST('{NULL_PAGE_TIME}' AS BIGINT))");
       predicate.push_str(&format!(" AND ({key}<? OR ({key}=? AND id>?))"));
       a.extend([at as &dyn duckdb::ToSql, at, id]);
     }
     let mut page_source="records".to_string();
-    if f.status.is_none() && f.harness.is_none() && f.id.is_none()
+    let mut fetch_source="records".to_string();
+    if let Some(id)=f.id.as_ref().filter(|_| scope.materialized) {
+        // DuckDB can use each single-column index independently.
+        page_source="(SELECT * FROM records WHERE source_id=? UNION ALL
+            SELECT * FROM records WHERE thread_id=? AND source_id<>?)".to_string();
+        a.splice(..0,[id as &dyn duckdb::ToSql,id,id]);
+    }
+    if !scope.materialized && f.status.is_none() && f.harness.is_none() && f.id.is_none()
         && let Some(latest_cold) = crate::cold::latest_cold_record(s, kind)?
         && since.is_none_or(|since| since <= latest_cold)
         && until.is_none_or(|until| until > latest_cold) {
@@ -408,6 +460,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
             "SELECT EXISTS(SELECT 1 FROM {native} WHERE {predicate}
                           AND runtrace_time_us(occurred_at)>? LIMIT 1 OFFSET ?)"
         ), args.as_slice(), |row| row.get(0))? {
+            fetch_source=native.clone();
             page_source=native;
         }
     }
@@ -415,20 +468,38 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     // Measured narrow late-fetch helps small tool pages. Large IN lists force
     // costly random reads. Bulk pages materialize narrow IDs, then join once;
     // this keeps large JSON out of the offset TopN memory at the shared budget.
-    if name=="tool-calls" && limit<=100 {
-      let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?");
+    if scope.materialized && full && !lean_turn {
+      let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
+      let ids:Vec<String>=s.conn.prepare(&sql)?.query_map(a.as_slice(),|r|r.get(0))?.collect::<duckdb::Result<_>>()?;
+      if ids.is_empty() { vec![] } else {
+        let raw=crate::cold::source_for(&s.conn,"records",s.content_retention_days,&crate::cold::RecordScope {ids:&ids,..Default::default()})?;
+        let placeholders=std::iter::repeat_n("?",ids.len()).collect::<Vec<_>>().join(",");
+        let selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
+        let selection=format!("SELECT * FROM {raw} WHERE id IN ({placeholders})");
+        let order="ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id";
+        if with_turn_cost {
+          read(&format!("WITH cost_input AS ({selection}), {} SELECT {fields} FROM costed {order}",crate::read_model::cost_ctes(s)),&selected)?
+        } else {
+          read(&format!("SELECT {fields} FROM ({selection}) page {order}"),&selected)?
+        }
+      }
+    } else if name=="tool-calls" && limit<=100 {
+      let sql=format!("SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
       let ids:Vec<String>=s.conn.prepare(&sql)?.query_map(a.as_slice(),|r|r.get(0))?.collect::<duckdb::Result<_>>()?;
       if ids.is_empty() { vec![] } else {
         let placeholders=std::iter::repeat_n("?",ids.len()).collect::<Vec<_>>().join(",");
         let selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
-        read(&format!("SELECT {fields} FROM {page_source} WHERE id IN ({placeholders}) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&selected)?
+        read(&format!("SELECT {fields} FROM {fetch_source} WHERE id IN ({placeholders}) ORDER BY {time_key} DESC NULLS LAST,id"),&selected)?
       }
+    } else if name=="tool-calls" && scope.materialized {
+      read(&format!("SELECT {fields} FROM (SELECT * FROM {page_source} WHERE {predicate}
+          ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY {time_key} DESC NULLS LAST,id"),&a)?
     } else if name=="tool-calls" {
-      read(&format!("WITH selected_page AS MATERIALIZED (SELECT id FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) SELECT {fields} FROM {page_source} JOIN selected_page USING(id) ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
+      read(&format!("WITH selected_page AS MATERIALIZED (SELECT id FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?) SELECT {fields} FROM {page_source} JOIN selected_page USING(id) ORDER BY {time_key} DESC NULLS LAST,id"),&a)?
     } else if with_turn_cost {
-      read(&format!("WITH cost_input AS (SELECT * FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?), {} SELECT {fields} FROM costed ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id",cost::ctes()),&a)?
+      read(&format!("WITH cost_input AS (SELECT * FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?), {} SELECT {fields} FROM costed ORDER BY {time_key} DESC NULLS LAST,id",crate::read_model::cost_ctes(s)),&a)?
     } else {
-      read(&format!("SELECT {fields} FROM (SELECT * FROM {page_source} WHERE {predicate} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id"),&a)?
+      read(&format!("SELECT {fields} FROM (SELECT * FROM {page_source} WHERE {predicate} ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?) page ORDER BY {time_key} DESC NULLS LAST,id"),&a)?
     }
  },
  _=>anyhow::bail!("Unknown analytics operation")};
@@ -439,8 +510,8 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
             data.extend(cost);
         }
     }
-    if !rows.is_empty() {
-        add_cost_totals(s, name, filter, &args, &mut rows)?;
+    if !rows.is_empty() && !use_rollups {
+        add_cost_totals(s, name, f, filter, &args, &mut rows)?;
     }
     let next = if f.cursor.is_some() {
         Some(
@@ -474,6 +545,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
 fn add_cost_totals(
     s: &Store,
     name: &str,
+    f: &Filter,
     filter: &str,
     args: &[&dyn duckdb::ToSql],
     rows: &mut [Value],
@@ -504,19 +576,44 @@ fn add_cost_totals(
     let keys = serde_json::to_string(&keys)?;
     let mut params = args.to_vec();
     params.push(&keys);
-    let totals = s.rows(
-        &format!(
+    let summary_source = if s.analytics_ready()
+        && f.since.is_none()
+        && f.until.is_none()
+        && f.harness.is_none()
+        && f.status.is_none()
+    {
+        match name {
+            "threads" => Some(format!(
+                "SELECT * FROM analytics_thread_hours WHERE {filter}"
+            )),
+            "projects" => Some(format!("SELECT * FROM analytics_hours WHERE {filter}")),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let sql = if let Some(input) = summary_source.as_deref() {
+        format!(
+            "WITH h AS ({input})
+            SELECT json_object('key', {key_sql}::VARCHAR, 'total', {})::VARCHAR FROM h
+            WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'
+              AND {key_sql}::VARCHAR IN (SELECT unnest(json_extract(?,'$[*]'))::VARCHAR)
+            GROUP BY {key_sql}",
+            cost::bucket_totals_json()
+        )
+    } else {
+        format!(
             "WITH cost_input AS (
            SELECT *, {key_sql}::VARCHAR AS cost_group FROM records
            WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND {filter}
              AND {key_sql}::VARCHAR IN (SELECT unnest(json_extract(?,'$[*]'))::VARCHAR)
          ), {}
          SELECT json_object('key',cost_group,'total',{})::VARCHAR FROM costed GROUP BY cost_group",
-            cost::ctes(),
+            crate::read_model::cost_ctes(s),
             cost::totals_json()
-        ),
-        &params,
-    )?;
+        )
+    };
+    let totals = s.rows(&sql, &params)?;
     let mut by_key: std::collections::HashMap<_, _> = totals
         .into_iter()
         .filter_map(|mut row| Some((row["key"].as_str()?.to_owned(), row["total"].take())))
@@ -540,14 +637,25 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
     let mut args = args.to_vec();
     args.push(&f.id);
     let scope = format!("WITH cost_input AS (SELECT * FROM records WHERE {filter} AND thread_id=?
-        AND kind IN ('model_turn','run','tool') AND capture_source IS DISTINCT FROM 'session_logs'), {}", cost::ctes());
-    let summary = s.rows(
-        &format!(
+        AND kind IN ('model_turn','run','tool') AND capture_source IS DISTINCT FROM 'session_logs'), {}", crate::read_model::cost_ctes(s));
+    let summary_sql = if s.analytics_ready()
+        && f.since.is_none()
+        && f.until.is_none()
+        && f.harness.is_none()
+        && f.status.is_none()
+    {
+        format!(
+            "SELECT {}::VARCHAR FROM analytics_thread_hours WHERE {filter} AND thread_id=?
+            AND kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'",
+            cost::bucket_totals_json()
+        )
+    } else {
+        format!(
             "{scope} SELECT {}::VARCHAR FROM costed WHERE kind='model_turn'",
             cost::totals_json()
-        ),
-        &args,
-    )?;
+        )
+    };
+    let summary = s.rows(&summary_sql, &args)?;
     let limit = f.limit.unwrap_or(100);
     let offset = f.offset.unwrap_or(0);
     args.extend([&limit as &dyn duckdb::ToSql, &offset]);
@@ -573,12 +681,17 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
 /// A conversation's run ordinal does not measure retries. Only explicit attempt
 /// ordinals count, and a missing ordinal makes that thread's retry rate unknown.
 fn efficiency(s: &Store, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Vec<Value>> {
+    let attempts = if s.analytics_ready() {
+        "attempt_coverage AS coverage, reattempts, steering"
+    } else {
+        "CASE WHEN kind='run' THEN json_extract_string(preview_doc,'$.attempts.coverage') END coverage,
+      CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.reattempts') AS BIGINT) END reattempts,
+      CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.steering_restarts') AS BIGINT) END steering"
+    };
     s.rows(&format!(r#"
 WITH scoped AS MATERIALIZED (
     SELECT instance_id,thread_id,run_id,kind,capture_source,
-      CASE WHEN kind='run' THEN json_extract_string(preview_doc,'$.attempts.coverage') END coverage,
-      CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.reattempts') AS BIGINT) END reattempts,
-      CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.steering_restarts') AS BIGINT) END steering
+      {attempts}
     FROM records WHERE kind IN ('run','model_turn','tool') AND {filter}
 ), turns AS (
     SELECT instance_id,run_id,count(*) n FROM scoped

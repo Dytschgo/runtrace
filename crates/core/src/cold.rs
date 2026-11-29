@@ -264,11 +264,13 @@ pub(crate) struct RecordScope<'a> {
     pub until: Option<i64>,
     pub kinds: &'a [&'a str],
     pub identity: Option<&'a str>,
+    pub ids: &'a [String],
     pub facts_only: bool,
     pub needs_cost_evidence: bool,
+    pub materialized: bool,
 }
 
-fn source_for(
+pub(crate) fn source_for(
     conn: &Connection,
     name: &str,
     content_days: i64,
@@ -280,6 +282,12 @@ fn source_for(
     let tombstones = format!("{catalog}.main.tombstones");
     let mut manifest =
         "SELECT m.generation,m.path FROM cold_segments m WHERE m.table_name=?".to_string();
+    let ids = scope
+        .ids
+        .iter()
+        .map(|id| literal(id))
+        .collect::<Vec<_>>()
+        .join(",");
     if name == "records" {
         if scope.since.is_some() || scope.until.is_some() || !scope.kinds.is_empty() {
             let identity = "b.generation=m.generation AND b.sha256=m.sha256";
@@ -309,6 +317,11 @@ fn source_for(
                 " AND m.generation IN (SELECT generation FROM cold_record_keys WHERE source_id={id} OR thread_id={id})"
             ));
         }
+        if !ids.is_empty() {
+            manifest.push_str(&format!(
+                " AND m.generation IN (SELECT generation FROM cold_record_keys WHERE id IN ({ids}))"
+            ));
+        }
     }
     manifest.push_str(" ORDER BY m.generation");
     let files: Vec<(i64, String)> = conn
@@ -319,8 +332,11 @@ fn source_for(
         return Ok(native);
     }
     let columns: Vec<String> = conn
-        .prepare(&format!("PRAGMA table_info('{}')", name))?
-        .query_map([], |r| r.get(1))?
+        .prepare(
+            "SELECT column_name FROM duckdb_columns() WHERE database_name=current_database()
+            AND schema_name='main' AND table_name=? ORDER BY column_index",
+        )?
+        .query_map([name], |r| r.get(0))?
         .collect::<duckdb::Result<_>>()?;
     // A current key exists for every physical record when the counts match:
     // publication adds a key for each row and updates it on replacement.
@@ -362,6 +378,9 @@ fn source_for(
         if let Some(id) = scope.identity {
             let id = literal(id);
             index_filter.push_str(&format!(" AND (l.source_id={id} OR l.thread_id={id})"));
+        }
+        if !ids.is_empty() {
+            index_filter.push_str(&format!(" AND l.id IN ({ids})"));
         }
     }
     let same = |left: &str, right: &str| {
@@ -417,9 +436,18 @@ fn source_for(
             same("c", "l")
         )
     };
+    let (selected_cold, selected_hot) = if ids.is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            format!("AND c.id IN ({ids})"),
+            format!("WHERE id IN ({ids})"),
+        )
+    };
     Ok(format!(
         "(WITH cold_raw AS NOT MATERIALIZED ({raw}) SELECT {projection} FROM cold_raw c {join}
-         WHERE NOT EXISTS(SELECT 1 FROM {native} h WHERE {}) {purge} UNION ALL SELECT * FROM {native})",
+         WHERE NOT EXISTS(SELECT 1 FROM {native} h WHERE {}) {purge} {selected_cold}
+         UNION ALL SELECT * FROM {native} {selected_hot})",
         same("c", "h")
     ))
 }
@@ -469,6 +497,11 @@ fn install_selected(
     let mut installed = vec![];
     for name in tables {
         let spec = table(name)?;
+        if spec.name == "records" && scope.materialized {
+            crate::read_model::record_view(s)?;
+            installed.push(spec.name);
+            continue;
+        }
         let unpruned = RecordScope {
             facts_only: scope.facts_only,
             ..RecordScope::default()
@@ -580,7 +613,7 @@ fn compact_selected(
     let _writer = s.archive_files.write()?;
     let archive_directory = archive_directory(c, true)?.context("Archive directory missing")?;
     recover_files(c, s, &archive_directory)?;
-    crate::storage::retain_content(&s.conn, c.storage.content_retention_days)?;
+    s.retain_record_content(c.storage.content_retention_days)?;
     let cutoff = match selection {
         Selection::Age(at) => Some(at),
         Selection::Batch(_) => None,

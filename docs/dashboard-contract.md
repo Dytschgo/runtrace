@@ -150,3 +150,24 @@ because the source supplies tool metadata and status without billing.
 `timeline` accept `cursor=start` for the first keyset page. Reuse the same
 filters and pass the returned `next_cursor` for the next page. A null cursor
 marks the end. A cursor cannot be combined with a nonzero offset.
+
+## Analytics storage
+
+Runtrace builds derived analytics tables on the first `serve` or `migrate`
+after an upgrade. They cover current logical records across DuckDB and the
+cold archive. Record corrections refresh the old and new partitions in the
+writer transaction. Eviction moves the source record without changing its
+summary. Purge removes it from search and summaries. Snapshot restore refreshes
+existing derived tables in its transaction. A fresh restore builds the derived
+tables before the service starts serving analytics.
+
+Hourly summaries retain duration samples for exact median and p95 values.
+Queries with partial hours read matching facts in the boundary hours. Turn
+costs are stored in integer units of $0.0000000001. New request evidence
+refreshes affected turns, including turns whose inferred cache-write duration
+can change. The response cache checks changed record scopes against each
+query's filters. An unrelated commit can leave a cached response usable.
+
+Search uses signatures of retained redacted text to narrow substring matches.
+The final match uses the same case-insensitive SQL pattern as before. Full
+pages use selected record IDs to read only the applicable archive segments.

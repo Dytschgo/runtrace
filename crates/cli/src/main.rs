@@ -359,6 +359,9 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Command::Serve) {
         update::test_faults::after_open(&s)?;
     }
+    if matches!(cli.command, Command::Serve | Command::Migrate) {
+        s.enable_analytics()?;
+    }
     if let Command::Import { threads, .. } = &cli.command {
         s.conn.execute_batch(&format!(
             "SET threads={threads}; SET force_compression='uncompressed'"

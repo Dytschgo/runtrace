@@ -20,22 +20,12 @@ pub struct Queries {
     stores: Mutex<Vec<Store>>,
     permits: Arc<Semaphore>,
     revision: AnalyticsRevision,
-    cache: Mutex<Cache>,
+    cache: Mutex<HashMap<(String, Filter), Entry>>,
 }
 
-#[derive(Default)]
-struct Cache {
+struct Entry {
     revision: u64,
-    entries: HashMap<(String, Filter), Bytes>,
-}
-
-impl Cache {
-    fn advance(&mut self, revision: u64) {
-        if revision > self.revision {
-            self.entries.clear();
-            self.revision = revision;
-        }
-    }
+    bytes: Bytes,
 }
 
 struct Reader<'a> {
@@ -62,22 +52,19 @@ impl Queries {
             stores: Mutex::new(stores),
             permits: Arc::new(Semaphore::new(READERS)),
             revision,
-            cache: Mutex::new(Cache::default()),
+            cache: Mutex::new(HashMap::new()),
         })
     }
 
     pub async fn get(self: Arc<Self>, name: String, filter: Filter) -> Result<Bytes> {
         let revision = self.revision.current();
         let key = cache_key(&name, &filter);
-        if let Some(key) = &key {
-            let mut cache = self.cache.lock().unwrap();
-            cache.advance(revision);
-            if cache.revision == revision
-                && self.revision.current() == revision
-                && let Some(bytes) = cache.entries.get(key)
-            {
-                return Ok(bytes.clone());
-            }
+        if let Some(key) = &key
+            && let Some(entry) = self.cache.lock().unwrap().get_mut(key)
+            && self.revision.reusable(entry.revision, &name, &filter)
+        {
+            entry.revision = revision;
+            return Ok(entry.bytes.clone());
         }
         let permit = self.permits.clone().acquire_owned().await?;
         tokio::task::spawn_blocking(move || {
@@ -97,13 +84,25 @@ impl Queries {
             let bytes = Bytes::from(serde_json::to_vec(&result)?);
             if let Some(key) = key
                 && bytes.len() <= CACHE_VALUE_BYTES
-                && self.revision.current() == revision
+                && self.revision.reusable(revision, &name, &filter)
             {
                 let mut cache = self.cache.lock().unwrap();
-                cache.advance(revision);
-                if cache.revision == revision && cache.entries.len() < CACHE_ENTRIES {
-                    cache.entries.insert(key, bytes.clone());
+                if cache.len() >= CACHE_ENTRIES
+                    && !cache.contains_key(&key)
+                    && let Some(oldest) = cache
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.revision)
+                        .map(|(key, _)| key.clone())
+                {
+                    cache.remove(&oldest);
                 }
+                cache.insert(
+                    key,
+                    Entry {
+                        revision,
+                        bytes: bytes.clone(),
+                    },
+                );
             }
             Ok(bytes)
         })

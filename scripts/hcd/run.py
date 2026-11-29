@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import datetime as dt
+import datetime as dt
 import hashlib
 import http.client
 import json
@@ -20,7 +21,7 @@ from common import (SOURCE, config, executable, inside, iso, isolated_env, read_
                     store_path, utcnow, write_json)
 from generate import DATABASE, connect
 import live_source
-from workload import DASHBOARD, plan
+from workload import BUDGET_ESTIMATE, BUDGET_PROVIDER, DASHBOARD, plan
 
 
 ANCHORS = {"M2": 2000.0, "M3": 3000.0}
@@ -245,6 +246,15 @@ def run(args, root, source, directory, fixture):
         binary_sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     copy_fixture(root, source, directory)
     path = config(directory, args.port, collect=True)
+    with connect(directory / DATABASE) as db:
+        at = utcnow()
+        db.execute("""INSERT INTO quota_samples BY NAME SELECT ? AS provider,
+                     'five_hour' AS window_kind, ? AS sampled_at, ? AS reset_at,
+                     15.0 AS used_percent, 300 AS window_minutes, 'synthetic' AS source""",
+                   [BUDGET_PROVIDER, iso(at), iso(at + dt.timedelta(hours=5))])
+        db.execute("CHECKPOINT")
+    with path.open("a", encoding="utf-8") as settings:
+        settings.write("\n[budget]\nmax_quota_age_seconds = 3600\n")
     env = isolated_env(directory)
     sqlite = directory / SOURCE
     sqlite.parent.mkdir(parents=True)
@@ -312,7 +322,24 @@ def run(args, root, source, directory, fixture):
                 return measure(item, server, args.port, mcp, deadline, startup_error)
 
             def run_tools(items):
-                return [request(item) for item in items]
+                results = []
+                for item in items:
+                    if startup_error is None and item["operation"] in {"report_spend", "release_spend"}:
+                        setup_deadline = min(deadline, time.monotonic() + CLIENT_TIMEOUT)
+                        try:
+                            mcp.open(setup_deadline)
+                            reply, _ = mcp.rpc("tools/call", {"name": "can_i_spend", "arguments": {
+                                "provider": BUDGET_PROVIDER, "estimate": BUDGET_ESTIMATE}}, setup_deadline)
+                            decision = json.loads(reply["result"]["content"][0]["text"])
+                            reservation = decision.get("reservation_id")
+                            if not reservation:
+                                raise ValueError(decision.get("reason", "Budget reservation was unavailable"))
+                            item["arguments"]["reservation_id"] = reservation
+                        except (OSError, EOFError, ValueError, KeyError) as error:
+                            results.append(outcome(item, "budget_setup_error", detail=str(error)))
+                            continue
+                    results.append(request(item))
+                return results
 
             with (ThreadPoolExecutor(max_workers=HTTP_WORKERS) as http_workers,
                   ThreadPoolExecutor(max_workers=1) as mcp_worker):

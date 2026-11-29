@@ -1,0 +1,251 @@
+//! Exact hourly summaries. Time predicates replace the two edge buckets with
+//! aggregates over their matching records, so a partial hour is never rounded.
+use crate::{analytics::Filter, storage::Store};
+use anyhow::Result;
+use serde_json::Value;
+
+const HOUR: i64 = 3_600_000_000;
+const COORDINATES: &str = "bucket,instance_id,project_id";
+
+pub(crate) fn bucket_sql() -> String {
+    format!("at_us // {HOUR}")
+}
+
+fn summarize(predicate: &str, expiry: Option<i64>, per_thread: bool) -> String {
+    let thread = if per_thread { "thread_id," } else { "" };
+    let chars = expiry.map_or_else(
+        || "redacted_characters".to_string(),
+        |at| format!("CASE WHEN at_us<{at} THEN NULL ELSE redacted_characters END"),
+    );
+    format!(
+        "SELECT bucket,hour_key,kind,instance_id,project_id,{thread}model,provider_family,
+            capture_source,capture_quality,status,tool_name,tool_category,
+            cost_status,request_reconciliation,count(*) n,
+            sum(input_tokens) FILTER (WHERE kind='model_turn') input_tokens,
+            sum(cached_input_tokens) FILTER (WHERE kind='model_turn') cached_input_tokens,
+            sum(cache_write_tokens) FILTER (WHERE kind='model_turn') cache_write_tokens,
+            sum(output_tokens) FILTER (WHERE kind='model_turn') output_tokens,
+            sum(reasoning_tokens) FILTER (WHERE kind='model_turn') reasoning_tokens,
+            sum(total_tokens) FILTER (WHERE kind='model_turn') total_tokens,
+            count(total_tokens) reported_turns,
+            count(cache_write_tokens) cache_write_observed_turns,
+            count(*) FILTER (WHERE usage_status='complete') complete_usage_turns,
+            count(*) FILTER (WHERE coalesce(input_tokens,cached_input_tokens,cache_write_tokens,output_tokens,reasoning_tokens) IS NOT NULL) turns_with_usage,
+            list(duration_ms) FILTER (WHERE duration_ms IS NOT NULL) durations,
+            count(duration_ms) timed,max(duration_ms) max_ms,
+            count(exit_code) exit_known,count(*) FILTER (WHERE exit_code<>0) non_zero,
+            sum({chars}) chars,
+            sum(units_total) units_total,sum(units_input) units_input,
+            sum(units_cached_input) units_cached_input,sum(units_cache_write) units_cache_write,
+            sum(units_output) units_output,sum(units_reasoning) units_reasoning
+         FROM analytics_records r LEFT JOIN analytics_costs c USING(id,payload_hash)
+         WHERE {predicate} GROUP BY ALL"
+    )
+}
+
+pub(crate) fn rebuild(s: &Store) -> Result<()> {
+    s.conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS analytics_hours;
+         CREATE TABLE analytics_hours AS {} ORDER BY kind,bucket,project_id;
+         DROP TABLE IF EXISTS analytics_thread_hours;
+         CREATE TABLE analytics_thread_hours AS {} ORDER BY kind,instance_id,thread_id,bucket;
+         DROP TABLE IF EXISTS analytics_threads;
+         CREATE TABLE analytics_threads AS {} ORDER BY instance_id,project_id,thread_id",
+        summarize("true", None, false),
+        summarize("true", None, true),
+        summarize_threads("true"),
+    ))?;
+    Ok(())
+}
+
+pub(crate) fn start_refresh(conn: &duckdb::Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE TEMP TABLE IF NOT EXISTS analytics_dirty_hours AS
+           SELECT {COORDINATES} FROM analytics_records LIMIT 0;
+         DELETE FROM analytics_dirty_hours;
+         INSERT INTO analytics_dirty_hours SELECT DISTINCT {COORDINATES}
+         FROM analytics_records WHERE id IN (SELECT id FROM analytics_changes);
+         CREATE TEMP TABLE IF NOT EXISTS analytics_dirty_threads AS
+           SELECT instance_id,thread_id FROM analytics_records LIMIT 0;
+         DELETE FROM analytics_dirty_threads;
+         INSERT INTO analytics_dirty_threads SELECT DISTINCT instance_id,thread_id
+           FROM analytics_records WHERE id IN (SELECT id FROM analytics_changes)
+           AND nullif(thread_id,'') IS NOT NULL"
+    ))?;
+    Ok(())
+}
+
+pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Result<()> {
+    let on = "a.bucket IS NOT DISTINCT FROM d.bucket
+        AND a.instance_id=d.instance_id AND a.project_id IS NOT DISTINCT FROM d.project_id";
+    let dirty = format!("EXISTS(SELECT 1 FROM analytics_dirty_hours d WHERE {on})");
+    let dirty_thread =
+        "(instance_id,thread_id) IN (SELECT (instance_id,thread_id) FROM analytics_dirty_threads)";
+    conn.execute_batch(&format!(
+        "INSERT INTO analytics_dirty_hours SELECT DISTINCT {COORDINATES}
+           FROM analytics_records WHERE {repriced};
+         DELETE FROM analytics_hours a WHERE {dirty};
+         INSERT INTO analytics_hours {};
+         DELETE FROM analytics_thread_hours a WHERE {dirty};
+         INSERT INTO analytics_thread_hours {};
+         INSERT INTO analytics_dirty_threads SELECT DISTINCT instance_id,thread_id
+           FROM analytics_records WHERE id IN (SELECT id FROM analytics_changes)
+           AND nullif(thread_id,'') IS NOT NULL;
+         DELETE FROM analytics_threads WHERE {dirty_thread};
+         INSERT INTO analytics_threads {}",
+        summarize(&dirty.replace("a.", "r."), None, false),
+        summarize(&dirty.replace("a.", "r."), None, true),
+        summarize_threads(dirty_thread),
+    ))?;
+    Ok(())
+}
+
+fn summarize_threads(predicate: &str) -> String {
+    format!(
+        "SELECT instance_id,project_id,thread_id,count(*) n,max(at_us) last_activity_us
+        FROM analytics_records WHERE nullif(thread_id,'') IS NOT NULL AND kind<>'thread'
+        AND {predicate} GROUP BY ALL"
+    )
+}
+
+pub(crate) fn supports(name: &str, f: &Filter) -> bool {
+    f.harness.is_none()
+        && f.status.is_none()
+        && matches!(
+            name,
+            "overview"
+                | "activity/hourly"
+                | "models"
+                | "usage/projects"
+                | "usage/machines"
+                | "usage/tools"
+                | "usage/tool-hours"
+                | "usage/tool-summary"
+                | "cost/coverage"
+                | "data-quality"
+        )
+}
+
+pub(crate) fn scoped(
+    filters: &str,
+    since: Option<i64>,
+    until: Option<i64>,
+    expiry: Option<i64>,
+) -> String {
+    let mut predicate = vec![filters.to_string()];
+    let mut edges = Vec::new();
+    let mut raw = vec!["true".to_string()];
+    for (time, comparator) in [(since, ">="), (until, "<=")] {
+        if let Some(time) = time {
+            let hour = time / HOUR;
+            predicate.push(format!("bucket {comparator} {hour}"));
+            edges.push(hour);
+            raw.push(format!("at_us {comparator} {time}"));
+        }
+    }
+    let columns = if let Some(at) = expiry {
+        let bucket = at / HOUR;
+        edges.push(bucket);
+        format!("* REPLACE(CASE WHEN bucket<{bucket} THEN NULL ELSE chars END AS chars)")
+    } else {
+        "*".to_string()
+    };
+    let middle = predicate.join(" AND ");
+    if edges.is_empty() {
+        return format!("SELECT * FROM analytics_hours WHERE {middle}");
+    }
+    let edges = edges
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let boundary = summarize(
+        &format!("bucket IN ({edges}) AND {}", raw.join(" AND ")),
+        expiry,
+        false,
+    );
+    format!("SELECT {columns} FROM analytics_hours WHERE {middle} AND (bucket IS NULL OR bucket NOT IN ({edges}))
+             UNION ALL SELECT * FROM ({boundary}) edges WHERE {filters}")
+}
+
+const TURN: &str = "kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'";
+
+pub(crate) fn read(
+    s: &Store,
+    name: &str,
+    input: &str,
+    args: &[&dyn duckdb::ToSql],
+) -> Result<Vec<Value>> {
+    let costs = crate::cost::bucket_cost_fields(TURN);
+    let query = match name {
+        "overview" => format!("SELECT json_object('kind',kind,'count',sum(n),{costs})::VARCHAR FROM h
+            WHERE NOT (kind='model_turn' AND capture_source IS NOT DISTINCT FROM 'session_logs') GROUP BY kind ORDER BY kind"),
+        "activity/hourly" => format!("SELECT json_object('hour',hour_key||':00:00Z','prompts',
+            coalesce(sum(n) FILTER(WHERE kind='prompt'),0),{costs})::VARCHAR FROM h
+            WHERE kind='prompt' OR ({TURN}) GROUP BY hour_key ORDER BY hour_key LIMIT 500"),
+        "models" => format!("SELECT json_object('model',model,'calls',NULL,
+            'observed_runs',coalesce(sum(n) FILTER(WHERE kind='run'),0),
+            'observed_provider_turns',coalesce(sum(n) FILTER(WHERE {TURN}),0),
+            'session_log_blocks',coalesce(sum(n) FILTER(WHERE kind='model_turn' AND capture_source='session_logs'),0),
+            'input_tokens',sum(input_tokens),'cached_input_tokens',sum(cached_input_tokens),
+            'cache_write_tokens',sum(cache_write_tokens),
+            'cache_write_observed_turns',coalesce(sum(cache_write_observed_turns) FILTER(WHERE {TURN}),0),
+            'output_tokens',sum(output_tokens),'reasoning_tokens',sum(reasoning_tokens),'total_tokens',sum(total_tokens),
+            'complete_usage_turns',coalesce(sum(complete_usage_turns) FILTER(WHERE {TURN}),0),
+            'turns_with_usage',coalesce(sum(turns_with_usage) FILTER(WHERE {TURN}),0),
+            'median_latency_ms',list_aggregate(flatten(list(durations) FILTER(WHERE {TURN})),'median'),
+            'p95_latency_ms',list_aggregate(flatten(list(durations) FILTER(WHERE {TURN})),'quantile_cont',0.95),
+            'observed_threads',coalesce(sum(n) FILTER(WHERE kind='thread'),0),
+            'observed_agents',coalesce(sum(n) FILTER(WHERE kind='agent'),0),'capture_quality','partial',{costs})::VARCHAR
+            FROM h WHERE kind IN ('run','model_turn','thread','agent') GROUP BY model
+            HAVING sum(n) FILTER(WHERE kind IN ('run','model_turn'))>0
+            ORDER BY coalesce(sum(n) FILTER(WHERE kind='run'),0) DESC,model ASC NULLS LAST LIMIT 500"),
+        "usage/projects" | "usage/machines" => {
+            let dimension = if name == "usage/projects" { "project_id" } else { "instance_id" };
+            format!("SELECT json_object('dimension','{dimension}','identity',{dimension},
+                'observed_threads',coalesce(sum(n) FILTER(WHERE kind='thread'),0),
+                'observed_prompts',coalesce(sum(n) FILTER(WHERE kind='prompt'),0),
+                'observed_answers',coalesce(sum(n) FILTER(WHERE kind='answer'),0),
+                'observed_runs',coalesce(sum(n) FILTER(WHERE kind='run'),0),
+                'observed_provider_turns',coalesce(sum(n) FILTER(WHERE {TURN}),0),
+                'reported_turns',coalesce(sum(reported_turns) FILTER(WHERE {TURN}),0),
+                'observed_tool_calls',coalesce(sum(n) FILTER(WHERE kind='tool'),0),
+                'observed_agents',coalesce(sum(n) FILTER(WHERE kind='agent'),0),
+                'input_tokens',sum(input_tokens),'output_tokens',sum(output_tokens),'total_tokens',sum(total_tokens),
+                'capture_quality','partial',{costs})::VARCHAR FROM h WHERE {dimension}<>'' GROUP BY {dimension}
+                ORDER BY coalesce(sum(n) FILTER(WHERE kind='prompt'),0) DESC,{dimension} ASC LIMIT 500")
+        }
+        "usage/tools" => "SELECT json_object('name',coalesce(tool_name,'Tool not recorded'),
+            'category',CASE WHEN count(DISTINCT tool_category)>1 THEN 'mixed' ELSE coalesce(min(tool_category),'unknown') END,
+            'calls',sum(n),'failed',coalesce(sum(n) FILTER(WHERE status='failed'),0),
+            'statusKnown',coalesce(sum(n) FILTER(WHERE status IS NOT NULL),0),
+            'p50',list_aggregate(flatten(list(durations)),'median'),
+            'p95',list_aggregate(flatten(list(durations)),'quantile_cont',0.95),
+            'max',max(max_ms),'timed',sum(timed),'chars',coalesce(sum(chars),0),'capture_quality','partial')::VARCHAR
+            FROM h WHERE kind='tool' GROUP BY tool_name ORDER BY sum(n) DESC,tool_name LIMIT 500".to_string(),
+        "usage/tool-summary" => "SELECT json_object('calls',coalesce(sum(n),0),
+            'failed',coalesce(sum(n) FILTER(WHERE status='failed'),0),
+            'statusKnown',coalesce(sum(n) FILTER(WHERE status IS NOT NULL),0),
+            'p50',list_aggregate(flatten(list(durations)),'median'),
+            'p95',list_aggregate(flatten(list(durations)),'quantile_cont',0.95),
+            'timed',coalesce(sum(timed),0),'shell',coalesce(sum(n) FILTER(WHERE tool_category='shell'),0),
+            'exitKnown',coalesce(sum(exit_known) FILTER(WHERE tool_category='shell'),0),
+            'nonZero',coalesce(sum(non_zero) FILTER(WHERE tool_category='shell'),0),'capture_quality','partial')::VARCHAR
+            FROM h WHERE kind='tool'".to_string(),
+        "usage/tool-hours" => "SELECT json_object('hour',hour_key||':00:00Z',
+            'completed',coalesce(sum(n) FILTER(WHERE status='completed'),0),
+            'cancelled',coalesce(sum(n) FILTER(WHERE status='cancelled'),0),
+            'failed',coalesce(sum(n) FILTER(WHERE status='failed'),0),
+            'running',coalesce(sum(n) FILTER(WHERE status='running'),0),
+            'unknown',coalesce(sum(n) FILTER(WHERE status IS NULL OR status NOT IN ('completed','cancelled','failed','running')),0))::VARCHAR
+            FROM h WHERE kind='tool' GROUP BY hour_key ORDER BY hour_key LIMIT 500".to_string(),
+        "cost/coverage" => "SELECT json_object('cost_status',cost_status,'count',sum(n),
+            'reconciled',coalesce(sum(n) FILTER(WHERE request_reconciliation='reconciled'),0),
+            'unreconciled',coalesce(sum(n) FILTER(WHERE request_reconciliation='unreconciled'),0))::VARCHAR
+            FROM h WHERE kind='model_turn' GROUP BY cost_status ORDER BY cost_status".to_string(),
+        "data-quality" => "SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',sum(n))::VARCHAR
+            FROM h GROUP BY kind,capture_quality ORDER BY kind,capture_quality".to_string(),
+        _ => unreachable!("rollup route"),
+    };
+    s.rows(&format!("WITH h AS ({input}) {query}"), args)
+}

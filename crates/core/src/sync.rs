@@ -251,8 +251,7 @@ pub fn import_page(s: &Store, peer: &str, page: &Value) -> Result<usize> {
     })();
     match result {
         Ok(changed) => {
-            s.conn.execute_batch("COMMIT")?;
-            s.analytics_committed();
+            s.commit_analytics()?;
             Ok(changed)
         }
         Err(error) => {
