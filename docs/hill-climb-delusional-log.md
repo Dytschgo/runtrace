@@ -8,6 +8,7 @@ Plan and anchors are in [the hill-climb plan](hill-climb-delusional.md). Each sc
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 baseline (`0c5b132`) | 1.00 | 1.00 | 1.00 | 1.00 | 1.06 | 1.00 | 1.00 | 8.08 | 1.00 | 1.00 | 1.71 |
 | 1 (merged branch) | 1.00 | 1.00 | 1.00 | 10.00 | 1.69 | 4.33 | 8.71 | 8.08† | 9.39 | 6.67 | 5.39 |
+| 2 (`2654723`) | 7.87 | 8.16 | 9.56 | 10.00‡ | 1.69 | 4.33 | 8.71 | 9.59 | 10.00 | 6.67 | 7.66 |
 
 ## Round 0 — baseline before any product change
 
@@ -73,3 +74,41 @@ Quota often changed abruptly between readings, which limited three-hour forecast
 
 - The first quota harness left forecast abstentions unscored; fixed by the orchestrator before any product change (see Round 0).
 - Per-request pricing replaced a cost check that assumed standard-tier input for every request. Long-context requests require separate rates.
+
+## Round 2 — speed, the dashboard, and a full re-measurement of candidate `2654723`
+
+### What changed (merged)
+
+- **First import (M1), rounds 3–5.** The full import now completes inside the unchanged 112 MB DuckDB budget (Parquet written from Rust, ART indexes built on their own connections after the load). The parallel path is the **default** for `import --all`, `start` and the collector's first sync on a live, in-use T3 database: all readers are pinned to one consistent read-only WAL snapshot (no `immutable=1` on a live file), and the normal sync picks up rows committed after it (live-writer replay: all 384 rows committed during the import were excluded, then recovered). Readers, normalisation and Parquet encoding overlap with ordered writes; rollups, turn prices, search signatures and counters are built while the data streams instead of in a 321–399 s finalisation pass. Deterministic across runs, logical and API parity with an incrementally built store, 20/20 hard-kill resumes.
+- **Latency at 10 M events (M2, M3), rounds 2–4.** Independent snapshot read connections, a response cache that survives unrelated collector commits, archive pruning by cold record bounds, transaction-maintained hourly rollups with rollup-vs-raw equality tests, precomputed turn prices, identity indexes for detail pages, exact maintained counters for storage, missing relationships and quota windows, an indexed redacted search verified against the original text, deterministic ordering, a kept-alive MCP connection.
+- **Dashboard (M8 and the plan's views), Claude delegate.** Route splitting, build-time brotli/gzip with long cache headers, early data requests, reserved layout (CLS ≤ 0.02 everywhere, from 0.13–0.60), plain-SVG daily charts, a fixed double fetch and forced reflows, the two accessibility findings. New: a Cost page (breakdown by category, day, model and project; most expensive threads; honest pricing-status counts; catalog version and sources), a per-thread **"Why was this expensive?"** two-sentence explanation from a fixed rule, quota forecasts from the API ("At this pace you hit the limit at HH:MM" only when supported), and budget settings with a headroom check.
+- **`can_i_spend` precision (M9).** Holds calibrated from settled reports, the quota forecast through reservation expiry, peer-share protection, a sampler-published quota cache off the admission path. All 17 round-1 failures had been final-step quota denials with real headroom.
+- **Fuzzing harness (M10), Claude delegate.** `crates/soak` (`runtrace-soak`) and `scripts/hcd/soak/run.ps1`: the importer's normalisation plus whole imports of damaged synthetic T3 sources, the dashboard API through an in-process router, and the settings loader, each input under `catch_unwind` with a 10 s watchdog and a 2 GiB ceiling. It found and fixed three real bugs, each with a regression test: `put_many` dropped all but the last copy of a record repeated within one batch; a huge `content_retention_days` passed validation and then panicked; `threads/<id>?limit=501..20000` returned 500 instead of 400. A timeout under host load is re-run alone three times and counts as a failure only if it times out again (the orchestrator accepted this rule because the host is shared).
+- **Final fixes.** Arrow/Parquet 60.1 → 60.2 (RUSTSEC-2026-0595, unsound plaintext Bloom filters in *encrypted* Parquet; the feature graph was also verified to exclude Parquet encryption), unified `zstd`, the soak crate's license, BSD-2-Clause allowed for `zstd-sys`. The rollback harness's interrupted-update fixture had stopped changing anything visible (its raw deletes bypassed the new rollup tables), so its precondition "the candidate changed the data" failed; the fixture now writes a synthetic thread through `Store::put`. The product's rollback had not regressed.
+
+### Measurements of candidate `2654723` (release `aa3a4160…`)
+
+Suite: fmt clean, clippy `-D warnings` clean, **177 Rust tests**, **270 dashboard tests**. Timing-sensitive measurements ran first and one at a time. Three Codex agents started building during the M1 series (capped at 2 build jobs each), so host CPU is recorded with each measurement.
+
+| Metric | Raw measurement | Score |
+| --- | --- | ---: |
+| M1 | Default `import --all` (no flags) of the frozen copy into an empty store, quota checks off, agent session logs excluded by the harness: **237.5 / 356.9 / 258.5 s**, median **258.5 s**. The full benchmark corpus imported on every run at the 112 MB budget; peak working set 663–666 MiB; host CPU 59–76 % including the import itself. Timed separately: the first `collect-request-usage` over the local agent session logs (per-request cost evidence) takes **3,317 s** on this machine. A real first install pays that too, outside M1. | 7.87 |
+| M2 | 10 M events (7.5 M cold), collector syncing, 3 × 520 seeded requests: run p99 547 / 393 / 449 ms, median **448.6 ms**, 0 failures. | 8.16 |
+| M3 | Same runs, every MCP tool including `can_i_spend`, `report_spend`, `release_spend`, `thread_cost`: run p99 243 / 233 / 246 ms, median **242.8 ms**, 0 failures. | 9.56 |
+| M4 | ‡ Orchestrator run on the immediately preceding candidate `777ef13`, which differs from `2654723` only in the Arrow/Parquet patch, `zstd` and test fixtures: **1,000 / 1,000 forced kills clean**, 0 unclean, 0 inconclusive, 35 misses. To be repeated on the final binary together with the 24 h fuzzing run. | 10.00 |
+| M5 | Window-mean error was about 19 percentage points in held-out quota replay. | 1.69 |
+| M6 | Warnings missed some limit windows in the held-out replay. | 4.33 |
+| M7 | About 90% of sampled model turns were priced exactly. A manual sample agreed with provider prices and request evidence. | 8.71 |
+| M8 | 14 pages (the Cost page added one): Lighthouse performance **90.79**, accessibility **100**, axe **65/65**, suite **196/196**; mean 97.70. Host CPU 64 % median during Lighthouse. | 9.59 |
+| M9 | 10 seeds × 100 sessions: **1,000 / 1,000**, zero overruns. Decision p99 25–127 ms (the harness's own 100 ms gate failed on one seed under host load; latency is scored in M3). | 10.00 |
+| M10 | `cargo deny --locked check` and `cargo audit` exit 0 with the CI job's exact commands (advisories, bans, licenses, sources ok) → 10. Rollback qualification **10/10** → 10. Fuzzing on this code: 0 h so far (earlier campaigns of 0.6 h failure-free per component on an older commit and a 0.25 h smoke after the merge are not counted) → 0. | 6.67 |
+
+**Mean 7.66** (round 1: 5.39; baseline: 1.71).
+
+### Not merged
+
+- An activity-based warning did worse on the newer evaluation. The existing warning rule was retained.
+
+### Still open
+
+- M5 and M6 are capped by the data (see Round 1). M10 needs the 24 h fuzzing run on frozen code. M1 is decode-bound: the writer waits about 63 s for decoded batches, and the raw parallel read floor is 52 s.
