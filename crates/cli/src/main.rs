@@ -1,4 +1,5 @@
 mod assets;
+mod budget_api;
 mod collector;
 mod control;
 mod host_load;
@@ -133,7 +134,7 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=16))]
         threads: u16,
     },
-    /// Serve the read-only MCP tools over stdio: runtrace mcp serve.
+    /// Serve analytics and budget tools over stdio: runtrace mcp serve.
     Mcp { action: String },
     /// Database size and compression (stats), or compare with a stopped backup (verify --against).
     Storage {
@@ -712,6 +713,7 @@ where
     let apply_config = c.clone();
     let apply_path = config_path.clone();
     let port = c.server.port;
+    let budgets = budget_api::routes(s.try_clone()?, &c)?;
     let app = Router::new()
         .route(
             "/api/v1/update",
@@ -781,6 +783,7 @@ where
         )
         .route("/api/v1/{*path}", get(api))
         .with_state(Arc::new(Mutex::new(s)))
+        .merge(budgets)
         ;
     // The dashboard built into the program; a build without one serves the folder in the settings instead.
     let app = if assets::embedded() {

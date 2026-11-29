@@ -119,6 +119,7 @@ fn snapshot_files(directory: &Path) -> Result<Vec<PathBuf>> {
                     | "source_revisions.parquet"
                     | "quota_samples.parquet"
                     | "quota_events.parquet"
+                    | "spend_reservations.parquet"
             )
         );
         let path = entry.path();

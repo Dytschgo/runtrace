@@ -123,7 +123,10 @@ impl Store {
         conn.execute_batch(include_str!("../../../migrations/005_quota.sql"))?;
         hydrate_more_facts(conn)?;
         hydrate_search(conn)?;
-        for version in [4, 5, 6, 7, 8, 9] {
+        conn.execute_batch(include_str!(
+            "../../../migrations/010_spend_reservations.sql"
+        ))?;
+        for version in [4, 5, 6, 7, 8, 9, 10] {
             mark_migration(conn, version)?;
         }
         Ok(store)

@@ -158,6 +158,7 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
             "source_revisions",
             "quota_samples",
             "quota_events",
+            "spend_reservations",
         ] {
             let file = format!("{table}.parquet");
             let path = temporary.join(&file);
@@ -190,7 +191,7 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
                 s.conn.execute_batch(&format!("DROP TABLE {source}"))?;
             }
         }
-        let manifest = json!({"schema_version":4,"created_at":now(),"codec":"zstd","level":c.storage.zstd_level,"row_group_size":2048,"files":files,"hot_eviction":false,"cold_rows_included":true,"encryption_keys_included":false});
+        let manifest = json!({"schema_version":5,"created_at":now(),"codec":"zstd","level":c.storage.zstd_level,"row_group_size":2048,"files":files,"hot_eviction":false,"cold_rows_included":true,"encryption_keys_included":false});
         std::fs::write(
             temporary.join("manifest.json"),
             serde_json::to_vec_pretty(&manifest)?,
@@ -216,14 +217,14 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
 }
 
 pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
-    let existing:i64=s.conn.query_row("SELECT (SELECT count(*) FROM records)+(SELECT count(*) FROM events)+(SELECT count(*) FROM quota_samples)+(SELECT count(*) FROM quota_events)+(SELECT count(*) FROM cold_segments)",[],|r|r.get(0))?;
+    let existing:i64=s.conn.query_row("SELECT (SELECT count(*) FROM records)+(SELECT count(*) FROM events)+(SELECT count(*) FROM quota_samples)+(SELECT count(*) FROM quota_events)+(SELECT count(*) FROM cold_segments)+(SELECT count(*) FROM spend_reservations)",[],|r|r.get(0))?;
     anyhow::ensure!(
         existing == 0,
         "Restore requires an empty analytics database; choose a new T3UI_DB path"
     );
     let manifest: Value = serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;
     anyhow::ensure!(
-        matches!(manifest["schema_version"].as_u64(), Some(2..=4)),
+        matches!(manifest["schema_version"].as_u64(), Some(2..=5)),
         "Unsupported snapshot version"
     );
     s.conn.execute_batch("BEGIN")?;
@@ -237,8 +238,11 @@ pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
             "tombstones",
             "source_revisions",
         ];
-        if manifest["schema_version"].as_u64() == Some(4) {
+        if matches!(manifest["schema_version"].as_u64(), Some(4..=5)) {
             tables.extend(["quota_samples", "quota_events"]);
+        }
+        if manifest["schema_version"].as_u64() == Some(5) {
+            tables.push("spend_reservations");
         }
         for table in tables {
             let file = format!("{table}.parquet");
@@ -316,6 +320,7 @@ pub(crate) fn verify_selected_table(
             "source_revisions",
             "quota_samples",
             "quota_events",
+            "spend_reservations",
             "cold_restore_probe",
             "flat_snapshot_records",
             "flat_snapshot_events",

@@ -309,18 +309,29 @@ impl Drop for ReadSnapshot<'_> {
 /// Begin before reading the manifest so hot deletion and cold publication are
 /// observed in the same MVCC snapshot. Temporary views roll back on guard drop.
 pub fn read_snapshot(s: &Store) -> Result<ReadSnapshot<'_>> {
+    read_snapshot_for(s, None)
+}
+
+pub(crate) fn read_snapshot_for<'a>(s: &'a Store, table: Option<&str>) -> Result<ReadSnapshot<'a>> {
     let files = s.archive_files.read()?;
     s.conn.execute_batch("BEGIN")?;
     let guard = ReadSnapshot {
         conn: &s.conn,
         _files: files,
     };
-    install_views(s)?;
+    install_selected_views(s, table)?;
     Ok(guard)
 }
 pub(crate) fn install_views(s: &Store) -> Result<Vec<&'static str>> {
+    install_selected_views(s, None)
+}
+
+fn install_selected_views(s: &Store, table: Option<&str>) -> Result<Vec<&'static str>> {
     let mut installed = vec![];
-    for spec in TABLES {
+    for spec in TABLES
+        .iter()
+        .filter(|spec| table.is_none_or(|name| name == spec.name))
+    {
         let sql = source(&s.conn, spec.name, s.content_retention_days)?;
         if sql.starts_with('(') {
             s.conn.execute_batch(&format!(

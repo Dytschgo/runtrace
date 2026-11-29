@@ -22,6 +22,48 @@ Current production API is loopback port4310. Test API can run port4311 against a
 | `method` | `recent_pace_and_window_history`. |
 | `coverage` | `samples`, UTC `first_sample_at` and `last_sample_at`, and the count of completed `historical_windows` used. |
 
+## Spend budgets
+
+`GET /api/v1/budget` returns the effective policy. `PUT /api/v1/budget` replaces it with a validated JSON policy persisted in the local database. A `[budget]` TOML table and repeated `[[budget.limits]]` entries provide startup defaults. Once saved through the API, the stored policy takes precedence. An empty `limits` array uses the built-in quota ceilings alone.
+
+```toml
+[budget]
+estimate_margin_pct = 30
+forecast_safety_pct = 50
+max_quota_age_seconds = 180
+max_spend_age_seconds = 900
+reservation_seconds = 300
+
+[[budget.limits]]
+provider = "codex"
+period = "day"
+resource = "tokens"
+limit = 100000
+
+[[budget.limits]]
+provider = "codex"
+period = "quota_window"
+resource = "quota_pct"
+window = "five_hour"
+limit = 80 # Keep 20 percentage points free.
+```
+
+Daily limits reset at UTC midnight. `day`, `thread` and `session` accept `tokens` or `usd`. Omit `provider` to share those limits across providers. Thread and session limits require the corresponding request ID and accumulate over that ID's lifetime. Session limits measure reports made against that session. Day and thread limits also include local imported turns and require a fresh local collector checkpoint. Imported USD needs an explicit `data.cost_usd` measurement. Missing prices or incomplete usage deny the check. Pricing catalogs can supply this value once integrated.
+
+Quota limits require a provider and a sampler window key. All reported windows have a ceiling of 100% unless set lower. Use the quota key from `/quota/live`. The shortcuts `openai` and `anthropic` resolve to `codex` and `claude`. The check uses the forecast at reset, current window readings, open reservations, and actual quota charges reported since each reading. Set `forecast_safety_pct` from 0 for the expected forecast to 100 for the upper forecast. The default uses the midpoint. The quota response shows the projection used for the decision. The check uses the provider's live snapshot when available and its most recent stored samples otherwise. Imported spend and forecasts may be cached for up to three seconds and one second, respectively. Each decision applies the freshness limits and the current reservation ledger. Provide a conservative quota estimate that fits any model-specific window the provider reports.
+
+For providers with one reported window, the forecast omits the recent-pace contribution of actual charges Runtrace received between readings. This keeps completed local work from inflating the forecast of future background usage. The measured usage, historical forecast component and sustained warning rate still apply.
+
+| Endpoint | JSON contract |
+| --- | --- |
+| `POST /api/v1/budget/can-i-spend` | `provider`, `estimate` with `tokens`, `usd` and/or `quota_pct`. Optional `thread_id`, `session_id`, `model`, `purpose`. |
+| `POST /api/v1/budget/report-spend` | `reservation_id`, `actual` with every estimated unit, optional normalized model-turn `record_id`. |
+| `POST /api/v1/budget/release` | `reservation_id` for work that never ran. |
+
+Budget endpoints return JSON objects directly. A valid check returns HTTP 200, including on denial. Read `allowed`, `reason`, `constraints`, `binding_constraint`, `quota` with reading ages and forecasts, `spend_data_age_seconds`, `suggested_smaller_estimate`, `reservation_id` and `expires_at`. A missing measurement leaves headroom null. A negative `remaining` shows how far a padded estimate is over the limit. Invalid input returns 4xx and unavailable accounting returns 503.
+
+An allowed estimate holds budget until settlement or expiry, including across service restarts. Successful reports replace holds with actuals and repeated identical settlements are idempotent. A linked import with the same provider and thread contributes the greater of the reported and observed amounts within the same accounting period. Unlinked reports and imported turns count separately. Runtrace retains ledger entries for lifetime budgets and idempotency. Native database backups and snapshot format 5 retain the ledger.
+
 The band is a heuristic range of plausible scenarios. The entire `forecast` is null when the window is expired or the data needed to project it is unavailable. Convert usage to remaining with `100 - used_percentage` and reverse the band endpoints.
 
 ## Model turn cost

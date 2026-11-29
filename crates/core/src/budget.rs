@@ -1,0 +1,1229 @@
+use crate::storage::{Store, clock, parse_time};
+use anyhow::{Result, ensure};
+use chrono::{DateTime, Utc};
+use duckdb::{OptionalExt, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+const SETTINGS: &str = "budget:policy";
+const QUOTA_CACHE_US: i64 = 1_000_000;
+const SPEND_CACHE_US: i64 = 3_000_000;
+const PROVIDER_SQL: &str = "CASE lower(agent_provider) WHEN 'openai' THEN 'codex' WHEN 'anthropic' THEN 'claude' WHEN 'claudeagent' THEN 'claude' ELSE lower(agent_provider) END";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Policy {
+    pub estimate_margin_pct: f64,
+    /// Fraction of the distance from expected usage to the upper scenario.
+    pub forecast_safety_pct: f64,
+    pub max_quota_age_seconds: i64,
+    pub max_spend_age_seconds: i64,
+    pub reservation_seconds: i64,
+    pub limits: Vec<Limit>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            estimate_margin_pct: 30.0,
+            forecast_safety_pct: 50.0,
+            max_quota_age_seconds: 180,
+            max_spend_age_seconds: 900,
+            reservation_seconds: 300,
+            limits: vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limit {
+    pub provider: Option<String>,
+    pub period: Period,
+    pub resource: Resource,
+    /// For quota_window, the configured limit is the maximum used percentage.
+    pub limit: f64,
+    pub window: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Period {
+    Day,
+    Thread,
+    Session,
+    QuotaWindow,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Resource {
+    Tokens,
+    Usd,
+    QuotaPct,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Amount {
+    pub tokens: Option<u64>,
+    pub usd: Option<f64>,
+    pub quota_pct: Option<f64>,
+}
+
+impl Amount {
+    fn get(self, resource: Resource) -> Option<f64> {
+        match resource {
+            Resource::Tokens => self.tokens.map(|v| v as f64),
+            Resource::Usd => self.usd,
+            Resource::QuotaPct => self.quota_pct,
+        }
+    }
+
+    fn validate(self, positive: bool) -> Result<()> {
+        ensure!(
+            RESOURCES
+                .iter()
+                .any(|r| self.get(*r).is_some_and(|v| !positive || v > 0.0)),
+            "Supply at least one amount{}",
+            if positive { " greater than zero" } else { "" }
+        );
+        for resource in RESOURCES {
+            if let Some(v) = self.get(resource) {
+                validate_value(resource, v)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+const RESOURCES: [Resource; 3] = [Resource::Tokens, Resource::Usd, Resource::QuotaPct];
+
+fn validate_value(resource: Resource, v: f64) -> Result<()> {
+    let max = match resource {
+        Resource::Tokens => 1_000_000_000_000.0,
+        Resource::Usd => 1_000_000_000.0,
+        Resource::QuotaPct => 100.0,
+    };
+    ensure!(
+        v.is_finite()
+            && (0.0..=max).contains(&v)
+            && (resource != Resource::Tokens || v.fract() == 0.0),
+        "Invalid {resource:?} amount"
+    );
+    Ok(())
+}
+
+fn provider_key(provider: &str) -> String {
+    match provider.to_ascii_lowercase().as_str() {
+        "openai" => "codex".into(),
+        "anthropic" | "claudeagent" => "claude".into(),
+        value => value.into(),
+    }
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 256 && s.trim() == s && !s.chars().any(char::is_control)
+}
+
+impl Policy {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (0.0..=100.0).contains(&self.forecast_safety_pct),
+            "forecast_safety_pct must be 0–100"
+        );
+        ensure!(
+            (0.0..=400.0).contains(&self.estimate_margin_pct),
+            "estimate_margin_pct must be 0–400"
+        );
+        ensure!(
+            (1..=3600).contains(&self.max_quota_age_seconds),
+            "max_quota_age_seconds must be 1–3600"
+        );
+        ensure!(
+            (1..=86400).contains(&self.max_spend_age_seconds),
+            "max_spend_age_seconds must be 1–86400"
+        );
+        ensure!(
+            (1..=3600).contains(&self.reservation_seconds),
+            "reservation_seconds must be 1–3600"
+        );
+        ensure!(self.limits.len() <= 100, "At most 100 limits are supported");
+        let mut keys = std::collections::HashSet::new();
+        for l in &self.limits {
+            ensure!(
+                l.provider.as_deref().is_none_or(identifier),
+                "Invalid provider"
+            );
+            ensure!(
+                l.window.as_deref().is_none_or(identifier),
+                "Invalid quota window"
+            );
+            ensure!(
+                if l.period == Period::QuotaWindow {
+                    l.resource == Resource::QuotaPct && l.provider.is_some() && l.window.is_some()
+                } else {
+                    l.resource != Resource::QuotaPct && l.window.is_none()
+                },
+                "quota_pct requires quota_window, provider and window. Token and USD limits use day, thread or session"
+            );
+            validate_value(l.resource, l.limit)?;
+            ensure!(
+                keys.insert((
+                    l.provider.as_deref().map(provider_key),
+                    l.period,
+                    l.resource,
+                    l.window.as_deref()
+                )),
+                "Duplicate budget limit"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    pub provider: String,
+    pub model: Option<String>,
+    pub estimate: Amount,
+    pub thread_id: Option<String>,
+    pub session_id: Option<String>,
+    pub purpose: Option<String>,
+}
+
+impl Check {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(identifier(&self.provider), "Invalid provider");
+        for value in [
+            &self.model,
+            &self.thread_id,
+            &self.session_id,
+            &self.purpose,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            ensure!(identifier(value), "Invalid identifier or purpose");
+        }
+        self.estimate.validate(true)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    pub reservation_id: String,
+    /// Omit actual only when releasing a reservation for work that never ran.
+    pub actual: Option<Amount>,
+    pub record_id: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct InvalidSettlement(&'static str);
+
+impl std::fmt::Display for InvalidSettlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidSettlement {}
+
+impl Finish {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            uuid::Uuid::parse_str(&self.reservation_id).is_ok(),
+            "Invalid reservation_id"
+        );
+        if let Some(actual) = self.actual {
+            actual.validate(false)?;
+        }
+        ensure!(
+            self.record_id
+                .as_ref()
+                .is_none_or(|id| self.actual.is_some()
+                    && id.len() == 64
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())),
+            "record_id requires actual amounts and a normalized model-turn ID"
+        );
+        Ok(())
+    }
+}
+
+/// A single service-owned instance serializes all decisions and ledger writes.
+pub struct Budget {
+    store: Store,
+    reader: Store,
+    fallback: Policy,
+    instance: String,
+    saved_policy: Option<Policy>,
+    entries: Option<HashMap<String, Entry>>,
+    readings: HashMap<String, Cached<Vec<Value>>>,
+    recorded: HashMap<SpendScope, Cached<Option<f64>>>,
+    checkpoint: Option<Cached<Option<DateTime<Utc>>>>,
+}
+
+struct Cached<T> {
+    read_us: i64,
+    value: T,
+}
+
+impl<T> Cached<T> {
+    fn fresh(&self, now: i64, max_age: i64) -> bool {
+        (0..max_age).contains(&(now - self.read_us))
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SpendScope {
+    provider: Option<String>,
+    thread: Option<String>,
+    since: i64,
+    resource: Resource,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Entry {
+    provider: String,
+    thread_id: Option<String>,
+    session_id: Option<String>,
+    estimate: Amount,
+    multiplier: f64,
+    expires_us: i64,
+    finished_us: Option<i64>,
+    actual: Option<Amount>,
+    record_id: Option<String>,
+}
+
+impl Budget {
+    pub fn new(store: Store, fallback: Policy, instance: String) -> Result<Self> {
+        Ok(Self {
+            reader: store.try_clone()?,
+            store,
+            fallback,
+            instance,
+            saved_policy: None,
+            entries: None,
+            readings: HashMap::new(),
+            recorded: HashMap::new(),
+            checkpoint: None,
+        })
+    }
+
+    pub fn policy(&mut self) -> Result<Policy> {
+        if let Some(policy) = &self.saved_policy {
+            return Ok(policy.clone());
+        }
+        let persisted: Option<String> = self
+            .store
+            .conn
+            .query_row("SELECT value FROM settings WHERE key=?", [SETTINGS], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let policy = match persisted {
+            Some(value) => serde_json::from_str(&value)?,
+            None => self.fallback.clone(),
+        };
+        policy.validate()?;
+        self.saved_policy = Some(policy.clone());
+        Ok(policy)
+    }
+
+    pub fn set_policy(&mut self, policy: Policy) -> Result<Policy> {
+        policy.validate()?;
+        self.store.set(SETTINGS, &serde_json::to_string(&policy)?)?;
+        self.saved_policy = Some(policy.clone());
+        self.readings.clear();
+        self.recorded.clear();
+        self.checkpoint = None;
+        Ok(policy)
+    }
+
+    /// Commit overlapping admissions together before releasing any decisions.
+    pub fn check_batch(&mut self, requests: Vec<Check>) -> Result<Vec<Value>> {
+        self.reserve(requests.into_iter().map(|request| (request, clock())))
+    }
+
+    fn reserve(
+        &mut self,
+        requests: impl Iterator<Item = (Check, DateTime<Utc>)>,
+    ) -> Result<Vec<Value>> {
+        let result = (|| {
+            let mut pending = Vec::new();
+            let decisions = requests
+                .map(|(request, now)| self.evaluate_check(request, now, &mut pending))
+                .collect::<Result<Vec<_>>>()?;
+            if !pending.is_empty() {
+                self.store
+                    .conn
+                    .prepare_cached(
+                        "INSERT INTO spend_reservations
+                     SELECT json_extract_string(value,'$[0]'),
+                            json_extract_string(value,'$[1].expires_us')::BIGINT,
+                            NULL, NULL, json_extract(value,'$[1]')::VARCHAR
+                     FROM json_each(?::JSON)",
+                    )?
+                    .execute([serde_json::to_string(&pending)?])?;
+            }
+            Ok(decisions)
+        })();
+        if result.is_err() {
+            // The single insert is atomic. Discard tentative in-memory holds.
+            self.entries = None;
+        }
+        result
+    }
+
+    #[cfg(test)]
+    fn check_at(&mut self, request: Check, now: DateTime<Utc>) -> Result<Value> {
+        Ok(self.reserve(std::iter::once((request, now)))?.remove(0))
+    }
+
+    fn evaluate_check(
+        &mut self,
+        request: Check,
+        now: DateTime<Utc>,
+        pending: &mut Vec<(String, Entry)>,
+    ) -> Result<Value> {
+        request.validate()?;
+        let policy = self.policy()?;
+        let provider = provider_key(&request.provider);
+        let Evaluation {
+            mut constraints,
+            live,
+            spend_age,
+        } = self.evaluate(&request, &policy, &provider, now)?;
+        let margin = 1.0 + policy.estimate_margin_pct / 100.0;
+        let mut binding = None;
+        let mut ratio = f64::INFINITY;
+        let mut missing = false;
+        for (index, c) in constraints.iter_mut().enumerate() {
+            if let (Some(headroom), Some(amount)) = (c.headroom, request.estimate.get(c.resource)) {
+                let reserved = padded(c.resource, amount, margin);
+                c.remaining = Some(headroom - reserved);
+                let fraction = if amount == 0.0 {
+                    if headroom < 0.0 {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    let available = if c.resource == Resource::Tokens {
+                        headroom.floor()
+                    } else {
+                        headroom
+                    };
+                    available / (amount * margin)
+                };
+                if fraction < ratio && !missing {
+                    ratio = fraction;
+                    binding = Some(index);
+                }
+            } else if !missing {
+                missing = true;
+                binding = Some(index);
+            }
+        }
+        let binding = binding.map(|i| &constraints[i]);
+        let allowed = !missing && ratio >= 1.0;
+        let reason = if let Some(c) = binding {
+            if let Some(problem) = &c.problem {
+                problem.clone()
+            } else if missing {
+                format!(
+                    "Supply an estimate in {} for {}.",
+                    resource_name(c.resource),
+                    c.label()
+                )
+            } else if !allowed {
+                format!(
+                    "This estimate would exceed {} after recorded usage and reservations.",
+                    c.label()
+                )
+            } else {
+                "The estimate fits the applicable budgets and quota.".into()
+            }
+        } else {
+            "The estimate fits the applicable budgets and quota.".into()
+        };
+        let (reservation_id, expires_at) = if allowed {
+            let id = uuid::Uuid::now_v7().to_string();
+            let expires = now + chrono::Duration::seconds(policy.reservation_seconds);
+            let entry = Entry {
+                provider,
+                thread_id: request.thread_id,
+                session_id: request.session_id,
+                estimate: request.estimate,
+                multiplier: margin,
+                expires_us: expires.timestamp_micros(),
+                finished_us: None,
+                actual: None,
+                record_id: None,
+            };
+            if let Some(entries) = &mut self.entries {
+                entries.insert(id.clone(), entry.clone());
+            }
+            pending.push((id.clone(), entry));
+            (Some(id), Some(expires))
+        } else {
+            (None, None)
+        };
+        let smaller = if !allowed && !missing && ratio >= 0.0 {
+            let mut scaled = request.estimate;
+            scaled.tokens = scaled.tokens.map(|v| (v as f64 * ratio).floor() as u64);
+            scaled.usd = scaled.usd.map(|v| v * ratio);
+            scaled.quota_pct = scaled.quota_pct.map(|v| v * ratio);
+            Some(scaled)
+        } else {
+            None
+        };
+        Ok(json!({
+            "allowed": allowed, "reason": reason, "binding_constraint": binding,
+            "constraints": constraints, "quota": live, "spend_data_age_seconds": spend_age,
+            "suggested_smaller_estimate": smaller, "reservation_id": reservation_id,
+            "expires_at": expires_at,
+        }))
+    }
+
+    pub fn finish(&mut self, request: Finish) -> Result<Option<Value>> {
+        self.finish_at(request, clock())
+    }
+
+    fn finish_at(&mut self, request: Finish, at: DateTime<Utc>) -> Result<Option<Value>> {
+        request.validate()?;
+        let cached = self
+            .entries
+            .as_ref()
+            .and_then(|entries| entries.get(&request.reservation_id));
+        let entry = match cached {
+            Some(entry) => Some(entry.clone()),
+            None => {
+                let payload: Option<String> = self
+                    .store
+                    .conn
+                    .prepare_cached("SELECT payload FROM spend_reservations WHERE id=?")?
+                    .query_row([&request.reservation_id], |r| r.get(0))
+                    .optional()?;
+                payload
+                    .map(|value| serde_json::from_str(&value))
+                    .transpose()?
+            }
+        };
+        let Some(mut entry) = entry else {
+            return Ok(None);
+        };
+        if entry.finished_us.is_some() {
+            ensure!(
+                entry.actual == request.actual && entry.record_id == request.record_id,
+                InvalidSettlement("Reservation already finalized with different amounts")
+            );
+        } else {
+            if let Some(record_id) = &request.record_id {
+                let used: bool = self.store.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM spend_reservations WHERE record_id=?)",
+                    [record_id],
+                    |row| row.get(0),
+                )?;
+                ensure!(
+                    entry.thread_id.is_some() && !used,
+                    InvalidSettlement(
+                        "A record can be linked to one reservation that supplied its thread_id"
+                    )
+                );
+            }
+            if let Some(actual) = request.actual {
+                ensure!(
+                    RESOURCES
+                        .iter()
+                        .all(|r| entry.estimate.get(*r).is_none() || actual.get(*r).is_some()),
+                    InvalidSettlement("Report actual amounts for every estimated resource")
+                );
+            }
+            let now = at.timestamp_micros();
+            entry.finished_us = Some(now);
+            entry.actual = request.actual;
+            entry.record_id = request.record_id;
+            self.store
+                .conn
+                .prepare_cached(
+                    "UPDATE spend_reservations SET finished_us=?,record_id=?,payload=? WHERE id=?",
+                )?
+                .execute(params![
+                    now,
+                    entry.record_id,
+                    serde_json::to_string(&entry)?,
+                    request.reservation_id
+                ])?;
+            if entry.record_id.is_some() {
+                self.recorded.clear();
+            }
+            if let Some(entries) = &mut self.entries {
+                entries.insert(request.reservation_id.clone(), entry.clone());
+            }
+        }
+        Ok(Some(json!({"reservation_id": request.reservation_id,
+                       "state": if entry.actual.is_some() { "reported" } else { "released" },
+                       "finished_at": entry.finished_us.and_then(DateTime::from_timestamp_micros)})))
+    }
+}
+
+fn padded(resource: Resource, estimate: f64, multiplier: f64) -> f64 {
+    let amount = estimate * multiplier;
+    if resource == Resource::Tokens {
+        amount.ceil()
+    } else {
+        amount
+    }
+}
+
+fn resource_name(resource: Resource) -> &'static str {
+    match resource {
+        Resource::Tokens => "tokens",
+        Resource::Usd => "USD",
+        Resource::QuotaPct => "quota percentage points",
+    }
+}
+
+#[derive(Serialize)]
+struct Constraint {
+    period: Period,
+    resource: Resource,
+    provider: Option<String>,
+    window: Option<String>,
+    limit: f64,
+    headroom: Option<f64>,
+    remaining: Option<f64>,
+    problem: Option<String>,
+}
+
+struct Evaluation {
+    constraints: Vec<Constraint>,
+    live: Vec<Value>,
+    spend_age: Option<f64>,
+}
+
+impl Constraint {
+    fn new(limit: &Limit) -> Self {
+        Self {
+            period: limit.period,
+            resource: limit.resource,
+            provider: limit.provider.clone(),
+            window: limit.window.clone(),
+            limit: limit.limit,
+            headroom: None,
+            remaining: None,
+            problem: None,
+        }
+    }
+
+    fn label(&self) -> String {
+        if let Some(window) = &self.window {
+            return format!("the {window} quota window");
+        }
+        let scope = match self.period {
+            Period::Day => "daily",
+            Period::Thread => "thread",
+            Period::Session => "session",
+            Period::QuotaWindow => "quota",
+        };
+        format!("the {scope} {} budget", resource_name(self.resource))
+    }
+}
+
+fn age(now: DateTime<Utc>, at: DateTime<Utc>) -> f64 {
+    (now.timestamp_millis() - at.timestamp_millis()) as f64 / 1000.0
+}
+
+impl Budget {
+    fn evaluate(
+        &mut self,
+        request: &Check,
+        policy: &Policy,
+        provider: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Evaluation> {
+        let day = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let entries = self.active_entries(now.timestamp_micros())?;
+        let limits: Vec<_> = policy
+            .limits
+            .iter()
+            .filter(|l| {
+                l.provider
+                    .as_deref()
+                    .is_none_or(|p| provider_key(p) == provider)
+            })
+            .collect();
+        let (mut constraints, live) =
+            self.quota_constraints(provider, policy, &limits, &entries, now)?;
+        let mut spend_age = None;
+        if limits
+            .iter()
+            .any(|l| matches!(l.period, Period::Day | Period::Thread))
+        {
+            spend_age = self
+                .checkpoint(now.timestamp_micros())?
+                .map(|at| age(now, at));
+        }
+        for &limit in &limits {
+            if limit.period == Period::QuotaWindow {
+                continue;
+            }
+            let mut c = Constraint::new(limit);
+            if (limit.period == Period::Thread && request.thread_id.is_none())
+                || (limit.period == Period::Session && request.session_id.is_none())
+            {
+                c.problem = Some(format!(
+                    "Supply {}_id to check {}.",
+                    if limit.period == Period::Thread {
+                        "thread"
+                    } else {
+                        "session"
+                    },
+                    c.label()
+                ));
+            } else if limit.period != Period::Session
+                && !spend_age
+                    .is_some_and(|v| (0.0..=policy.max_spend_age_seconds as f64).contains(&v))
+            {
+                c.problem = Some("No fresh recorded spend data for the local collector.".into());
+            } else if let Some(spend) =
+                self.spend(limit, request, &entries, day, now.timestamp_micros())?
+            {
+                c.headroom = Some(limit.limit - spend);
+            } else {
+                c.problem = Some(format!(
+                    "No complete {} data for {}.",
+                    resource_name(c.resource),
+                    c.label()
+                ));
+            }
+            constraints.push(c);
+        }
+        Ok(Evaluation {
+            constraints,
+            live,
+            spend_age,
+        })
+    }
+
+    fn checkpoint(&mut self, now: i64) -> Result<Option<DateTime<Utc>>> {
+        if let Some(value) = &self.checkpoint
+            && value.fresh(now, SPEND_CACHE_US)
+        {
+            return Ok(value.value);
+        }
+        let watermark: Option<String> = self
+            .store
+            .conn
+            .prepare_cached("SELECT last_successful_sync_at FROM checkpoints WHERE instance_id=?")?
+            .query_row([&self.instance], |r| r.get(0))
+            .optional()?;
+        let value = watermark.as_deref().and_then(parse_time);
+        self.checkpoint = Some(Cached {
+            read_us: now,
+            value,
+        });
+        Ok(value)
+    }
+
+    fn active_entries(&mut self, now: i64) -> Result<Vec<Entry>> {
+        if self.entries.is_none() {
+            let mut stmt = self.store.conn.prepare(
+                "SELECT id,payload FROM spend_reservations WHERE finished_us IS NOT NULL OR expires_us>?",
+            )?;
+            let rows = stmt.query_map([now], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+            let entries = rows
+                .map(|row| {
+                    let (id, payload) = row?;
+                    Ok((id, serde_json::from_str(&payload)?))
+                })
+                .collect::<Result<_>>()?;
+            self.entries = Some(entries);
+        }
+        let entries = self.entries.as_ref().expect("loaded ledger");
+        Ok(entries
+            .values()
+            .filter(|entry| {
+                entry.actual.is_some() || (entry.finished_us.is_none() && entry.expires_us > now)
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn spend(
+        &mut self,
+        l: &Limit,
+        r: &Check,
+        entries: &[Entry],
+        day: i64,
+        now: i64,
+    ) -> Result<Option<f64>> {
+        let provider = l.provider.as_deref().map(provider_key);
+        let mut reserved = 0.0;
+        let mut reported = 0.0;
+        for entry in entries.iter().filter(|entry| {
+            provider.as_ref().is_none_or(|p| *p == entry.provider)
+                && match l.period {
+                    Period::Day => entry.finished_us.is_none_or(|at| at >= day),
+                    Period::Thread => entry.thread_id == r.thread_id,
+                    Period::Session => entry.session_id == r.session_id,
+                    Period::QuotaWindow => false,
+                }
+        }) {
+            if let Some(actual) = entry.actual {
+                let Some(v) = actual.get(l.resource) else {
+                    return Ok(None);
+                };
+                reported += v;
+            } else if entry.finished_us.is_none() {
+                let Some(v) = entry.estimate.get(l.resource) else {
+                    return Ok(None);
+                };
+                reserved += padded(l.resource, v, entry.multiplier);
+            }
+        }
+        if l.period == Period::Session {
+            return Ok(Some(reserved + reported));
+        }
+        let thread = r
+            .thread_id
+            .as_deref()
+            .filter(|_| l.period == Period::Thread);
+        let since = if l.period == Period::Day {
+            day
+        } else {
+            i64::MIN
+        };
+        let scope = SpendScope {
+            provider: provider.clone(),
+            thread: thread.map(str::to_owned),
+            since,
+            resource: l.resource,
+        };
+        if let Some(value) = self.recorded.get(&scope)
+            && value.fresh(now, SPEND_CACHE_US)
+        {
+            return Ok(value.value.map(|v| v + reported + reserved));
+        }
+        let (amount, actual_path) = match l.resource {
+            Resource::Tokens => (
+                "CASE WHEN usage_status='complete' THEN total_tokens::DOUBLE END",
+                "$.actual.tokens",
+            ),
+            Resource::Usd => (
+                "try_cast(json_extract_string(data,'$.cost_usd') AS DOUBLE)",
+                "$.actual.usd",
+            ),
+            Resource::QuotaPct => unreachable!(),
+        };
+        let sql = format!(
+            "WITH turns AS (
+                SELECT id,thread_id,{amount} AS amount,{PROVIDER_SQL} AS provider
+                FROM records WHERE instance_id=? AND kind='model_turn'
+                AND (? IS NULL OR thread_id=?) AND runtrace_time_us(occurred_at) BETWEEN ? AND ?
+            )
+            SELECT sum(amount - least(amount, coalesce(try_cast(json_extract_string(s.payload,'{actual_path}') AS DOUBLE), 0))),
+                   count(*) FILTER (WHERE amount IS NULL OR amount<0 OR NOT isfinite(amount) OR (? IS NOT NULL AND provider IS NULL))
+            FROM turns
+            LEFT JOIN spend_reservations s ON s.record_id=turns.id AND s.finished_us>=?
+                AND json_extract_string(s.payload,'$.provider')=turns.provider
+                AND json_extract_string(s.payload,'$.thread_id')=turns.thread_id
+                AND json_extract_string(s.payload,'{actual_path}') IS NOT NULL
+            WHERE ? IS NULL OR provider=? OR provider IS NULL"
+        );
+        let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("records"))?;
+        let (recorded, unknown): (Option<f64>, i64) =
+            self.reader.conn.prepare_cached(&sql)?.query_row(
+                params![
+                    self.instance,
+                    thread,
+                    thread,
+                    since,
+                    now,
+                    provider,
+                    since,
+                    provider,
+                    provider
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+        // Subtract only the overlap with a linked report. This retains the
+        // greater measurement, or both when there is no exact link.
+        let value = (unknown == 0).then_some(recorded.unwrap_or(0.0));
+        self.recorded
+            .retain(|_, entry| entry.fresh(now, SPEND_CACHE_US));
+        self.recorded.insert(
+            scope,
+            Cached {
+                read_us: now,
+                value,
+            },
+        );
+        Ok(value.map(|v| v + reported + reserved))
+    }
+
+    fn quota_constraints(
+        &mut self,
+        provider: &str,
+        policy: &Policy,
+        limits: &[&Limit],
+        entries: &[Entry],
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<Constraint>, Vec<Value>)> {
+        let mut rows = self.quota_readings(provider, entries, now)?;
+        let mut windows: std::collections::BTreeSet<String> = rows
+            .iter()
+            .filter_map(|r| r["window"].as_str().map(str::to_owned))
+            .collect();
+        windows.extend(limits.iter().filter_map(|l| l.window.clone()));
+        let mut constraints = vec![];
+        if windows.is_empty() {
+            let mut c = Constraint::new(&Limit {
+                provider: Some(provider.into()),
+                period: Period::QuotaWindow,
+                resource: Resource::QuotaPct,
+                window: None,
+                limit: 100.0,
+            });
+            c.problem = Some("No quota data for this provider.".into());
+            constraints.push(c);
+        }
+        for window in windows {
+            let limit = limits
+                .iter()
+                .find(|l| l.window.as_deref() == Some(&window))
+                .map_or(100.0, |l| l.limit);
+            let mut c = Constraint::new(&Limit {
+                provider: Some(provider.into()),
+                period: Period::QuotaWindow,
+                resource: Resource::QuotaPct,
+                window: Some(window.clone()),
+                limit,
+            });
+            let reading = rows
+                .iter_mut()
+                .find(|r| r["window"].as_str() == Some(&window));
+            c.headroom = reading.and_then(|r| {
+                let at = parse_time(r["sampled_at"].as_str()?)?;
+                let age = age(now, at);
+                r["age_seconds"] = json!(age);
+                let reset_passed = parse_time(r["reset_at"].as_str()?)? <= now;
+                r["reset_passed"] = json!(reset_passed);
+                if !(0.0..=policy.max_quota_age_seconds as f64).contains(&age) || reset_passed {
+                    return None;
+                }
+                let used = r["used_percentage"]
+                    .as_f64()
+                    .filter(|v| (0.0..=100.0).contains(v))?;
+                let forecast = &r["forecast"]["at_reset"];
+                let expected = forecast["used_percentage"].as_f64()?.max(used);
+                let upper = forecast["upper_used_percentage"].as_f64()?.max(expected);
+                let projected = expected + (upper - expected) * policy.forecast_safety_pct / 100.0;
+                r["budget_projected_used_percentage"] = json!(projected);
+                let held = entries
+                    .iter()
+                    .filter(|e| {
+                        e.provider == provider
+                            && (e.finished_us.is_none()
+                                || e.finished_us.is_some_and(|t| t >= at.timestamp_micros()))
+                    })
+                    .try_fold(0.0, |sum, e| {
+                        if let Some(actual) = e.actual {
+                            Some(sum + actual.quota_pct?)
+                        } else if e.finished_us.is_none() {
+                            Some(
+                                sum + padded(
+                                    Resource::QuotaPct,
+                                    e.estimate.quota_pct?,
+                                    e.multiplier,
+                                ),
+                            )
+                        } else {
+                            Some(sum)
+                        }
+                    })?;
+                Some(limit - projected - held)
+            });
+            if c.headroom.is_none() {
+                c.problem = Some(format!(
+                    "No fresh, complete quota and forecast data for the {window} window."
+                ));
+            }
+            constraints.push(c);
+        }
+        Ok((constraints, rows))
+    }
+
+    fn quota_readings(
+        &mut self,
+        provider: &str,
+        entries: &[Entry],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Value>> {
+        let read_us = now.timestamp_micros();
+        if let Some(readings) = self.readings.get(provider)
+            && readings.fresh(read_us, QUOTA_CACHE_US)
+        {
+            return Ok(readings.value.clone());
+        }
+        let reported: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.provider == provider)
+            .filter_map(|entry| {
+                Some((
+                    entry.finished_us?.div_euclid(1000),
+                    entry.actual?.quota_pct?,
+                ))
+            })
+            .collect();
+        let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("quota_samples"))?;
+        let live = crate::analytics::live_quota_for(&self.reader, now, Some(provider), &reported)?;
+        let latest = live
+            .iter()
+            .max_by_key(|r| r["checked_at"].as_str().and_then(parse_time));
+        let rows = if let Some(latest) = latest {
+            let mut windows = latest["windows"].as_array().cloned().unwrap_or_default();
+            for window in &mut windows {
+                window["provider"] = json!(provider);
+                window["sampled_at"] = latest["checked_at"].clone();
+            }
+            windows
+        } else {
+            crate::analytics::current_quota_for(&self.reader, now, Some(provider), &reported)?
+        };
+        self.readings
+            .retain(|_, entry| entry.fresh(read_us, QUOTA_CACHE_US));
+        self.readings.insert(
+            provider.into(),
+            Cached {
+                read_us,
+                value: rows.clone(),
+            },
+        );
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, default_config};
+    use chrono::Duration;
+
+    fn fixture(now: DateTime<Utc>) -> (tempfile::TempDir, Config, Budget) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, default_config(dir.path())).unwrap();
+        let config = Config::load_from(&path).unwrap();
+        let store = Store::open(&config).unwrap();
+        let expiry = now + Duration::minutes(5);
+        store.conn.execute("INSERT INTO quota_samples VALUES ('codex','five_hour',?,30,?,300,NULL,'synthetic')",
+            params![now.to_rfc3339(), expiry.to_rfc3339()]).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO checkpoints VALUES (?, ?, ?)",
+                params![
+                    config.source.instance_id,
+                    now.to_rfc3339(),
+                    now.to_rfc3339()
+                ],
+            )
+            .unwrap();
+        let budget =
+            Budget::new(store, Policy::default(), config.source.instance_id.clone()).unwrap();
+        (dir, config, budget)
+    }
+
+    fn spend(tokens: u64) -> Check {
+        Check {
+            provider: "openai".into(),
+            model: None,
+            estimate: Amount {
+                tokens: Some(tokens),
+                quota_pct: Some(0.1),
+                usd: None,
+            },
+            thread_id: None,
+            session_id: Some("example".into()),
+            purpose: None,
+        }
+    }
+
+    fn cap(period: Period, limit: f64) -> Limit {
+        Limit {
+            provider: None,
+            period,
+            resource: Resource::Tokens,
+            limit,
+            window: None,
+        }
+    }
+
+    #[test]
+    fn durable_reservation_blocks_other_estimates_and_charges_actual_once() {
+        let now = clock();
+        let (_dir, config, mut budget) = fixture(now);
+        let policy = Policy {
+            limits: vec![cap(Period::Session, 100.0)],
+            ..Policy::default()
+        };
+        budget.set_policy(policy).unwrap();
+        let first = budget.check_at(spend(60), now).unwrap();
+        assert_eq!(first["allowed"], true);
+        let id = first["reservation_id"].as_str().unwrap().to_owned();
+        drop(budget);
+        let mut budget = Budget::new(
+            Store::open(&config).unwrap(),
+            Policy::default(),
+            config.source.instance_id,
+        )
+        .unwrap();
+        assert_eq!(budget.check_at(spend(60), now).unwrap()["allowed"], false);
+        let report = || Finish {
+            reservation_id: id.clone(),
+            record_id: None,
+            actual: Some(Amount {
+                tokens: Some(35),
+                quota_pct: Some(0.06),
+                usd: None,
+            }),
+        };
+        assert!(budget.finish_at(report(), now).unwrap().is_some());
+        assert!(budget.finish_at(report(), now).unwrap().is_some());
+        let next = budget.check_at(spend(50), now).unwrap();
+        assert_eq!(next["allowed"], true);
+        assert_eq!(next["binding_constraint"]["remaining"], 0.0);
+        assert!(
+            budget
+                .finish_at(
+                    Finish {
+                        reservation_id: id,
+                        actual: None,
+                        record_id: None
+                    },
+                    now
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn expired_or_released_holds_free_capacity_and_stale_quota_denies() {
+        let now = clock();
+        let (_dir, _config, mut budget) = fixture(now);
+        budget
+            .set_policy(Policy {
+                reservation_seconds: 2,
+                max_quota_age_seconds: 10,
+                limits: vec![cap(Period::Session, 100.0)],
+                ..Policy::default()
+            })
+            .unwrap();
+        let initial = budget.check_at(spend(70), now).unwrap();
+        assert_eq!(initial["allowed"], true);
+        let after_expiry = now + Duration::seconds(3);
+        let second = budget.check_at(spend(70), after_expiry).unwrap();
+        assert_eq!(second["allowed"], true);
+        budget
+            .finish_at(
+                Finish {
+                    reservation_id: second["reservation_id"].as_str().unwrap().into(),
+                    actual: None,
+                    record_id: None,
+                },
+                after_expiry,
+            )
+            .unwrap();
+        assert_eq!(
+            budget.check_at(spend(70), after_expiry).unwrap()["allowed"],
+            true
+        );
+        let stale = budget
+            .check_at(spend(1), now + Duration::seconds(11))
+            .unwrap();
+        assert_eq!(stale["allowed"], false);
+        assert_eq!(stale["binding_constraint"]["period"], "quota_window");
+        assert!(stale["quota"][0]["age_seconds"].as_f64().unwrap() >= 11.0);
+    }
+
+    #[test]
+    fn daily_accounting_includes_imports_and_missing_dimensions_close_the_gate() {
+        let now = clock();
+        let (_dir, config, mut budget) = fixture(now);
+        budget
+            .set_policy(Policy {
+                limits: vec![cap(Period::Day, 100.0)],
+                ..Policy::default()
+            })
+            .unwrap();
+        let stamp = now.to_rfc3339();
+        let record_id = "a".repeat(64);
+        budget
+            .store
+            .conn
+            .execute(
+                "INSERT INTO records BY NAME SELECT
+                ? AS id, 'model_turn' AS kind, ? AS instance_id, 'test-turn' AS source_id, 'thread' AS thread_id,
+                ? AS occurred_at, ? AS source_updated_at, 'partial' AS capture_quality,
+                't3_sqlite_v2' AS capture_source, 'v2' AS source_version, ? AS captured_at,
+                'synthetic' AS payload_hash, '{}'::JSON AS data, 'codex' AS agent_provider,
+                'complete' AS usage_status, 80 AS total_tokens",
+                params![record_id, config.source.instance_id, stamp, stamp, stamp],
+            )
+            .unwrap();
+        let denied = budget.check_at(spend(20), now).unwrap();
+        assert_eq!(denied["allowed"], false);
+        assert_eq!(denied["binding_constraint"]["headroom"], 20.0);
+        assert_eq!(denied["suggested_smaller_estimate"]["tokens"], 15);
+        let mut linked = spend(10);
+        linked.thread_id = Some("thread".into());
+        let approved = budget.check_at(linked, now).unwrap();
+        budget
+            .finish_at(
+                Finish {
+                    reservation_id: approved["reservation_id"].as_str().unwrap().into(),
+                    actual: Some(spend(10).estimate),
+                    record_id: Some(record_id),
+                },
+                now,
+            )
+            .unwrap();
+        assert_eq!(budget.check_at(spend(15), now).unwrap()["allowed"], true);
+        let mut missing = spend(1);
+        missing.estimate.tokens = None;
+        assert_eq!(budget.check_at(missing, now).unwrap()["allowed"], false);
+        budget
+            .store
+            .conn
+            .execute("UPDATE records SET total_tokens=NULL", [])
+            .unwrap();
+        budget.recorded.clear();
+        assert_eq!(budget.check_at(spend(1), now).unwrap()["allowed"], false);
+        budget
+            .store
+            .conn
+            .execute("DELETE FROM checkpoints", [])
+            .unwrap();
+        budget.checkpoint = None;
+        let denied = budget.check_at(spend(1), now).unwrap();
+        assert_eq!(denied["spend_data_age_seconds"], Value::Null);
+        assert!(
+            denied["reason"]
+                .as_str()
+                .unwrap()
+                .contains("No fresh recorded spend")
+        );
+    }
+}

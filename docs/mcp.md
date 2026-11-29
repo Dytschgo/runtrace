@@ -1,4 +1,4 @@
-# Read-only MCP
+# Analytics and spend budgeting over MCP
 
 Production command: `D:/Code/Runtrace/t3ui.cmd mcp serve`. Newline-delimited JSON-RPC stdio; protocol version 2024-11-05. Logs go to stderr. Stop with EOF. It opens the database directly when free and falls back to the local HTTP analytics API when the server owns DuckDB's writer lock. Start the server first for concurrent dashboard/MCP access.
 
@@ -11,7 +11,7 @@ No token or full-content scope is required or accepted. Full ciphertext is exclu
 usage_by_project and compare_projects now aggregate actual prompt/run/tool/agent/token observations by project. usage_by_machine currently groups by configured instance identity; physical-machine discovery is still partial. Model summaries include normalized per-turn token observations and latency percentiles with explicit coverage. They do not establish task quality or individual model-call counts. get_agent_tree returns observed agent records; interactive full recursive graph traversal remains unfinished. Do not interpret these aliases as implemented efficiency calculations.
 
 Proxy safety: a locked database only falls back to a running service whose canonical database identity matches the client configuration. A wrong-database service is rejected before content is returned; the matched and mismatched paths were exercised with two real local services.
-# Model turn cost
+## Model turn cost
 
 `thread_cost` takes the thread `id` and optional `instance`, time filters,
 `limit`, and `offset`. It returns the estimated USD token cost of the whole
@@ -25,3 +25,13 @@ priced, local, estimated-tier, and unpriced turns. Thread and project listings
 and detail tools also include these fields. The
 [dashboard contract](dashboard-contract.md#model-turn-cost) describes how
 the reference rates apply to captured telemetry.
+
+## Spend tools
+
+These tools use the running local service so HTTP and MCP callers share the same reservations.
+
+1. Call `can_i_spend` before starting work. For example, pass `{"provider":"codex","estimate":{"tokens":2000,"quota_pct":0.15},"session_id":"example"}`. Supply every unit required by the applicable limits. `quota_pct` is the expected change in percentage points. Use the largest estimate across the provider's applicable windows.
+2. Start only when `allowed` is true, and complete the step by `expires_at`. The response includes a reservation ID, the binding constraint, budget headroom after the padded estimate, quota readings and forecast, and a smaller estimate when one can fit. Missing, stale or incomplete data denies the request.
+3. Call `report_spend` with `reservation_id` and `actual` once the spend is known. Include all estimated units, even when the actual is zero. If you supplied `thread_id` and know the normalized model-turn `record_id`, include it so Runtrace can reconcile the report with the imported turn. Call `release_spend` with the reservation ID when the work never ran.
+
+Reports and releases can be retried with identical arguments. A check creates a new reservation each time it grants one. If the response is lost, its hold still expires. A late report still records spend. A reservation is advisory and depends on agents honoring amounts and deadlines. See the [dashboard contract](dashboard-contract.md#spend-budgets) for policy and accounting details.
