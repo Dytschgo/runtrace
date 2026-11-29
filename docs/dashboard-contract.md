@@ -48,7 +48,7 @@ window = "five_hour"
 limit = 80 # Keep 20 percentage points free.
 ```
 
-Daily limits reset at UTC midnight. `day`, `thread` and `session` accept `tokens` or `usd`. Omit `provider` to share those limits across providers. Thread and session limits require the corresponding request ID and accumulate over that ID's lifetime. Session limits measure reports made against that session. Day and thread limits also include local imported turns and require a fresh local collector checkpoint. Imported USD needs an explicit `data.cost_usd` measurement. Missing prices or incomplete usage deny the check. Pricing catalogs can supply this value once integrated.
+Daily limits reset at UTC midnight. `day`, `thread` and `session` accept `tokens` or `usd`. Omit `provider` to share those limits across providers. Thread and session limits require the corresponding request ID and accumulate over that ID's lifetime. Session limits measure reports made against that session. Day and thread limits also include local imported turns and require a fresh local collector checkpoint. Imported USD uses the same catalog pricing as model-turn analytics. USD constraints report `estimated_cost_turns` when the spend total is available. Missing prices or incomplete usage deny the check.
 
 Quota limits require a provider and a sampler window key. All reported windows have a ceiling of 100% unless set lower. Use the quota key from `/quota/live`. The shortcuts `openai` and `anthropic` resolve to `codex` and `claude`. The check uses the forecast at reset, current window readings, open reservations, and actual quota charges reported since each reading. Set `forecast_safety_pct` from 0 for the expected forecast to 100 for the upper forecast. The default uses the midpoint. The quota response shows the projection used for the decision. The check uses the provider's live snapshot when available and its most recent stored samples otherwise. Imported spend and forecasts may be cached for up to three seconds and one second, respectively. Each decision applies the freshness limits and the current reservation ledger. Provide a conservative quota estimate that fits any model-specific window the provider reports.
 
@@ -80,6 +80,7 @@ midnight UTC. Resolved turn models take precedence over requested models.
 | --- | --- |
 | `priced` | Complete turn telemetry can be valued at the matching list rate. |
 | `estimated_tier` | The model has a long-context tier, and the turn total could include a long request. The estimate applies the long rate to the turn. |
+| `estimated_cache_ttl` | Cache-write duration affects the price, and the recorded evidence does not establish the predominant duration. |
 | `local` | The catalog identifies a local model with zero provider token cost. |
 | `no_usage` | Turn usage is missing, partial, or fails token consistency checks. Hourly session-log blocks also have this status. |
 | `unpriced_model` | The named model or a reported token category has no applicable public rate on that date. |
@@ -91,14 +92,22 @@ adjustments. Runtrace subtracts cache-read and cache-write tokens from T3's
 inclusive input tokens, then values each category separately. Reasoning tokens
 are valued at the output rate and removed from visible output before pricing.
 Runtrace collects token counts from local Codex rollouts, Claude Code logs, and
-Muse journals. It matches Codex requests by native turn ID when present and
-uses a closed window in the provider session for legacy Codex and Claude logs.
+Muse journals. For Codex, it checks requests with a direct native turn ID, the
+full native group (including root-linked requests), rollout task IDs, and the
+closed provider session window as separate sources. Claude uses the closed session window,
+excludes sidechain entries, and deduplicates cumulative assistant usage by
+message and request ID.
 Muse attribution requires a matching native run ID and terminal record.
 When all five token counts match the turn totals exactly, it prices the requests
 individually and sums the costs. A turn can have a `standard`, `long`, or
 `mixed` price tier. Claude requests use recorded 5-minute and 1-hour cache
-writes. Where the split is unavailable, pricing uses the catalog's default
-cache-write duration. Missing cache or reasoning counts contribute zero.
+writes. Where the split is unavailable and the catalog has separate duration
+rates, pricing uses the duration with the most observed write tokens in
+reconciled requests for the same instance and harness. A duration is treated as
+exact when it accounts for at least 99% of those tokens. With no observations the
+estimate uses the 5-minute rate. `cache_write_ttl_minutes` shows the inferred
+duration and `cache_write_ttl_is_estimated` flags estimates independently of the
+context tier. Missing cache or reasoning counts contribute zero.
 
 `request_reconciliation` records whether the request rows matched the turn
 totals and `request_pricing_used` identifies turns priced from those rows.
@@ -106,16 +115,17 @@ For a model with a long-context tier, an aggregate below the threshold
 establishes that all requests were standard. At or above the threshold, unresolved
 turns have `price_tier_is_estimated` set to true. To audit the arithmetic, use
 `GET /api/v1/cost/requests?id={record_id}` with the record's top-level `id`.
-The audit returns per-request timestamps, token counts, tiers, and component
+The audit returns per-request timestamps, token counts, tiers, the observed and
+priced 1-hour write counts, and component
 costs in units of $0.0000000001. Components appear in input, cache read, cache
 write, output, and reasoning order.
 
 `models`, `overview`, `activity/hourly`, `usage/projects`, and `usage/machines`
 include costs and the counts `priced_turns`, `local_turns`,
-`estimated_tier_turns`, and `unpriced_turns` on each aggregate row. The last
-count includes estimated-tier turns. `projects` and `threads` include
+`estimated_tier_turns`, `estimated_cache_ttl_turns`, and `unpriced_turns` on each aggregate row. The last
+count includes both estimate statuses. `projects` and `threads` include
 these fields under `data` per instance and project or thread. Aggregate cost
-sums priced, local, and estimated-tier turns, excluding hourly session-log
+sums priced, local, and estimated turns, excluding hourly session-log
 blocks. It is null when no turn has a cost. `GET /api/v1/cost/coverage`
 counts every model-turn record by status, including missing usage and model
 identities and legacy session-log blocks.

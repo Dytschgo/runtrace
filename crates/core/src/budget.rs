@@ -264,7 +264,7 @@ pub struct Budget {
     saved_policy: Option<Policy>,
     entries: Option<HashMap<String, Entry>>,
     readings: HashMap<String, Cached<Vec<Value>>>,
-    recorded: HashMap<SpendScope, Cached<Option<f64>>>,
+    recorded: HashMap<SpendScope, Cached<Option<(f64, i64)>>>,
     checkpoint: Option<Cached<Option<DateTime<Utc>>>>,
 }
 
@@ -600,6 +600,8 @@ struct Constraint {
     headroom: Option<f64>,
     remaining: Option<f64>,
     problem: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_cost_turns: Option<i64>,
 }
 
 struct Evaluation {
@@ -619,6 +621,7 @@ impl Constraint {
             headroom: None,
             remaining: None,
             problem: None,
+            estimated_cost_turns: None,
         }
     }
 
@@ -697,10 +700,13 @@ impl Budget {
                     .is_some_and(|v| (0.0..=policy.max_spend_age_seconds as f64).contains(&v))
             {
                 c.problem = Some("No fresh recorded spend data for the local collector.".into());
-            } else if let Some(spend) =
+            } else if let Some((spend, estimated_cost_turns)) =
                 self.spend(limit, request, &entries, day, now.timestamp_micros())?
             {
                 c.headroom = Some(limit.limit - spend);
+                if limit.resource == Resource::Usd {
+                    c.estimated_cost_turns = Some(estimated_cost_turns);
+                }
             } else {
                 c.problem = Some(format!(
                     "No complete {} data for {}.",
@@ -768,7 +774,7 @@ impl Budget {
         entries: &[Entry],
         day: i64,
         now: i64,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<(f64, i64)>> {
         let provider = l.provider.as_deref().map(provider_key);
         let mut reserved = 0.0;
         let mut reported = 0.0;
@@ -794,7 +800,7 @@ impl Budget {
             }
         }
         if l.period == Period::Session {
-            return Ok(Some(reserved + reported));
+            return Ok(Some((reserved + reported, 0)));
         }
         let thread = r
             .thread_id
@@ -814,27 +820,39 @@ impl Budget {
         if let Some(value) = self.recorded.get(&scope)
             && value.fresh(now, SPEND_CACHE_US)
         {
-            return Ok(value.value.map(|v| v + reported + reserved));
+            return Ok(value
+                .value
+                .map(|(v, estimated)| (v + reported + reserved, estimated)));
         }
-        let (amount, actual_path) = match l.resource {
+        let (cost_ctes, input, amount, estimated, actual_path) = match l.resource {
             Resource::Tokens => (
+                "",
+                "cost_input",
                 "CASE WHEN usage_status='complete' THEN total_tokens::DOUBLE END",
+                "false",
                 "$.actual.tokens",
             ),
             Resource::Usd => (
-                "try_cast(json_extract_string(data,'$.cost_usd') AS DOUBLE)",
+                crate::cost::ctes(),
+                "costed",
+                "(units_total * 0.0000000001::DECIMAL(11,10))::DOUBLE",
+                "cost_status IN ('estimated_tier','estimated_cache_ttl')",
                 "$.actual.usd",
             ),
             Resource::QuotaPct => unreachable!(),
         };
+        let separator = if cost_ctes.is_empty() { "" } else { "," };
         let sql = format!(
-            "WITH turns AS (
-                SELECT id,thread_id,{amount} AS amount,{PROVIDER_SQL} AS provider
-                FROM records WHERE instance_id=? AND kind='model_turn'
+            "WITH cost_input AS (
+                SELECT * FROM records WHERE instance_id=? AND kind='model_turn'
                 AND (? IS NULL OR thread_id=?) AND runtrace_time_us(occurred_at) BETWEEN ? AND ?
+            ), {cost_ctes}{separator} turns AS (
+                SELECT id,thread_id,{amount} AS amount,{PROVIDER_SQL} AS provider,{estimated} AS estimated
+                FROM {input}
             )
             SELECT sum(amount - least(amount, coalesce(try_cast(json_extract_string(s.payload,'{actual_path}') AS DOUBLE), 0))),
-                   count(*) FILTER (WHERE amount IS NULL OR amount<0 OR NOT isfinite(amount) OR (? IS NOT NULL AND provider IS NULL))
+                   count(*) FILTER (WHERE amount IS NULL OR amount<0 OR NOT isfinite(amount) OR (? IS NOT NULL AND provider IS NULL)),
+                   count(*) FILTER (WHERE estimated)
             FROM turns
             LEFT JOIN spend_reservations s ON s.record_id=turns.id AND s.finished_us>=?
                 AND json_extract_string(s.payload,'$.provider')=turns.provider
@@ -843,7 +861,7 @@ impl Budget {
             WHERE ? IS NULL OR provider=? OR provider IS NULL"
         );
         let _snapshot = crate::cold::read_snapshot_for(&self.reader, Some("records"))?;
-        let (recorded, unknown): (Option<f64>, i64) =
+        let (recorded, unknown, estimated): (Option<f64>, i64, i64) =
             self.reader.conn.prepare_cached(&sql)?.query_row(
                 params![
                     self.instance,
@@ -856,11 +874,11 @@ impl Budget {
                     provider,
                     provider
                 ],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
         // Subtract only the overlap with a linked report. This retains the
         // greater measurement, or both when there is no exact link.
-        let value = (unknown == 0).then_some(recorded.unwrap_or(0.0));
+        let value = (unknown == 0).then_some((recorded.unwrap_or(0.0), estimated));
         self.recorded
             .retain(|_, entry| entry.fresh(now, SPEND_CACHE_US));
         self.recorded.insert(
@@ -870,7 +888,7 @@ impl Budget {
                 value,
             },
         );
-        Ok(value.map(|v| v + reported + reserved))
+        Ok(value.map(|(v, estimated)| (v + reported + reserved, estimated)))
     }
 
     fn quota_constraints(
@@ -1069,6 +1087,40 @@ mod tests {
             limit,
             window: None,
         }
+    }
+
+    #[test]
+    fn usd_limits_use_catalog_cost_and_flag_estimated_turns() {
+        let now = DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
+            .unwrap()
+            .to_utc();
+        let (_dir, config, mut budget) = fixture(now);
+        budget
+            .set_policy(Policy {
+                limits: vec![Limit {
+                    resource: Resource::Usd,
+                    ..cap(Period::Day, 1.0)
+                }],
+                ..Policy::default()
+            })
+            .unwrap();
+        budget.store.conn.execute(
+            "INSERT INTO records BY NAME SELECT
+             'priced-turn' AS id,'model_turn' AS kind,? AS instance_id,'source' AS source_id,'thread' AS thread_id,
+             ? AS occurred_at,? AS source_updated_at,'partial' AS capture_quality,
+             't3_sqlite_v2' AS capture_source,'v2' AS source_version,? AS captured_at,
+             'synthetic' AS payload_hash,'{\"cost_usd\":0.01}'::JSON AS data,
+             'codex' AS agent_provider,'gpt-6.2-sol' AS model,
+             'complete' AS usage_status,300000 AS input_tokens,0 AS output_tokens",
+            params![config.source.instance_id,now.to_rfc3339(),now.to_rfc3339(),now.to_rfc3339()],
+        ).unwrap();
+        let mut request = spend(1);
+        request.estimate.usd = Some(0.1);
+        let result = budget.check_at(request, now).unwrap();
+        assert_eq!(result["allowed"], false);
+        assert_eq!(result["binding_constraint"]["resource"], "usd");
+        assert_eq!(result["binding_constraint"]["estimated_cost_turns"], 1);
+        assert!(result["binding_constraint"]["headroom"].as_f64().unwrap() < 0.0);
     }
 
     #[test]

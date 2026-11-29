@@ -6,7 +6,8 @@ from api import arguments, get, write
 def main() -> None:
     args = arguments(__doc__).parse_args()
     counts = dict.fromkeys(
-        ("priced", "local", "estimated_tier", "unpriced_model", "unknown_model", "no_usage"), 0
+        ("priced", "local", "estimated_tier", "estimated_cache_ttl",
+         "unpriced_model", "unknown_model", "no_usage"), 0
     )
     reconciled = unreconciled = 0
     for row in get(args.base, "cost/coverage")["data"]:

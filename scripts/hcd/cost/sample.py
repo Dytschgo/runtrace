@@ -13,6 +13,7 @@ FIELDS = (
     "model", "resolved_model", "provider", "usage_source", "input_tokens", "cached_input_tokens",
     "cache_write_tokens", "output_tokens", "reasoning_tokens", "total_tokens", "price_tier",
     "price_tier_is_estimated", "request_reconciliation", "request_pricing_used",
+    "cache_write_ttl_minutes", "cache_write_ttl_is_estimated",
     "cost_status", "cost_usd", "cost_input_usd", "cost_cached_input_usd", "cost_cache_write_usd",
     "cost_output_usd", "cost_reasoning_usd",
 )
@@ -36,7 +37,7 @@ def validate_request(request: dict, prices: dict) -> int:
     rates = (row["long_context"] if long else row)["usd_per_million"]
     reads, writes = request["cached_input_tokens"], request["cache_write_tokens"]
     reasoning = request["reasoning_tokens"]
-    hour = request["cache_write_1h_tokens"] or 0
+    hour = request["priced_cache_write_1h_tokens"]
 
     def units(tokens, category):
         return int(tokens * Decimal(str(rates[category])) * 10 ** 4) if tokens else 0
@@ -51,6 +52,21 @@ def validate_request(request: dict, prices: dict) -> int:
     if expected != request["cost_units"]:
         raise ValueError("Request component costs differ from catalog arithmetic")
     return sum(expected)
+
+def aggregate_cost(turn: dict) -> Decimal:
+    row = turn["price_row"]
+    rates = row["usd_per_million"]
+    reads = turn["cached_input_tokens"] or 0
+    writes = turn["cache_write_tokens"] or 0
+    ttl = turn["cache_write_ttl_minutes"]
+    counts = {
+        "input": turn["input_tokens"] - reads - writes,
+        "cache_read": reads,
+        "long_cache_write" if ttl == 60 else "cache_write": writes,
+        "output": turn["output_tokens"],
+    }
+    return sum((Decimal(str(rates[key])) * count for key, count in counts.items() if count),
+               Decimal(0)) / 10 ** 6
 
 
 def main() -> None:
@@ -93,19 +109,27 @@ def main() -> None:
     if seen != expected:
         raise ValueError(f"Model turn coverage changed while paging ({seen} vs {expected})")
     cents = Decimal("0.01")
+    request_count = 0
     for turn in sample:
         turn["requests"] = get(args.base, "cost/requests", id=turn.pop("record_id"))["data"]
         if turn["request_pricing_used"]:
             if not turn["requests"]:
                 raise ValueError("Reconciled turn has no request rows")
+            for key in ("input_tokens", "cached_input_tokens", "cache_write_tokens", "output_tokens", "reasoning_tokens"):
+                if sum(request[key] for request in turn["requests"]) != (turn[key] or 0):
+                    raise ValueError(f"Request {key} does not reconcile")
             units = sum(validate_request(request, prices) for request in turn["requests"])
-            request_cost = (Decimal(units) / 10 ** 10).quantize(cents, rounding=ROUND_HALF_UP)
-            turn_cost = Decimal(str(turn["cost_usd"])).quantize(cents, rounding=ROUND_HALF_UP)
-            if request_cost != turn_cost:
-                raise ValueError("Request prices do not sum to the turn price")
+            expected = Decimal(units) / 10 ** 10
+            request_count += 1
+        else:
+            expected = aggregate_cost(turn)
+        turn_cost = Decimal(str(turn["cost_usd"])).quantize(cents, rounding=ROUND_HALF_UP)
+        if expected.quantize(cents, rounding=ROUND_HALF_UP) != turn_cost:
+            raise ValueError("Catalog arithmetic does not match the turn price")
     write(args.out, {
         "seed": args.seed, "priced_population": seen, "price_version": catalog["version"],
-        "currency": catalog["currency"], "sample": sample,
+        "currency": catalog["currency"], "audited_to_cent": len(sample),
+        "request_priced_sample": request_count, "sample": sample,
     })
 
 
