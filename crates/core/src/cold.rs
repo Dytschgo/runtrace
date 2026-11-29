@@ -392,7 +392,7 @@ pub(crate) fn source_for(
     };
     let expired = format!(
         "c.kind IN ('prompt','answer','tool','agent') AND runtrace_time_us(c.occurred_at)<{}",
-        (clock() - chrono::Duration::days(content_days)).timestamp_micros()
+        crate::storage::retention_cutoff(content_days).timestamp_micros()
     );
     let cleared =
         "json_merge_patch(c.data,'{\"content_redacted\":null,\"content_ciphertext\":null}')";
@@ -586,7 +586,7 @@ fn compact_with_hook(c: &Config, s: &Store, hook: impl FnMut(&str) -> Result<()>
         c,
         s,
         Selection::Age(
-            (clock() - chrono::Duration::days(c.storage.hot_retention_days)).timestamp_micros(),
+            crate::storage::retention_cutoff(c.storage.hot_retention_days).timestamp_micros(),
         ),
         hook,
     )

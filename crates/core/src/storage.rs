@@ -28,6 +28,24 @@ pub fn pinned_now() -> Option<chrono::DateTime<chrono::Utc>> {
 pub fn clock() -> chrono::DateTime<chrono::Utc> {
     pinned_now().unwrap_or_else(chrono::Utc::now)
 }
+/// The instant before which a retention of `days` days drops data. A retention longer than the calendar can hold
+/// keeps everything, and a negative one drops everything, instead of overflowing.
+pub fn retention_cutoff(days: i64) -> chrono::DateTime<chrono::Utc> {
+    retention_cutoff_at(clock(), days)
+}
+
+pub(crate) fn retention_cutoff_at(
+    at: chrono::DateTime<chrono::Utc>,
+    days: i64,
+) -> chrono::DateTime<chrono::Utc> {
+    chrono::TimeDelta::try_days(days)
+        .and_then(|span| at.checked_sub_signed(span))
+        .unwrap_or(if days >= 0 {
+            chrono::DateTime::<chrono::Utc>::MIN_UTC
+        } else {
+            chrono::DateTime::<chrono::Utc>::MAX_UTC
+        })
+}
 pub fn now() -> String {
     clock().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
@@ -390,8 +408,7 @@ impl Store {
     /// Content older than the retention window is not kept, whichever path writes it.
     fn strip_expired(&self, kind: &str, date: &str, data: &mut Value) {
         if ["prompt", "answer", "tool", "agent"].contains(&kind)
-            && parse_time(date)
-                .is_some_and(|t| t < clock() - chrono::Duration::days(self.content_retention_days))
+            && parse_time(date).is_some_and(|t| t < retention_cutoff(self.content_retention_days))
             && let Some(object) = data.as_object_mut()
         {
             object.remove("content_redacted");
@@ -402,27 +419,38 @@ impl Store {
     /// Writes many records at once with the same rules as `put`: unchanged records are skipped (only fresher source
     /// metadata is kept), changed ones are upserted with an observation event. Rows go through one staging table and
     /// set-based statements instead of a round trip each, which is what makes reading another computer fast.
-    /// The caller owns the transaction. Returns how many records changed.
+    /// The caller owns the transaction. Returns how many records changed, counted as one `put` per row would count.
     pub fn put_many(&self, instance: &str, incoming: Vec<Incoming>) -> Result<usize> {
+        // Copies of one record in a batch are written in order, as with one `put` each: every version leaves its
+        // event and a fresher source time is never lost to a later, older copy. A batch is split before a repeat.
+        let mut changed = 0;
+        let mut part = Vec::with_capacity(incoming.len());
+        let mut keys = std::collections::HashSet::new();
+        for row in incoming {
+            if !keys.insert(id(instance, &row.kind, &row.source)) {
+                changed += self.put_distinct(instance, std::mem::take(&mut part))?;
+                keys.clear();
+                keys.insert(id(instance, &row.kind, &row.source));
+            }
+            part.push(row);
+        }
+        changed += self.put_distinct(instance, part)?;
+        Ok(changed)
+    }
+
+    /// `put_many` for rows that are all different records.
+    fn put_distinct(&self, instance: &str, incoming: Vec<Incoming>) -> Result<usize> {
         struct Ready {
             key: String,
             digest: String,
             row: Incoming,
         }
         let mut ready: Vec<Ready> = Vec::with_capacity(incoming.len());
-        let mut position = std::collections::HashMap::new();
         for mut row in incoming {
             self.strip_expired(&row.kind, &row.date, &mut row.data);
             let key = id(instance, &row.kind, &row.source);
             let digest = content_digest(&row.data, &row.project, &row.thread, &row.run, &row.date)?;
-            // The last copy of a record in one batch wins, as it would with one write each.
-            match position.get(&key) {
-                Some(&i) => ready[i] = Ready { key, digest, row },
-                None => {
-                    position.insert(key.clone(), ready.len());
-                    ready.push(Ready { key, digest, row });
-                }
-            }
+            ready.push(Ready { key, digest, row });
         }
         if ready.is_empty() {
             return Ok(0);
@@ -1063,8 +1091,7 @@ pub fn hydrate_search(conn: &Connection) -> Result<()> {
 /// Clear every copy of expired content in one statement, including derived caches.
 pub fn retain_content(conn: &Connection, days: i64) -> Result<()> {
     // The cutoff is worked out here: date arithmetic on time-zone-aware values needs DuckDB's ICU extension, which is not built in.
-    let now = pinned_now().unwrap_or_else(chrono::Utc::now);
-    let cutoff = (now - chrono::Duration::days(days)).to_rfc3339();
+    let cutoff = retention_cutoff(days).to_rfc3339();
     conn.execute(&stages("UPDATE records SET data=json_merge_patch(data,'{\"content_redacted\":null,\"content_ciphertext\":null}'),search_text=NULL,search_version={SEARCH_CURRENT},facts_version={FACTS_NONE} WHERE kind IN ('prompt','answer','tool','agent') AND runtrace_time_us(occurred_at) < runtrace_time_us(?) AND (json_extract_string(data,'$.content_redacted') IS NOT NULL OR json_extract_string(data,'$.content_ciphertext') IS NOT NULL OR search_text IS NOT NULL OR json_extract_string(preview_doc,'$.content_redacted') IS NOT NULL)"), [cutoff])?;
     hydrate_facts(conn)
 }

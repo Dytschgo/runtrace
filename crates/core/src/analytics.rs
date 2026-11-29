@@ -202,6 +202,72 @@ fn record_scope<'a>(
     }
 }
 
+/// The answer to a request whose filters were refused: 400 with the reason.
+pub fn invalid_filters(message: &str) -> (u16, Value) {
+    (
+        400,
+        json!({"error":{"code":"invalid_filters","message":message}}),
+    )
+}
+
+/// Which analytics operation a dashboard API path (after `/api/v1/`) asks for. A path that names one record,
+/// such as `threads/<id>` or `threads/<id>/timeline`, sets that record and full content on the filter.
+pub fn api_operation(path: &str, f: &mut Filter) -> String {
+    let parts: Vec<_> = path.split('/').collect();
+    if let ["threads", id, "cost"] = parts.as_slice() {
+        f.id = Some((*id).into());
+        "cost/thread".into()
+    } else if parts.len() >= 2
+        && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
+    {
+        f.id = Some(parts[1].into());
+        f.include_content = Some(true);
+        match parts.get(2) {
+            Some(&"timeline") => "timeline",
+            Some(&"tree") => "agents",
+            _ => parts[0],
+        }
+        .to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+/// The operation and filter a dashboard API request asks for, or the 400 answer when its filter is refused.
+/// The filter is checked after the path has set its record and full content, so a page too large for full content
+/// (`threads/<id>?limit=501`) is refused as a bad request instead of failing inside the query.
+pub fn api_request(
+    path: &str,
+    mut f: Filter,
+) -> std::result::Result<(String, Filter), (u16, Value)> {
+    let name = api_operation(path, &mut f);
+    if let Err(error) = f.validate() {
+        return Err(invalid_filters(&error.to_string()));
+    }
+    if f.cursor.is_some() && !supports_cursor(&name) {
+        return Err(invalid_filters("cursor is only supported on record lists"));
+    }
+    Ok((name, f))
+}
+
+/// The HTTP status and JSON body the dashboard API sends when an analytics query fails.
+pub fn api_error(error: &anyhow::Error) -> (u16, Value) {
+    if error.to_string() == "Unknown analytics operation" {
+        return (404, json!({"error":{"code":"unknown_endpoint"}}));
+    }
+    let category = crate::importer::error_category(error);
+    tracing::warn!(operation = "api_query", error_category = category);
+    let (status, message) = if category == "database_memory_limit" {
+        (503, "Query exceeded the configured database memory budget")
+    } else {
+        (500, "Analytics query failed; inspect local service logs")
+    };
+    (
+        status,
+        json!({"error":{"code":category,"message":message,"retryable":category=="database_memory_limit"}}),
+    )
+}
+
 pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     f.validate()?;
     ensure!(
@@ -327,8 +393,9 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     // Quota compares resets with now, which T3UI_NOW can pin for repeatable tests.
     let clock = crate::storage::clock();
     let now = clock.timestamp_micros();
-    let expiry = (name == "usage/tools")
-        .then(|| (clock - chrono::Duration::days(s.content_retention_days)).timestamp_micros());
+    let expiry = (name == "usage/tools").then(|| {
+        crate::storage::retention_cutoff_at(clock, s.content_retention_days).timestamp_micros()
+    });
     let bucket_input = use_rollups.then(|| crate::rollups::scoped(filter, since, until, expiry));
     if use_rollups && (since.is_some() || until.is_some() || expiry.is_some()) {
         args.extend_from_within(..);
