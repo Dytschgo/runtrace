@@ -93,8 +93,7 @@ pub(crate) fn cost_ctes(s: &Store) -> &'static str {
 }
 
 pub(crate) fn record_view(s: &Store) -> Result<()> {
-    let cutoff = (crate::storage::clock() - chrono::Duration::days(s.content_retention_days))
-        .timestamp_micros();
+    let cutoff = crate::storage::retention_cutoff(s.content_retention_days).timestamp_micros();
     s.conn.execute_batch(&format!(
         "CREATE OR REPLACE TEMP VIEW records AS SELECT * EXCLUDE(expired) REPLACE(
           CASE WHEN expired THEN NULL ELSE search_text END AS search_text,
@@ -111,7 +110,7 @@ pub(crate) fn record_view(s: &Store) -> Result<()> {
 }
 
 pub(crate) fn retain_content(s: &Store, days: i64) -> Result<()> {
-    let cutoff = (crate::storage::clock() - chrono::Duration::days(days)).timestamp_micros();
+    let cutoff = crate::storage::retention_cutoff(days).timestamp_micros();
     stage(&s.conn, &[])?;
     let changed = s.conn.execute(
         "INSERT INTO analytics_changes SELECT id FROM analytics_records

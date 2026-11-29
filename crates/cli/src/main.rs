@@ -863,85 +863,30 @@ async fn api(
         http::{StatusCode, header},
         response::IntoResponse,
     };
-    let mut f = match query {
+    let answer = |(status, body): (u16, Value)| {
+        (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(body),
+        )
+            .into_response()
+    };
+    let f = match query {
         Ok(axum::extract::Query(f)) => f,
         Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(
-                    json!({"error":{"code":"invalid_filters","message":"Unknown filter or invalid parameter value"}}),
-                ),
-            ).into_response();
+            return answer(analytics::invalid_filters(
+                "Unknown filter or invalid parameter value",
+            ));
         }
     };
-    if let Err(error) = f.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"error":{"code":"invalid_filters","message":error.to_string()}})),
-        )
-            .into_response();
-    }
-    let parts: Vec<_> = path.split('/').collect();
-    let name = if let ["threads", id, "cost"] = parts.as_slice() {
-        f.id = Some((*id).into());
-        "cost/thread"
-    } else if parts.len() >= 2
-        && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
-    {
-        f.id = Some(parts[1].into());
-        f.include_content = Some(true);
-        if parts.get(2) == Some(&"timeline") {
-            "timeline"
-        } else if parts.get(2) == Some(&"tree") {
-            "agents"
-        } else {
-            parts[0]
-        }
-    } else {
-        &path
+    let (name, f) = match analytics::api_request(&path, f) {
+        Ok(request) => request,
+        Err(refused) => return answer(refused),
     };
-    if f.cursor.is_some() && !analytics::supports_cursor(name) {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"error":{"code":"invalid_filters","message":"cursor is only supported on record lists"}})),
-        ).into_response();
-    }
-    match s.get(name.to_string(), f).await {
+    match s.get(name, f).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(error) => {
-            if error.to_string() == "Unknown analytics operation" {
-                return (
-                    StatusCode::NOT_FOUND,
-                    axum::Json(json!({"error":{"code":"unknown_endpoint"}})),
-                )
-                    .into_response();
-            }
-            if error.is::<tokio::task::JoinError>() {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(json!({"error":{"code":"query_task_failed"}})),
-                )
-                    .into_response();
-            }
-            let category = importer::error_category(&error);
-            tracing::warn!(operation = "api_query", error_category = category);
-            let (status, message) = if category == "database_memory_limit" {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Query exceeded the configured database memory budget",
-                )
-            } else {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Analytics query failed; inspect local service logs",
-                )
-            };
-            (
-                status,
-                axum::Json(
-                    json!({"error":{"code":category,"message":message,"retryable":category=="database_memory_limit"}}),
-                ),
-            ).into_response()
+        Err(error) if error.is::<tokio::task::JoinError>() => {
+            answer((500, json!({"error":{"code":"query_task_failed"}})))
         }
+        Err(error) => answer(analytics::api_error(&error)),
     }
 }
