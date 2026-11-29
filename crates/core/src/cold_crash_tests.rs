@@ -186,8 +186,7 @@ fn retirement_keeps_legacy_backup_dependencies_and_pinned_readers() {
     let backup = Store::open(&rollback).unwrap();
     assert_eq!(samples(&backup), original);
     drop(backup);
-    fs::remove_file(copied).unwrap();
-    fs::remove_dir(legacy).unwrap();
+    fs::remove_dir_all(legacy).unwrap();
 
     let reader = writer.try_clone().unwrap();
     let pin = read_snapshot(&reader).unwrap();

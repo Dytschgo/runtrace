@@ -661,6 +661,7 @@ impl Importer {
             dry_run: input["dry_run"] == true,
             thread_limit: input["thread_limit"].as_u64().map(|n| n as usize),
             archive_batches: input["archive_batches"] == true,
+            immutable_source_readers: None,
         };
         let passes = if input["second_pass"] == true { 2 } else { 1 };
         for pass in 0..passes {
