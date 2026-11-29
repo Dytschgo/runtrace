@@ -457,9 +457,11 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let mut page_source="records".to_string();
     let mut fetch_source="records".to_string();
     if let Some(id)=f.id.as_ref().filter(|_| scope.materialized) {
-        // DuckDB can use each single-column index independently.
-        page_source="(SELECT * FROM records WHERE source_id=? UNION ALL
-            SELECT * FROM records WHERE thread_id=? AND source_id IS DISTINCT FROM ?)".to_string();
+        // Keep additional filters above the identity lookups. DuckDB uses the
+        // single-column ART indexes only when these scans have one predicate.
+        page_source="(SELECT * FROM (SELECT * FROM records WHERE source_id=? OFFSET 0)
+            UNION ALL SELECT * FROM (SELECT * FROM records WHERE thread_id=? OFFSET 0)
+            WHERE source_id IS DISTINCT FROM ?)".to_string();
         a.splice(..0,[id as &dyn duckdb::ToSql,id,id]);
     }
     if !scope.materialized && f.status.is_none() && f.harness.is_none() && f.id.is_none()
@@ -629,14 +631,14 @@ fn add_cost_totals(
         .then(|| rows[0]["source_id"].as_str())
         .flatten();
     let sql = if let Some((table, dimension, kind_filter)) = summary_source {
-        let point = if let Some(ref id) = single_id {
-            params.push(id);
-            format!(" AND {dimension}=?")
+        let table = if let Some(ref id) = single_id {
+            params.insert(0, id);
+            format!("(SELECT * FROM {table} WHERE {dimension}=? OFFSET 0)")
         } else {
-            String::new()
+            table.to_string()
         };
         format!(
-            "WITH h AS (SELECT * FROM {table} WHERE {kind_filter} AND {filter}{point}), selected AS (
+            "WITH h AS (SELECT * FROM {table} WHERE {kind_filter} AND {filter}), selected AS (
                SELECT json_extract_string(k,'$[0]') wanted_instance,json_extract_string(k,'$[1]') identity
                FROM unnest(json_extract(?,'$[*]')) page(k)
              )
@@ -680,8 +682,13 @@ fn add_cost_totals(
 
 fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Value> {
     let mut args = args.to_vec();
-    args.push(&f.id);
-    let scope = format!("WITH cost_input AS (SELECT * FROM records WHERE {filter} AND thread_id=?
+    args.insert(0, &f.id);
+    let (source, predicate) = if s.analytics_ready() {
+        ("(SELECT * FROM records WHERE thread_id=? OFFSET 0)", "true")
+    } else {
+        ("records", "thread_id=?")
+    };
+    let scope = format!("WITH cost_input AS (SELECT * FROM {source} WHERE {predicate} AND {filter}
         AND kind IN ('model_turn','run','tool') AND capture_source IS DISTINCT FROM 'session_logs'), {}", crate::read_model::cost_ctes(s));
     let summary_sql = if s.analytics_ready()
         && f.since.is_none()
@@ -690,7 +697,7 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
         && f.status.is_none()
     {
         format!(
-            "SELECT {}::VARCHAR FROM analytics_thread_costs WHERE {filter} AND thread_id=?",
+            "SELECT {}::VARCHAR FROM (SELECT * FROM analytics_thread_costs WHERE thread_id=? OFFSET 0) WHERE {filter}",
             cost::bucket_totals_json()
         )
     } else {
