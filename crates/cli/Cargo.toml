@@ -3,6 +3,7 @@ name = "runtrace"
 description = "Local analytics for coding agents, read from T3 Code history."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [features]
 update-test-fixtures = []

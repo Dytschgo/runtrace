@@ -42,7 +42,39 @@ Browser tests exercise the built app against a synthetic fixture history (below)
 
 core/importer.rs is the verified source adapter. Storage, privacy, analytics, quota and compression have separate modules; API/MCP live in the CLI crate. Add versioned migrations for analytics changes. Never migrate or write the T3 source DB. Source diagnostics print row positions/schema errors, not captured content.
 
-Performance experiments must state build, dataset, concurrent work, samples and coverage. See performance-and-compression.md and scripts/benchmark_import.py. Hosted CI was authored but not run. cargo-nextest, cargo-audit and cargo-deny were not installed during this session.
+Performance experiments must state build, dataset, concurrent work, samples and coverage. See performance-and-compression.md and scripts/benchmark_import.py.
+
+## Rust dependency checks
+
+Run the same pinned versions as the CI dependency job from the repository root.
+On Windows, first dot-source `scripts/scratch-env.ps1` with a task name and add
+its Cargo bin directory to your PATH (`$env:Path = "$env:CARGO_HOME\bin;$env:Path"`).
+
+```sh
+cargo install --locked cargo-deny --version 0.22.2
+cargo install --locked cargo-audit --version 0.22.2
+cargo deny --locked check
+cargo audit
+```
+
+Both checks fetch the current RustSec database. Cargo-deny also checks licenses,
+duplicate versions, banned crates and dependency sources.
+
+RustSec lists Chrono as unmaintained in [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+Runtrace depends on Chrono directly and through DuckDB's Arrow dependencies.
+Cargo-deny treats the direct dependency as an error. Cargo-audit reports it
+as an informational warning.
+
+To regenerate the CycloneDX JSON SBOMs, extract a Git archive of the revision
+you want to inventory into a scratch directory. Run these commands from the
+extracted workspace root. Cargo CycloneDX writes one `*.cdx.json` file alongside
+each member's manifest. The target flag includes platform-specific Cargo
+dependencies across all targets.
+
+```sh
+cargo install --locked cargo-cyclonedx --version 0.5.9
+cargo cyclonedx --format json --target all
+```
 
 ## Browser tests on the fixture
 

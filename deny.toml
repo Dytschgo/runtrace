@@ -1,0 +1,66 @@
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+yanked = "deny"
+# Unmaintained-crate notices only, never vulnerabilities. chrono is used directly and by DuckDB's Arrow
+# crates (arrow-array, arrow-cast and others); there is no maintained version and Arrow still requires it.
+# Revisit when Arrow moves off chrono. Vulnerability advisories for chrono would still fail this check.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained notice; required by duckdb/arrow, no patched version exists" },
+]
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+exceptions = [
+    # dirs uses option-ext. Its MPL obligations apply to the covered files.
+    { crate = "option-ext@0.2.0", allow = ["MPL-2.0"] },
+]
+
+[bans]
+multiple-versions = "deny"
+deny = [
+    { crate = "openssl-src", reason = "Keep vendored OpenSSL out of the workspace dependency graph" },
+]
+# These versions coexist because their consumers require incompatible versions.
+# Remove entries as upstream dependencies converge.
+skip = [
+    { crate = "block-buffer@0.10.4", reason = "Required by digest 0.10" },
+    { crate = "cpufeatures@0.2.17", reason = "Required by chacha20, poly1305 and sha2 0.10" },
+    { crate = "crypto-common@0.1.7", reason = "Required by the RustCrypto 0.10 digest and AEAD stack" },
+    { crate = "digest@0.10.7", reason = "Required by sha2 0.10" },
+    { crate = "foldhash@0.1.5", reason = "Required by hashbrown 0.15" },
+    { crate = "getrandom@0.2.17", reason = "Required by ring, rand_core and const-random-macro" },
+    { crate = "getrandom@0.3.4", reason = "Required by ahash" },
+    { crate = "hashbrown@0.15.5", reason = "Required by DuckDB's hashlink 0.10" },
+    { crate = "hashbrown@0.16.1", reason = "Required by rsqlite-vfs" },
+    { crate = "hashlink@0.10.0", reason = "Required by DuckDB" },
+    { crate = "num-bigint@0.4.8", reason = "Required by num and num-rational" },
+    { crate = "r-efi@5.3.0", reason = "Required by getrandom 0.3 on UEFI" },
+    { crate = "sha2@0.10.9", reason = "Runtrace's direct SHA-256 dependency coexists with transitive sha2 0.11" },
+    { crate = "syn@2.0.119", reason = "Required by derive macros including tracing-attributes and zerocopy-derive" },
+    { crate = "windows-sys@0.52.0", reason = "Required by ring on Windows" },
+    { crate = "windows-sys@0.60.2", reason = "Required by keyring on Windows" },
+    { crate = "windows-targets@0.52.6", reason = "Required by windows-sys 0.52" },
+    { crate = "windows_aarch64_gnullvm@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_aarch64_msvc@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_i686_gnu@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_i686_gnullvm@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_i686_msvc@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_x86_64_gnu@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_x86_64_gnullvm@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+    { crate = "windows_x86_64_msvc@0.52.6", reason = "Import libraries required by windows-targets 0.52" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
