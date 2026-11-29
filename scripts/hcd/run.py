@@ -297,10 +297,11 @@ def run(args, root, source, directory, fixture):
             def run_tools(items):
                 return [request(item) for item in items]
 
-            with ThreadPoolExecutor(max_workers=HTTP_WORKERS + 1) as executor:
+            with (ThreadPoolExecutor(max_workers=HTTP_WORKERS) as http_workers,
+                  ThreadPoolExecutor(max_workers=1) as mcp_worker):
                 for phase, (dashboard, agent) in enumerate(plan(fixture, tools, args.phases, args.seed), 1):
-                    tools_future = executor.submit(run_tools, agent)
-                    http_futures = [executor.submit(request, item) for item in dashboard]
+                    tools_future = mcp_worker.submit(run_tools, agent)
+                    http_futures = [http_workers.submit(request, item) for item in dashboard]
                     phase_rows = [future.result() for future in http_futures] + tools_future.result()
                     rows.extend(phase_rows)
                     for row in phase_rows:
