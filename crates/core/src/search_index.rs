@@ -64,15 +64,34 @@ pub(crate) fn page(
             _ => "bucket IS NULL".to_string(),
         };
         let filter = format!("FROM records WHERE ({range}) AND {predicate}");
-        let count = if offset > 0 {
-            conn.query_row(&format!("SELECT count(*) {filter}"), args, |row| {
-                row.get::<_, u64>(0)
-            })?
-        } else {
-            1
-        };
+        let remaining = limit - ids.len() as u32;
+        // Small offsets fit in the same bounded TopN as the page. Consume
+        // them while reading IDs instead of running the LIKE filter twice.
+        if offset <= 256 {
+            let take = offset + remaining;
+            let mut params = args.to_vec();
+            params.push(&take);
+            for id in conn
+                .prepare(&format!(
+                    "SELECT id {filter} ORDER BY at_us DESC NULLS LAST,id LIMIT ?"
+                ))?
+                .query_map(params.as_slice(), |row| row.get(0))?
+            {
+                let id = id?;
+                if offset == 0 {
+                    ids.push(id);
+                } else {
+                    offset -= 1;
+                }
+            }
+            start = end;
+            width = 64;
+            continue;
+        }
+        let count = conn.query_row(&format!("SELECT count(*) {filter}"), args, |row| {
+            row.get::<_, u64>(0)
+        })?;
         if count > u64::from(offset) {
-            let remaining = limit - ids.len() as u32;
             let mut params = args.to_vec();
             params.extend([&remaining as &dyn duckdb::ToSql, &offset]);
             for id in conn

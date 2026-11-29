@@ -155,6 +155,64 @@ const STATUS_MATCH: &str = "(instance_id,
     ) matching WHERE key_value IS NOT NULL
 )";
 
+fn status_match(name: &str) -> &'static str {
+    match name {
+        "tool-calls" | "usage/tools" | "usage/tool-summary" | "usage/tool-hours" => TURN_RUN_STATUS,
+        _ => STATUS_MATCH,
+    }
+}
+
+const THREAD_RUN_STATUS: &str = "(instance_id,source_id) IN (
+    SELECT (instance_id,thread_id) FROM records
+    WHERE kind='run' AND status=? AND thread_id IS NOT NULL
+)";
+const TURN_RUN_STATUS: &str = "(instance_id,nullif(run_id,'')) IN (
+    SELECT (instance_id,source_id) FROM records
+    WHERE kind='run' AND status=? AND source_id IS NOT NULL
+)";
+
+fn scoped_quality_counts(
+    s: &Store,
+    filter: &str,
+    args: &[&dyn duckdb::ToSql],
+) -> Result<Vec<Value>> {
+    // Compare each relation on its own keys. Expanding matching runs into
+    // five struct keys makes the join hash every record's synthetic key.
+    let mut args = args.to_vec();
+    args.rotate_right(1);
+    let filter = filter.replace(STATUS_MATCH, "true");
+    s.rows(
+        &format!(
+            "WITH matching AS MATERIALIZED (
+                SELECT instance_id,id,source_id,thread_id,project_id
+                FROM records WHERE kind='run' AND status=?
+            ), scoped AS NOT MATERIALIZED (
+                SELECT kind,capture_quality,instance_id,id,source_id,run_id
+                FROM records WHERE {filter}
+            ), matched AS (
+                SELECT r.kind,r.capture_quality FROM scoped r
+                    SEMI JOIN matching m ON r.instance_id=m.instance_id AND r.id=m.id
+                    WHERE r.kind='run'
+                UNION ALL SELECT r.kind,r.capture_quality FROM scoped r
+                    SEMI JOIN matching m ON r.instance_id=m.instance_id AND r.source_id=m.thread_id
+                    WHERE r.kind='thread'
+                UNION ALL SELECT r.kind,r.capture_quality FROM scoped r
+                    SEMI JOIN matching m ON r.instance_id=m.instance_id AND r.source_id=m.project_id
+                    WHERE r.kind='project'
+                UNION ALL SELECT r.kind,r.capture_quality FROM scoped r
+                    SEMI JOIN matching m ON r.instance_id=m.instance_id
+                    WHERE r.kind='instance'
+                UNION ALL SELECT r.kind,r.capture_quality FROM scoped r
+                    SEMI JOIN matching m ON r.instance_id=m.instance_id AND nullif(r.run_id,'')=m.source_id
+                    WHERE r.kind NOT IN ('run','thread','project','instance')
+            )
+            SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',count(*))::VARCHAR
+            FROM matched GROUP BY kind,capture_quality ORDER BY kind,capture_quality"
+        ),
+        &args,
+    )
+}
+
 fn record_scope<'a>(
     name: &str,
     f: &'a Filter,
@@ -389,7 +447,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         args.extend([harness as &dyn duckdb::ToSql; 3]);
     }
     if let Some(status) = &f.status {
-        conditions.push(STATUS_MATCH.to_string());
+        conditions.push(status_match(name).to_string());
         args.push(status);
     }
     let filter = conditions.join(" AND ");
@@ -428,7 +486,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let redactions=s.rows(&format!("SELECT json_object('category',category,'records',count(*))::VARCHAR FROM (SELECT unnest({categories}) category FROM records WHERE kind IN ('tool','agent') AND {filter}) WHERE nullif(category,'') IS NOT NULL GROUP BY category ORDER BY count(*) DESC,category"),&args)?;
     return Ok(json!({"tools":tools.into_iter().next(),"redactions":redactions,"capture_quality":"partial","null_semantics":"null means unavailable, never zero"}));
  },
- "data-quality"=>{let data=if let Some(input)=&bucket_input { crate::rollups::read(s,name,input,&args)? } else { s.rows(&format!("SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',count(*))::VARCHAR FROM records WHERE {filter} GROUP BY kind,capture_quality ORDER BY kind,capture_quality"),&args)? };
+ "data-quality"=>{let data=if let Some(input)=&bucket_input { crate::rollups::read(s,name,input,&args)? } else if scope.materialized && f.status.is_some() { scoped_quality_counts(s,filter,&args)? } else { s.rows(&format!("SELECT json_object('kind',kind,'capture_quality',capture_quality,'count',count(*))::VARCHAR FROM records WHERE {filter} GROUP BY kind,capture_quality ORDER BY kind,capture_quality"),&args)? };
  let checkpoints=s.rows("SELECT json_object('instance_id',instance_id,'source_updated_at',source_updated_at,'last_successful_sync_at',last_successful_sync_at)::VARCHAR FROM checkpoints ORDER BY instance_id",&[])?;
  let project_checkpoints=s.rows("SELECT json_object('instance_id',instance_id,'project_id',project_id,'source_updated_at',source_updated_at,'last_successful_sync_at',last_successful_sync_at)::VARCHAR FROM project_sync_checkpoints ORDER BY instance_id,project_id LIMIT 500",&[])?;
  let reports=s.rows("SELECT value FROM settings WHERE key LIKE 'import_report:%' ORDER BY key",&[])?;
@@ -445,6 +503,14 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
  }
  let orphans:i64=if use_rollups && f.model.is_none() && f.provider.is_none() && since.is_none() && until.is_none() {
    s.conn.query_row(&format!("SELECT coalesce(sum(n),0)::BIGINT FROM analytics_threads WHERE orphaned AND {filter}"),orphan_args.as_slice(),|r|r.get(0))?
+ } else if scope.materialized && !s.conn.query_row(
+     "SELECT EXISTS(FROM analytics_threads WHERE orphaned)", [], |r|r.get::<_,bool>(0),
+ )? {
+   0
+ } else if scope.materialized {
+   s.conn.query_row(&format!("SELECT count(*) FROM (SELECT DISTINCT instance_id,thread_id FROM analytics_threads WHERE orphaned) o
+     JOIN (SELECT instance_id,thread_id FROM records WHERE kind<>'thread' AND {orphan_filter}) r USING(instance_id,thread_id)"),
+     orphan_args.as_slice(),|r|r.get(0))?
  } else { s.conn.query_row(&format!("SELECT count(*) FROM (SELECT * FROM {orphan_scope} WHERE {orphan_filter}) r
    WHERE r.thread_id<>'' AND r.kind<>'thread' AND NOT EXISTS(
       SELECT 1 FROM {index} t WHERE t.kind='thread' AND t.instance_id=r.instance_id AND t.source_id=r.thread_id
@@ -493,13 +559,18 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     let with_turn_cost=kind=="model_turn" || kind.is_empty();
     let cost_projection=if with_turn_cost {format!(",'_cost',{}",cost::turn_json())} else {String::new()};
     // A lean turn carries what a chart and a list need: the token columns, the model, the provider worked out here, and how long it ran.
-    let lean=format!("json_object('id',id,'source_id',source_id,'kind',kind,'instance_id',instance_id,'project_id',project_id,'thread_id',thread_id,'run_id',run_id,'occurred_at',occurred_at,'capture_quality',capture_quality{cost_projection},'data',json_object('provider',{DRIVER},'model',nullif(model,''),'resolved_model',resolved_model,'status',status,'usage_status',usage_status,'usage_scope',usage_scope,'usage_source',usage_source,'has_subagents',has_subagents,'duration_ms',elapsed_ms,'input_tokens',input_tokens,'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'output_tokens',output_tokens,'reasoning_tokens',reasoning_tokens,'total_tokens',CASE WHEN usage_status='complete' THEN total_tokens END))::VARCHAR");
+    let lean_turn=kind=="model_turn" && f.shape.as_deref()==Some("lean");
+    let driver=if scope.materialized {"driver"} else {DRIVER};
+    let lean=|| format!("json_object('id',id,'source_id',source_id,'kind',kind,'instance_id',instance_id,'project_id',project_id,'thread_id',thread_id,'run_id',run_id,'occurred_at',occurred_at,'capture_quality',capture_quality,'data',json_object('provider',{driver},'model',nullif(model,''),'resolved_model',resolved_model,'status',status,'usage_status',usage_status,'usage_scope',usage_scope,'usage_source',usage_source,'has_subagents',has_subagents,'duration_ms',elapsed_ms,'input_tokens',input_tokens,'cached_input_tokens',cached_input_tokens,'cache_write_tokens',cache_write_tokens,'output_tokens',output_tokens,'reasoning_tokens',reasoning_tokens,'total_tokens',CASE WHEN usage_status='complete' THEN total_tokens END,{}))::VARCHAR",cost::turn_fields());
     let metadata="'id',id,'source_id',source_id,'kind',kind,'instance_id',instance_id,'project_id',project_id,'thread_id',thread_id,'run_id',run_id,'occurred_at',occurred_at,'source_updated_at',source_updated_at,'capture_quality',capture_quality,'capture_source',capture_source,'source_version',source_version,'captured_at',captured_at,'payload_hash',payload_hash";
     let full_fields=if full {format!("json_object({metadata}{cost_projection})::VARCHAR,data::VARCHAR,total_tokens,usage_status")} else {format!("json_object({metadata}{cost_projection},'data',{projection})::VARCHAR")};
-    let lean_turn=kind=="model_turn" && f.shape.as_deref()==Some("lean");
-    let fields=if lean_turn {lean} else {full_fields};
+    let fields=if lean_turn {lean()} else {full_fields};
     let read=|sql:&str,args:&[&dyn duckdb::ToSql]| if full && !lean_turn {full_record_rows(s,sql,args)} else {s.rows(sql,args)};
-    let mut predicate=filter.to_string();
+    let mut predicate=if name=="threads" && f.status.is_some() {
+      filter.replace(STATUS_MATCH,THREAD_RUN_STATUS)
+    } else {
+      filter.to_string()
+    };
     if !kind.is_empty() {
       predicate.push_str(" AND kind=?");
       a.push(&kind);
@@ -554,7 +625,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     // Measured narrow late-fetch helps small tool pages. Large IN lists force
     // costly random reads. Bulk pages materialize narrow IDs, then join once;
     // this keeps large JSON out of the offset TopN memory at the shared budget.
-    if indexed_search || (scope.materialized && full && !lean_turn) {
+    if indexed_search || (scope.materialized && !lean_turn && (full || (name=="timeline" && f.id.is_some()))) {
       let ids:Vec<String>=if indexed_search {
         crate::search_index::page(&s.conn,&predicate,&a,signature.as_deref(),(since,until),(limit,offset))?
       } else {
@@ -574,10 +645,8 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         let selection=format!("SELECT * FROM {source} WHERE id IN ({placeholders})");
         if with_turn_cost {
           selected.extend_from_within(..);
-          read(&format!("WITH cost_input AS ({selection}), costed AS (
-             SELECT i.*,c.* EXCLUDE(id,payload_hash) FROM cost_input i LEFT JOIN (
-               SELECT * FROM analytics_costs WHERE id IN ({placeholders})
-             ) c USING(id,payload_hash)) SELECT {fields} FROM costed {order}"),&selected)?
+          let scope=indexed_cost_scope(&selection,&placeholders);
+          read(&format!("{scope} SELECT {fields} FROM costed {order}"),&selected)?
         } else {
           read(&format!("SELECT {fields} FROM ({selection}) page {order}"),&selected)?
         }
@@ -591,6 +660,20 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         let placeholders=std::iter::repeat_n("?",ids.len()).collect::<Vec<_>>().join(",");
         let selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
         read(&format!("SELECT {fields} FROM {fetch_source} WHERE id IN ({placeholders}) ORDER BY {time_key} DESC NULLS LAST,id"),&selected)?
+      }
+    } else if scope.materialized && f.id.is_none() && limit>=1000
+        && matches!(name,"agents"|"threads"|"model-turns"|"tool-calls") {
+      // Keep wide previews and turn facts out of the TopN. The position is
+      // valid for the entire read snapshot, even when a writer corrects a row.
+      let selection=format!("SELECT analytics_page_row FROM records WHERE {predicate}
+          ORDER BY {time_key} DESC NULLS LAST,id LIMIT ? OFFSET ?");
+      let page=format!("SELECT records.* FROM records SEMI JOIN ({selection}) picked USING(analytics_page_row) WHERE kind=?");
+      a.push(&kind);
+      if with_turn_cost {
+        read(&format!("WITH cost_input AS ({page}), {} SELECT {fields} FROM costed
+            ORDER BY {time_key} DESC NULLS LAST,id",crate::read_model::COST_CTE),&a)?
+      } else {
+        read(&format!("SELECT {fields} FROM ({page}) page ORDER BY {time_key} DESC NULLS LAST,id"),&a)?
       }
     } else if name=="tool-calls" && scope.materialized {
       read(&format!("SELECT {fields} FROM (SELECT * FROM {page_source} WHERE {predicate}
@@ -631,7 +714,8 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     } else {
         None
     };
-    let mut result = json!({"data":rows,"limit":f.limit.unwrap_or(100),"offset":f.offset.unwrap_or(0),"timezone":"UTC","capture_quality":"partial","null_semantics":"null means unavailable, never zero"});
+    let mut result = json!({"limit":f.limit.unwrap_or(100),"offset":f.offset.unwrap_or(0),"timezone":"UTC","capture_quality":"partial","null_semantics":"null means unavailable, never zero"});
+    result["data"] = Value::Array(rows);
     if let Some(next) = next {
         result["next_cursor"] = json!(next);
     }
@@ -698,6 +782,11 @@ fn add_cost_totals(
     let single_id = (rows.len() == 1)
         .then(|| rows[0]["source_id"].as_str())
         .flatten();
+    let turn_filter = if f.status.is_some() {
+        std::borrow::Cow::Owned(filter.replace(STATUS_MATCH, TURN_RUN_STATUS))
+    } else {
+        std::borrow::Cow::Borrowed(filter)
+    };
     let sql = if let Some((table, dimension, kind_filter)) = summary_source {
         let table = if let Some(ref id) = single_id {
             params.insert(0, id);
@@ -705,6 +794,7 @@ fn add_cost_totals(
         } else {
             table.to_string()
         };
+        params.push(&keys);
         format!(
             "WITH h AS (SELECT * FROM {table} WHERE {kind_filter} AND {filter}), selected AS (
                SELECT json_extract_string(k,'$[0]') wanted_instance,json_extract_string(k,'$[1]') identity
@@ -715,11 +805,28 @@ fn add_cost_totals(
              GROUP BY h.instance_id,h.{dimension}",
             cost::bucket_totals_json()
         )
+    } else if s.analytics_ready() && name == "threads" {
+        params.insert(0, &keys);
+        format!(
+            "WITH selected AS (
+                SELECT json_extract_string(k,'$[0]') instance_id,json_extract_string(k,'$[1]') thread_id
+                FROM unnest(json_extract(?,'$[*]')) page(k)
+            ), cost_input AS (
+                SELECT r.* FROM (SELECT * FROM records
+                    WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND {turn_filter}
+                ) r SEMI JOIN selected USING(instance_id,thread_id)
+            ), {}
+            SELECT json_object('key',{key_sql}::VARCHAR,'total',{})::VARCHAR
+            FROM costed GROUP BY instance_id,thread_id",
+            crate::read_model::cost_ctes(s),
+            cost::totals_json()
+        )
     } else {
+        params.push(&keys);
         format!(
             "WITH cost_input AS (
            SELECT *, {key_sql}::VARCHAR AS cost_group FROM records
-           WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND {filter}
+           WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs' AND {turn_filter}
              AND {key_sql}::VARCHAR IN (SELECT unnest(json_extract(?,'$[*]'))::VARCHAR)
          ), {}
          SELECT json_object('key',cost_group,'total',{})::VARCHAR FROM costed GROUP BY cost_group",
@@ -727,7 +834,6 @@ fn add_cost_totals(
             cost::totals_json()
         )
     };
-    params.push(&keys);
     let totals = s.rows(&sql, &params)?;
     let mut by_key: std::collections::HashMap<_, _> = totals
         .into_iter()
@@ -741,11 +847,23 @@ fn add_cost_totals(
             row
         };
         if let Some(target) = target.as_object_mut() {
-            let total = by_key.remove(&key).unwrap_or_else(cost::empty_totals);
-            target.extend(total.as_object().expect("cost totals object").clone());
+            let Value::Object(total) = by_key.remove(&key).unwrap_or_else(cost::empty_totals)
+            else {
+                unreachable!("cost totals object");
+            };
+            target.extend(total);
         }
     }
     Ok(())
+}
+
+fn indexed_cost_scope(input: &str, placeholders: &str) -> String {
+    format!(
+        "WITH cost_input AS ({input}), costed AS (
+           SELECT i.*,c.* EXCLUDE(id,payload_hash) FROM cost_input i LEFT JOIN (
+             SELECT * FROM analytics_costs WHERE id IN ({placeholders}) OFFSET 0
+           ) c USING(id,payload_hash))"
+    )
 }
 
 fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Value> {
@@ -756,8 +874,14 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
     } else {
         ("records", "thread_id=?")
     };
-    let scope = format!("WITH cost_input AS (SELECT * FROM {source} WHERE {predicate} AND {filter}
-        AND kind IN ('model_turn','run','tool') AND capture_source IS DISTINCT FROM 'session_logs'), {}", crate::read_model::cost_ctes(s));
+    let criteria = format!(
+        "{predicate} AND {filter}
+        AND kind IN ('model_turn','run','tool') AND capture_source IS DISTINCT FROM 'session_logs'"
+    );
+    let scope = format!(
+        "WITH cost_input AS (SELECT * FROM {source} WHERE {criteria}), {}",
+        crate::read_model::cost_ctes(s)
+    );
     let summary_sql = if s.analytics_ready()
         && f.since.is_none()
         && f.until.is_none()
@@ -778,8 +902,7 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
     let limit = f.limit.unwrap_or(100);
     let offset = f.offset.unwrap_or(0);
     args.extend([&limit as &dyn duckdb::ToSql, &offset]);
-    let rows = s.rows(&format!("{scope}
-      SELECT json_object(
+    let projection = format!("SELECT json_object(
         'kind',kind,'id',source_id,'instance_id',instance_id,'run_id',nullif(run_id,''),
         'occurred_at',occurred_at,'status',status,'model',coalesce(nullif(resolved_model,''),model),
         'provider_turn_id',CASE WHEN kind='model_turn' THEN source_id ELSE json_extract_string(preview_doc,'$.provider_turn_id') END,
@@ -787,8 +910,35 @@ fn thread_cost(s: &Store, f: &Filter, filter: &str, args: &[&dyn duckdb::ToSql])
         'tool_name',tool_name,'attempts',json_extract(preview_doc,'$.attempts'),
         'cost_usd',CASE WHEN kind='model_turn' THEN units_total * 0.0000000001::DECIMAL(11,10) END,
         'turn_cost',{}
-      )::VARCHAR FROM costed ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?",
-        cost::turn_json()), &args)?;
+      )::VARCHAR FROM costed", cost::turn_json());
+    let rows = if s.analytics_ready() {
+        let sql = format!(
+            "SELECT id FROM {source} WHERE {criteria}
+            ORDER BY at_us DESC NULLS LAST,id LIMIT ? OFFSET ?"
+        );
+        let ids: Vec<String> = s
+            .conn
+            .prepare(&sql)?
+            .query_map(args.as_slice(), |row| row.get(0))?
+            .collect::<duckdb::Result<_>>()?;
+        if ids.is_empty() {
+            Vec::new()
+        } else {
+            let placeholders = std::iter::repeat_n("?", ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let input = format!("SELECT * FROM records WHERE id IN ({placeholders})");
+            let scope = indexed_cost_scope(&input, &placeholders);
+            let mut selected: Vec<&dyn duckdb::ToSql> = ids.iter().map(|id| id as _).collect();
+            selected.extend_from_within(..);
+            s.rows(
+                &format!("{scope} {projection} ORDER BY at_us DESC NULLS LAST,id"),
+                &selected,
+            )?
+        }
+    } else {
+        s.rows(&format!("{scope} {projection} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?"), &args)?
+    };
     Ok(
         json!({"data":rows,"summary":summary.into_iter().next(),"limit":limit,"offset":offset,
         "currency":"USD","capture_quality":"partial","tool_cost_status":"unavailable",
@@ -807,17 +957,19 @@ fn efficiency(s: &Store, filter: &str, args: &[&dyn duckdb::ToSql]) -> Result<Ve
       CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.reattempts') AS BIGINT) END reattempts,
       CASE WHEN kind='run' THEN try_cast(json_extract_string(preview_doc,'$.attempts.steering_restarts') AS BIGINT) END steering"
     };
-    s.rows(&format!(r#"
+    s.rows(
+        &format!(
+            r#"
 WITH scoped AS MATERIALIZED (
     SELECT instance_id,thread_id,run_id,kind,capture_source,
       {attempts}
     FROM records WHERE kind IN ('run','model_turn','tool') AND {filter}
-), turns AS (
-    SELECT instance_id,run_id,count(*) n FROM scoped
-    WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'
-      AND nullif(run_id,'') IS NOT NULL GROUP BY instance_id,run_id
-), linked_tools AS (
-    SELECT count(*) n FROM scoped t JOIN turns p USING(instance_id,run_id) WHERE t.kind='tool'
+), run_usage AS (
+    SELECT nullif(run_id,'') IS NOT NULL linked, count(*) FILTER(WHERE kind='tool') tools,
+      count(*) FILTER(WHERE kind='model_turn') provider_turns
+    FROM scoped
+    WHERE kind='tool' OR (kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs')
+    GROUP BY instance_id,run_id
 ), thread_attempts AS (
     SELECT instance_id,thread_id,count(*) runs,
       count(*) FILTER(WHERE coverage='complete') covered_runs,
@@ -829,18 +981,22 @@ WITH scoped AS MATERIALIZED (
       sum(reattempts) FILTER(WHERE runs=covered_runs) reattempts,
       sum(steering) FILTER(WHERE runs=covered_runs) steering FROM thread_attempts
 ), totals AS (
-    SELECT count(*) FILTER(WHERE kind='tool') tools,
-      count(*) FILTER(WHERE kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs') provider_turns
-    FROM scoped
+    SELECT coalesce(sum(tools),0) tools,coalesce(sum(provider_turns),0) provider_turns,
+      coalesce(sum(tools) FILTER(WHERE linked AND provider_turns>0),0) linked_tools,
+      coalesce(sum(provider_turns) FILTER(WHERE linked),0) linked_turns
+    FROM run_usage
 )
 SELECT json_object('tools',tools,'provider_turns',provider_turns,
-    'linked_tools',(SELECT n FROM linked_tools),'linked_turns',(SELECT coalesce(sum(n),0) FROM turns),
-    'tools_per_turn',(SELECT n FROM linked_tools)*1.0/nullif((SELECT sum(n) FROM turns),0),
+    'linked_tools',linked_tools,'linked_turns',linked_turns,
+    'tools_per_turn',linked_tools*1.0/nullif(linked_turns,0),
     'runs',runs,'covered_runs',covered_runs,'threads',threads,'covered_threads',covered_threads,
     'reattempts',reattempts,'steering_restarts',steering,
     'retries_per_thread',reattempts*1.0/nullif(covered_threads,0),
     'capture_quality','partial')::VARCHAR FROM totals CROSS JOIN attempt_totals
-"#),args)
+"#
+        ),
+        args,
+    )
 }
 
 // DuckDB's JSON object builder retains large parsed documents for an entire

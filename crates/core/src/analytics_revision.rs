@@ -91,6 +91,7 @@ impl ChangedRecord {
             "activity/hourly" => matches!(self.kind.as_str(), "prompt" | "model_turn"),
             "usage/tool-summary" | "usage/tool-hours" => self.kind == "tool",
             "usage/efficiency" => matches!(self.kind.as_str(), "run" | "model_turn" | "tool"),
+            "data-quality/fields" => matches!(self.kind.as_str(), "tool" | "agent"),
             "cost/coverage" => self.kind == "model_turn",
             _ => true,
         };

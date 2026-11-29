@@ -4,6 +4,7 @@ use super::{TABLES, index, manifest_path, sync_backup_file};
 use crate::{config::Config, storage::Store};
 use anyhow::{Context, Result, ensure};
 use duckdb::{Connection, params};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs,
@@ -16,6 +17,7 @@ use std::{
 pub(crate) struct ArchiveFiles {
     writer: Mutex<()>,
     readers: RwLock<()>,
+    size: Mutex<Option<([u8; 32], u64)>>,
 }
 
 impl ArchiveFiles {
@@ -29,6 +31,34 @@ impl ArchiveFiles {
         self.readers
             .read()
             .map_err(|_| anyhow::anyhow!("Archive reader lock poisoned"))
+    }
+
+    pub(crate) fn registered_bytes(&self, files: &[(String, String)]) -> std::io::Result<u64> {
+        // The manifest only points to immutable files. A change to the
+        // committed paths or checksums requires a fresh size calculation.
+        let mut manifest = Sha256::new();
+        for (path, checksum) in files {
+            for field in [path, checksum] {
+                manifest.update(field.len().to_le_bytes());
+                manifest.update(field);
+            }
+        }
+        let key = manifest.finalize().into();
+        if let Ok(cached) = self.size.try_lock()
+            && let Some((previous, bytes)) = *cached
+            && previous == key
+        {
+            return Ok(bytes);
+        }
+
+        let bytes = files
+            .iter()
+            .map(|(path, _)| fs::metadata(path).map(|file| file.len()))
+            .sum::<std::io::Result<_>>()?;
+        if let Ok(mut cached) = self.size.try_lock() {
+            *cached = Some((key, bytes));
+        }
+        Ok(bytes)
     }
 }
 
