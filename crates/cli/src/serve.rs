@@ -1,0 +1,338 @@
+//! HTTP service, background jobs and readiness.
+use crate::{
+    assets, budget_api, collector, host_load, hosts, peers, power_history, queries, quota_notify,
+    quota_sampler, update,
+};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
+use t3ui_core::{
+    analytics::{self, Filter},
+    config::Config,
+    storage::Store,
+};
+
+type Shared = Arc<queries::Queries>;
+pub(crate) async fn serve(c: Config, s: Store, config_path: std::path::PathBuf) -> Result<()> {
+    serve_with_quota_refresh(c, s, config_path, refresh_quota).await
+}
+
+pub(crate) async fn serve_with_quota_refresh<F>(
+    c: Config,
+    s: Store,
+    config_path: std::path::PathBuf,
+    refresh: F,
+) -> Result<()>
+where
+    F: Fn(&Config, &Store) -> Result<Value> + Send + Sync + 'static,
+{
+    use axum::{Router, routing::get};
+    let addr = format!("{}:{}", c.server.host, c.server.port);
+    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    // The collector's state lives in one typed value; see collector.rs for its states and transitions.
+    let status = Arc::new(Mutex::new(collector::CollectorStatus::initial(
+        c.source.collect_on_serve,
+    )));
+    let ready_status = status.clone();
+    let collector_poll_seconds = c.source.poll_seconds;
+    let storage_identity = c.storage_identity()?;
+    let budget_quota = t3ui_core::budget::QuotaCache::default();
+    let quota_for_budget = budget_quota.clone();
+    let (quota_status, _quota_task) =
+        quota_sampler::spawn(c.clone(), s.try_clone()?, move |config, store| {
+            let report = refresh(config, store)?;
+            quota_for_budget.refresh(store)?;
+            Ok(report)
+        });
+    // Other computers: pulls from added peers, and the listener a hub reads this computer from.
+    let peer_status = peers::spawn_pulls(&c, s.try_clone()?);
+    let sync_health = {
+        let peer_status = peer_status.clone();
+        let sharing = c.sync.share.then(|| c.sync.listen.clone());
+        move || json!({"sharing": sharing, "peers": &*peer_status.lock().unwrap()})
+    };
+    if c.sync.share {
+        let share_config = c.clone();
+        let share_store = s.try_clone()?;
+        tokio::spawn(async move {
+            if let Err(error) = peers::share(&share_config, share_store).await {
+                tracing::error!(target: "runtrace", operation = "sync_share", error = %error);
+            }
+        });
+    }
+    if c.source.collect_on_serve {
+        // A spare connection, so a crashed import round can be retried with a fresh writer instead of ending collection.
+        let spare = s.try_clone()?;
+        let writer = s.try_clone()?;
+        let collect_config = c.clone();
+        tokio::spawn(async move {
+            use collector::Event;
+            let mut writer = writer;
+            let mut delay = collect_config.source.poll_seconds;
+            let poll = collect_config.source.poll_seconds;
+            let backoff = |d: u64| (d * 2).min(3600);
+            loop {
+                let config = collect_config.clone();
+                let started = std::time::Instant::now();
+                let result = tokio::task::spawn_blocking(move || {
+                    let report = collector::run_round(&config, &writer, |sample_cpu| {
+                        host_load::busy(&config.source.background, sample_cpu)
+                    });
+                    (writer, report)
+                })
+                .await;
+                let event = match result {
+                    Ok((returned, report)) => {
+                        writer = returned;
+                        match report {
+                            Ok(collector::Round::Finished(report)) => {
+                                delay = poll;
+                                Event::Synced {
+                                    report,
+                                    duration_ms: started.elapsed().as_millis(),
+                                    at: t3ui_core::storage::now(),
+                                }
+                            }
+                            Ok(collector::Round::Deferred(reason)) => {
+                                delay = poll;
+                                Event::Deferred {
+                                    reason,
+                                    retry_seconds: delay,
+                                }
+                            }
+                            // The wait is lengthened first, so the reported retry time is the one that follows.
+                            Err(_) => {
+                                delay = backoff(delay);
+                                Event::SyncFailed {
+                                    retry_seconds: delay,
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(target: "runtrace", operation = "collect", error = %error, "The import task crashed; retrying with a fresh connection");
+                        match spare.try_clone() {
+                            Ok(fresh) => {
+                                writer = fresh;
+                                delay = backoff(delay);
+                                Event::TaskCrashed {
+                                    retry_seconds: delay,
+                                }
+                            }
+                            Err(_) => {
+                                let mut st = status.lock().unwrap();
+                                *st = st.after(Event::CannotContinue);
+                                break;
+                            }
+                        }
+                    }
+                };
+                {
+                    let mut st = status.lock().unwrap();
+                    *st = st.after(event);
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+            }
+        });
+    }
+    // Whether a newer release exists, checked shortly after starting and then once a day. Nothing installs on its own.
+    // The update side's state lives in one typed value; see update::UpdateStatus for its states and transitions.
+    let update_status = Arc::new(Mutex::new(update::UpdateStatus::new(c.update.check)));
+    if c.update.check {
+        let status = update_status.clone();
+        let cfg = c.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            loop {
+                let cfg2 = cfg.clone();
+                let result = tokio::task::spawn_blocking(move || update::check(&cfg2)).await;
+                // A failed check (offline, or GitHub unreachable) is tried again within the hour, not the next day.
+                let result = result.unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
+                let ok = result.is_ok();
+                status
+                    .lock()
+                    .unwrap()
+                    .checked(result, t3ui_core::storage::now());
+                let wait = if ok { 24 * 3600 } else { 3600 };
+                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+            }
+        });
+    }
+    let read_status = update_status.clone();
+    let report_config = c.clone();
+    let apply_config = c.clone();
+    let apply_path = config_path.clone();
+    let port = c.server.port;
+    let budgets = budget_api::routes(s.try_clone()?, &c, budget_quota)?;
+    let app = Router::new()
+        .route(
+            "/api/v1/update",
+            get(move || {
+                let status = read_status.clone();
+                let cfg = report_config.clone();
+                async move {
+                    let mut report = status.lock().unwrap().report();
+                    report["installation"] = update::installation_report(&cfg);
+                    axum::Json(report)
+                }
+            }),
+        )
+        .route(
+            "/api/v1/update/apply",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let cfg = apply_config.clone();
+                let path = apply_path.clone();
+                let status = update_status.clone();
+                async move {
+                    use axum::http::StatusCode;
+                    // Only this computer's own dashboard may ask. A web page elsewhere cannot set this header without the
+                    // service agreeing to it first, and it never does, so a click on another site cannot start an update.
+                    let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+                    let local = |h: &str| [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")].iter().any(|x| h == x);
+                    let origin_ok = header("origin").is_empty() || header("origin").strip_prefix("http://").is_some_and(local);
+                    if header("x-runtrace-action") != "update" || !local(header("host")) || !origin_ok {
+                        return (StatusCode::FORBIDDEN, axum::Json(json!({"error":{"code":"forbidden","message":"Updates can only be started from this computer's dashboard"}})));
+                    }
+                    // Held across the check and the start, so two requests cannot both start an updater.
+                    let mut st = status.lock().unwrap();
+                    match st.may_apply() {
+                        Err(update::ApplyRefused::AlreadyRunning) => return (StatusCode::CONFLICT, axum::Json(json!({"error":{"code":"update_running","message":"An update is already running"}}))),
+                        Err(update::ApplyRefused::NothingNewer) => return (StatusCode::CONFLICT, axum::Json(json!({"error":{"code":"no_update","message":"No newer version is known"}}))),
+                        Ok(()) => {}
+                    }
+                    match update::spawn_apply(&cfg, &path) {
+                        Ok((child, log)) => {
+                            st.applying(child, log);
+                            (StatusCode::ACCEPTED, axum::Json(json!({"started":true})))
+                        }
+                        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":{"code":"update_failed","message":e.to_string()}}))),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/health/live",
+            get(|| async { axum::Json(json!({"status":"live"})) }),
+        )
+        .route(
+            "/health/ready",
+            get(move || {
+                let status = ready_status.clone();
+                let identity = storage_identity.clone();
+                let quota_status = quota_status.clone();
+                let sync = sync_health();
+                async move {
+                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"sync":sync});
+                    #[cfg(feature = "update-test-fixtures")]
+                    let (http, body) = update::test_faults::readiness(body).await;
+                    #[cfg(not(feature = "update-test-fixtures"))]
+                    let http = axum::http::StatusCode::OK;
+                    (http, axum::Json(body))
+                }
+            }),
+        )
+        .route("/api/v1/{*path}", get(api))
+        .with_state(Arc::new(queries::Queries::new(s)?))
+        .merge(budgets)
+        ;
+    // The dashboard built into the program; a build without one serves the folder in the settings instead.
+    let app = if assets::embedded() {
+        app.fallback(assets::serve)
+    } else {
+        app.fallback_service(
+            tower_http::services::ServeDir::new(&c.dashboard.assets_path)
+                .precompressed_br()
+                .precompressed_gzip()
+                .not_found_service(tower_http::services::ServeFile::new(
+                    std::path::Path::new(&c.dashboard.assets_path).join("index.html"),
+                )),
+        )
+    };
+    // API answers are compressed on the way out (the dashboard files already are, at build time, and pass through).
+    // A fast level: most answers are small, and on loopback the time to compress matters more than the last few bytes.
+    let app = app.layer(
+        tower_http::compression::CompressionLayer::new()
+            .quality(tower_http::CompressionLevel::Precise(4)),
+    );
+    let host_policy = Arc::new(hosts::HostPolicy::new(&c.server)?);
+    let app = app.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let policy = host_policy.clone();
+            async move {
+                use axum::response::IntoResponse;
+                if let Err(code) = policy.check(request.headers()) {
+                    return (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(json!({"error":{"code":code}})),
+                    )
+                        .into_response();
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    println!("Runtrace {} http://{addr}", update::VERSION);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            #[cfg(unix)]
+            {
+                let mut term =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                        .expect("signal handler");
+                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn refresh_quota(c: &Config, s: &Store) -> Result<Value> {
+    power_history::refresh(s)?;
+    let caches = t3ui_core::quota_sources::t3_caches(&c.source.sqlite_path);
+    if c.quota.checks
+        && let Err(error) = t3ui_core::quota_checks::run_due(s, caches.as_deref())
+    {
+        tracing::warn!(target: "runtrace", operation="quota_checks",error=%error);
+    }
+    let mut report = t3ui_core::quota_sources::collect(s, caches.as_deref())?;
+    report["notifications"] = quota_notify::run(c, s)?;
+    Ok(report)
+}
+async fn api(
+    axum::extract::State(s): axum::extract::State<Shared>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+    query: Result<axum::extract::Query<Filter>, axum::extract::rejection::QueryRejection>,
+) -> axum::response::Response {
+    use axum::{
+        http::{StatusCode, header},
+        response::IntoResponse,
+    };
+    let answer = |(status, body): (u16, Value)| {
+        (
+            StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            axum::Json(body),
+        )
+            .into_response()
+    };
+    let f = match query {
+        Ok(axum::extract::Query(f)) => f,
+        Err(_) => {
+            return answer(analytics::invalid_filters(
+                "Unknown filter or invalid parameter value",
+            ));
+        }
+    };
+    let (name, f) = match analytics::api_request(&path, f) {
+        Ok(request) => request,
+        Err(refused) => return answer(refused),
+    };
+    match s.get(name, f).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
+        Err(error) if error.is::<tokio::task::JoinError>() => {
+            answer((500, json!({"error":{"code":"query_task_failed"}})))
+        }
+        Err(error) => answer(analytics::api_error(&error)),
+    }
+}

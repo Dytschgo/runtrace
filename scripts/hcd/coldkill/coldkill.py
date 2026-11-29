@@ -109,7 +109,7 @@ def child_env(case):
         if not key.upper().startswith(("RUNTRACE_", "T3UI_"))
     }
     env.update(
-        RUNTRACE_NOW=NOW,
+        RUNTRACE_TEST_FIXTURES="1", RUNTRACE_NOW=NOW,
         RUNTRACE_HOME=str(case / "home"),
         TEMP=str(case / "tmp"),
         TMP=str(case / "tmp"),

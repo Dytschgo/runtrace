@@ -61,7 +61,7 @@ pub fn valid_peer_name(name: &str) -> bool {
 pub struct Quota {
     #[serde(default = "default_true")]
     pub checks: bool,
-    /// Native Windows quota warnings, once per window at 20% and 5% remaining.
+    /// Native Windows warnings when the forecast supports a limit crossing before reset.
     #[serde(default = "default_true")]
     pub notifications: bool,
 }
@@ -203,6 +203,11 @@ pub fn env(name: &str) -> Option<String> {
         .or_else(|_| std::env::var(format!("T3UI_{name}")))
         .ok()
         .filter(|v| !v.is_empty())
+}
+
+/// Fixture overrides require a separate opt-in as well as the override itself.
+pub fn fixture_env(name: &str) -> Option<String> {
+    env(name).filter(|_| std::env::var("RUNTRACE_TEST_FIXTURES").as_deref() == Ok("1"))
 }
 
 /// This person's Runtrace folder: RUNTRACE_HOME, else the system's per-user app data folder.

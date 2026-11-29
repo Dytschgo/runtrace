@@ -88,20 +88,12 @@ Both quota endpoints and their MCP tools expose a `forecast` object on each nume
 
 The model combines damped growth over the past hour with a weighted median from comparable completed windows of the same provider, kind and duration. It uses at most 32 completed windows from the previous 28 days. Near a limit, sustained growth can raise the projection and support a warning. Each projection starts at the observed peak, stops at reset, and is capped at 100% used. Capture gaps and abrupt workload changes can reduce accuracy. The [quota replay](../scripts/hcd/quota/README.md) measures forecasts and alert dispatch against frozen exports.
 
-## Projection check — 2026-11-17
+## Replay limits
 
-`node scripts/backtest-quota.mjs http://127.0.0.1:4310` in `dashboard/` runs the same `quotaPace` function used by the page on read-only historical API readings. It selects the latest eligible ended window and the latest eligible window with nonzero recent pace, without filtering by forecast error. The first half of observed history supplies training; later readings are held out.
+In the scored frozen export, the three-hour forecast had 18.62 percentage points of window-mean absolute error. Native-warning replay warned at least five minutes before the limit in 8 of 12 limit windows, with no false alarms. A separate, slightly newer export measured 19.09 percentage points, 9 of 13 and one false alarm.
 
-Two real five-hour windows were checked. For the November 17 15:00 UTC reset, 11 training readings predicted 87% remaining at a later reading 99.927 minutes away; the observed figure was 84% (3-point error). For the November 16 17:10 UTC reset, eight training readings predicted 38.076% remaining 106.539 minutes away; the observed figure was 54% (15.924-point error). Both windows are partial. These are comparisons with real later readings, not claims about unobserved use at reset. The second result shows why the pace stays labelled a projection: changed work rates can create material error. More windows are needed to assess general accuracy.
+Workload bursts are hard to predict from current readings. Some historical readings are too far apart to observe a crossing with enough warning time, and the tuning split contained only two limit windows. The worker can run every minute today, subject to pass duration. These results describe the exports tested. [Round log](hill-climb-delusional-log.md) · [Replay commands](../scripts/hcd/quota/README.md)
 
-Quota sources do not attribute account windows to individual machines or run statuses. Selecting either global dashboard filter keeps all quota readings, charts and alert state visible, labelled **Installation-wide quota**. Scoped quota API envelopes also state this scope and its reason.
+Quota sources describe accounts. Machine and run-status filters keep quota visible with the installation-wide label.
 
-
-## Current installed-build recheck — 18 November 2026
-
-The installed candidate's neutral notification check again acknowledges two Windows displays at 20% and 5%, config-off and separate-process deduplication. The static executable is copied into a private test directory with a matching DuckDB DLL used only by Python to seed the fixture; the installed service does not require the DLL. Live validation accounts for six harnesses (five numeric, one unavailable), 44 explained partial windows and 487 bounded gaps. There are no recorded asleep causes in this live sample, so it supplies no actual sleep/resume credit. Current real-window holdouts have 4 and 15.924 percentage-point errors; selection is not filtered by accuracy.
-
-Before the Round 30 installation, quota refresh followed the complete import pass. A long initial import can therefore delay readings and warnings beyond the configured poll interval. Round 28 measures all six harness snapshots at 1,627.9 seconds old while HTTP is healthy and import is active. Round 30 fixes this measured scheduling gap with independent sampling; the observation remains as historical failure evidence.
-
-
-The Round 30 installed build separates serve-time quota refresh from import. The serial worker uses a fresh connection per attempt and a delay of 1–60 seconds after each completed pass; source config validation keeps the normal poll interval at least five seconds. External provider checks and local log scanning still contribute to pass duration. Capture pause continues quota sampling, while `collect_on_serve = false` disables the worker. `health/ready.quota_sampler.last_successful_refresh_at` means the pass completed; inspect each provider's `checked_at`, readings and unavailable reasons for its actual coverage. Round 30 qualifies and installs this worker. Its first live pass completes during an active import, and later live passes advance at the configured cadence.
+`health/ready.quota_sampler.last_successful_refresh_at` means the sampling pass completed. For individual coverage, inspect each provider's `checked_at`, readings and unavailable reason. Capture pause leaves the sampler running. Setting `source.collect_on_serve = false` disables it.

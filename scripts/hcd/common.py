@@ -15,6 +15,7 @@ MEMORY_MB = 2048  # config/default.toml
 ZSTD_LEVEL = 8
 REPOSITORY = Path(__file__).resolve().parents[2]
 SOURCE = Path("profile/.t3/userdata/statev2.sqlite")
+RUN_PORTS = (*range(4410, 4420), *range(4480, 4490))
 
 
 def scratch():
@@ -68,8 +69,8 @@ def read_json(path):
 
 
 def config(directory, port, collect):
-    if not 4410 <= port <= 4419:
-        raise ValueError("Use a dedicated harness port in 4410-4419")
+    if port not in RUN_PORTS:
+        raise ValueError("Use a dedicated harness port in 4410-4419 or 4480-4489")
     # TOML basic strings accept JSON's escaping for these paths.
     def setting(name):
         return json.dumps((directory / name).as_posix(), ensure_ascii=False)
@@ -112,8 +113,9 @@ def isolated_env(directory):
            if not key.upper().startswith(("RUNTRACE_", "T3UI_"))}
     profile = directory / "profile"
     profile.mkdir(exist_ok=True)
-    # quota_sources reads agent log directories relative to USERPROFILE on Windows.
-    return dict(env, RUNTRACE_HOME=str(profile), USERPROFILE=str(profile), HOME=str(profile))
+    # Quota and request billing read separate agent-log roots on Windows.
+    return dict(env, RUNTRACE_HOME=str(profile), USERPROFILE=str(profile), HOME=str(profile),
+                RUNTRACE_TEST_FIXTURES="1", RUNTRACE_REQUEST_USAGE_ROOT=str(profile))
 
 
 def sql_string(value):

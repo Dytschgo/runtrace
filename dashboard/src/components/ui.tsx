@@ -186,13 +186,6 @@ export function Async<T>({ query, children, skeleton, isEmpty, empty, compact }:
   );
 }
 
-/** One figure: "…" while loading, "Not loaded" when its read failed, the value once ready. Never a 0 that was not measured. */
-export function StatValue<T>({ load, children }: { load: Load<T>; children: (data: T) => ReactNode }) {
-  if (load.state === 'loading') return <span role="status" aria-label="Loading">…</span>;
-  if (load.state === 'failed') return <NotLoaded />;
-  return <>{children(load.data)}</>;
-}
-
 export function NoRecords({ compact }: { compact?: boolean }) {
   return (
     <EmptyState title="No records match" compact={compact}>

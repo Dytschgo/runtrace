@@ -1,6 +1,16 @@
 # Performance and lossless compression
 
-Latest qualification, 18 November: the bounded segment-heap attempt peaks at 328.339 MB working set / 320.709 MB private commit, but completes only 27/36 projects before native database-budget failures. Its concurrent NT-heap control peaks at 406.147 MB and completes 29/36. Neither qualifies a complete import or reaches the mixed-request stage. The prior 112 MB / one-worker candidate was stopped at 401.560 MB. Earlier sections retain historical budgets/results. No first full import has yet qualified under 400 MB. See [the current report](hill-climb-20261118.md), Round 17, for exact scope and executable distinctions.
+## Current climb branch
+
+Round 2 completed the full frozen-history import in 237.5, 356.9 and 258.5 seconds. Each run imported roughly half a million records at the 112 MB DuckDB budget. Peak working set was 663–666 MiB. The earlier 400 MB whole-process goal remains open. The separate first scan for per-request cost evidence took 3,317 seconds (about 55 minutes).
+
+With a synthetic ten-million-event store, including 7.5 million cold events, and concurrent collection, the three runs had a median HTTP p99 of 448.6 ms and MCP p99 of 242.8 ms, with zero request failures. The read model builds from the logical hot and cold store once after an upgrade. Ordinary restarts reuse the current layout and price catalog version.
+
+On a copy of that fixture, a supervised start upgraded layout 6 to 8 and reached readiness in 47.5 seconds. A second start of the same store took 3.5 seconds. A separate foreground run took 41.5 seconds for the upgrade and 0.5 seconds for the restart. These were individual runs on the cleanup build.
+
+Registered cold segments use Zstd and remain immutable. The writer records file ownership before staging, verifies bytes before publishing, and reclaims interrupted attempts and whole superseded segments once safe. Unknown files and files protected by legacy or unfinished update backups remain. The forced-kill qualification and benchmark conditions are in the [round log](hill-climb-delusional-log.md).
+
+The sections below record earlier experiments and the limits of those measurements.
 
 ## Workload and measurement
 
@@ -66,11 +76,11 @@ Thirteen combinations were tested on all 5,950 normalized records. Every column 
 
 The selected default is Zstd level 8 with 2,048-row groups: about 89.2% smaller than the uncompressed Parquet candidate and faster retrieval on this workload. Level 15 is the smallest tested candidate, with roughly sixteen times the write CPU/time of level 8 at this group size; its small retrieval difference is within measurement noise. `storage.zstd_level` remains configurable.
 
-Larger row groups do not establish their own advantage on a dataset smaller than one group. These are warm local release measurements with five retrieval samples, not one-year/million-row guarantees. Repeat with `t3ui storage benchmark` on a stopped service and representative current data before changing the policy.
+Larger row groups do not establish their own advantage on a dataset smaller than one group. These measurements used five warm local retrieval samples per candidate. The old storage benchmark command was specific to that experiment.
 
-Native DuckDB remains the hot query format. Complete Parquet snapshots contain records, events and recovery metadata; no content is truncated, downsampled or rounded, and no hot rows are deleted. This avoids introducing archive-union latency or data-loss risk while the cold query/eviction pipeline remains unfinished.
+Native DuckDB remains the hot query format. Complete Parquet snapshots contain records, events and recovery metadata. Snapshot creation leaves hot rows in place. Registered cold eviction is a separate operation.
 
-## Current limits
+## Earlier first-import limits (November 17)
 
 Qualification on 17 November 2026 uses a fresh scratch database, a frozen read-only SQLite snapshot, this checkout's release build, the default 2,048 MB DuckDB budget, and Windows `GetProcessMemoryInfo.PeakWorkingSetSize`. The first full import has already reached **628,064,256 bytes (628.064 MB decimal)**. This is an observed lower bound while the run is active, not its final peak; it already fails the requested 400 MB ceiling. No memory improvement is claimed. `scripts/qualify_storage.py` records the completed measurement and runs 500 seeded mixed requests with four workers during collection. Results must include a complete import and an advancing healthy collector; merely receiving no 503 responses is insufficient.
 
@@ -125,7 +135,7 @@ After that fix, the identical seeded workload passed **500 HTTP 200 / zero 503**
 
 The 96 MB / one-worker full import subsequently failed after **3,111.063 seconds**, at a measured peak of **371,736,576 bytes (371.737 MB decimal)**. The exit code was 1. DuckDB invalidated the database after rollback could not pin another 256 KiB at **91.4/91.5 MiB** of its engine budget. This stayed under 400 MB but did not finish, so it does not satisfy the gate. Raw logs and result metadata are in the local temporary `runtrace-storage-trlowlna` directory. An obsolete 15,645,663,232-byte raw source copy from a stopped earlier experiment was removed after checking process ownership and the retained frozen input; this reclaimed disk space without touching the source or live installation. The memory error is not attributed to disk pressure.
 
-Cold expiry/purges hide content logically. Immutable bytes remain in older files and backups, and crash-orphan files are not automatically removed. Disk usage must not be presented as only the newest logical rows. The storage API reports registered segment bytes/counts and the last maintenance state separately from database bytes.
+Cold expiry and purges hide content logically. Obsolete bytes may remain in partially superseded segments and backups. The storage API reports registered segment bytes and counts and the last maintenance state separately from the database size.
 
 
 The 18 November native uncompressed controls did not qualify a fix. On the same immutable full source, the 256 MB / one-worker run was stopped at 400,842,752 bytes after 169.203 s; the 192 MB / one-worker run was stopped at 411,435,008 bytes after 333.375 s. Both used the driver's 400,000,000-byte abort threshold and saved final OS counters. Neither completed; elapsed times cannot be compared as import throughput. Native compression defaults were restored. Full-import acceptance remains open.

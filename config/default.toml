@@ -1,38 +1,95 @@
 [server]
+# The dashboard binds only to loopback. Configure [sync] for the separate sharing listener.
 host = "127.0.0.1"
 port = 4310
 # Exact additional Host headers for a trusted local proxy, including its public port.
 # Example: ["dashboard.example.test:12443"]. Empty keeps HTTP admission localhost-only.
 allowed_hosts = []
+
 [dashboard]
+# Accepted for older settings files. The dashboard stores the display time zone in the browser.
 timezone = "Europe/Zurich"
+# Disk fallback for builds without embedded assets.
 assets_path = "dashboard/dist"
+
 [storage]
 duckdb_path = "./data/t3-usage.duckdb"
 archive_path = "./data/archive"
+# Age at which records become eligible for registered Parquet storage.
 hot_retention_days = 30
+# Age at which captured text expires while metadata is retained.
 content_retention_days = 90
+# Compression level used for Parquet writes.
 zstd_level = 8
+# DuckDB engine budget in MiB. This is separate from total process memory.
 memory_limit_mb = 2048
+# Optional current purge ledger for an offline restore. Defaults beside the configured database.
+# purge_ledger_path = "./data/purges.jsonl"
+
 [capture]
+# full_encrypted, redacted_only, metadata_only, or disabled
 default_policy = "redacted_only"
+# Accepted for compatibility. The collector reads projections and does not capture stream chunks.
 store_stream_chunks = false
+
 [source]
+# Identity used to scope records. Keep it stable for an existing database.
 instance_id = "local"
 display_name = "Local T3"
 # Empty resolves to the current user's .t3/userdata/statev2.sqlite
 sqlite_path = ""
+# Optional Just Run It database for correlating records by T3 thread ID.
+# justrunit_sqlite_path = "path/to/justrunit.sqlite"
+# Scheduled collection interval, in seconds (minimum 5).
 poll_seconds = 60
 collect_on_serve = true
+
+# Windows admission checks for scheduled thread collection.
+# [source.background]
+# enabled = true
+# idle_seconds = 60
+# max_cpu_percent = 35
+# Optional floor in MiB. Defaults to 15% of installed RAM, with a 2 GiB minimum.
+# min_available_memory_mb = 2048
+
 [quota]
-# Native Windows warnings at 20% and 5% left, once per window across restarts.
+# Native Windows warnings for a supported projected limit crossing, once per window.
 notifications = true
-# Ask harnesses T3 does not check (Antigravity, Muse) for their limits, every 5 minutes, with their own programs.
+# Ask Antigravity and Muse for limits when T3 has no window for them, every 5 minutes.
 checks = true
-normal_interval_seconds = 600
-near_reset_interval_seconds = 120
-near_reset_window_minutes = 30
-waste_threshold_percentage = 10
-[mcp]
-enabled = true
-redacted_content_only = true
+
+# [update]
+# check = true
+# GitHub owner/repository and its API base.
+# repo = "Dytschgo/runtrace"
+# api_base = "https://api.github.com"
+# The deadline to become ready and the period for which the same process must stay ready.
+# health_startup_seconds = 60
+# health_grace_seconds = 30
+
+# Startup policy. A policy saved through the dashboard overrides these defaults.
+# [budget]
+# estimate_margin_pct = 30.0
+# forecast_safety_pct = 50.0
+# max_quota_age_seconds = 180
+# max_spend_age_seconds = 900
+# reservation_seconds = 300
+# Optional limits. Omit provider to share a token or USD limit across providers.
+# [[budget.limits]]
+# period = "day" # day, thread, session, or quota_window
+# resource = "tokens" # tokens, usd, or quota_pct
+# limit = 100000.0
+# provider = "codex" # Optional for token and USD limits.
+#
+# For period = "quota_window" and resource = "quota_pct", set provider and
+# window (for example, "five_hour").
+
+# [sync]
+# share = false
+# listen = "0.0.0.0:4311"
+# token = "" # `runtrace sync share` generates the bearer token.
+# Optional hub peers. Use `runtrace sync add` to save one.
+# [[sync.peers]]
+# name = "laptop"
+# url = "http://laptop:4311"
+# token = "token-from-the-peer"

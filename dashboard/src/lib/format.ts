@@ -172,7 +172,3 @@ export function snippet(text: string, needle: string, radius = 90): { before: st
     after: text.slice(end, end + radius) + (end + radius < text.length ? '…' : ''),
   };
 }
-
-export function shortId(id: string) {
-  return id.length <= 14 ? id : `${id.slice(0, 8)}…${id.slice(-4)}`;
-}

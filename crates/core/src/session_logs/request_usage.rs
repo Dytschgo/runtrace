@@ -674,7 +674,7 @@ fn scan(
     if changed_turns.is_empty() {
         tx.commit()?;
     } else {
-        s.commit_pricing(tx)?;
+        s.commit_read_model(tx)?;
     }
     Ok(parsed)
 }

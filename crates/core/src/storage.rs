@@ -23,9 +23,9 @@ pub struct Store {
     analytics_ready: std::cell::Cell<bool>,
     record_batch: std::cell::RefCell<Option<Vec<String>>>,
 }
-/// The instant RUNTRACE_NOW (or T3UI_NOW) pins the service's clock to, for repeatable tests. Unset, the system clock is used.
+/// An optional fixed clock for explicitly enabled test fixtures.
 pub fn pinned_now() -> Option<chrono::DateTime<chrono::Utc>> {
-    crate::config::env("NOW")
+    crate::config::fixture_env("NOW")
         .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok())
         .map(|d| d.with_timezone(&chrono::Utc))
 }
@@ -213,7 +213,6 @@ impl Store {
             |r| r.get(0),
         )?;
         if analytic_version == 0 {
-            conn.execute_batch(include_str!("../../../migrations/003_analytic_columns.sql"))?;
             hydrate_facts(conn)?;
             mark_migration(conn, 3)?;
         }
@@ -224,7 +223,7 @@ impl Store {
         conn.execute_batch(include_str!(
             "../../../migrations/013_spend_reservations.sql"
         ))?;
-        for version in [4, 5, 6, 7, 8, 9, 10] {
+        for version in [4, 5, 6, 7, 8, 9] {
             mark_migration(conn, version)?;
         }
         if !frozen_load && store.frozen_indexes_deferred() {
@@ -273,9 +272,6 @@ impl Store {
     pub(crate) fn commit_analytics(&self) -> duckdb::Result<()> {
         self.revision
             .commit(None, || self.conn.execute_batch("COMMIT"))
-    }
-    pub(crate) fn commit_pricing(&self, tx: duckdb::Transaction<'_>) -> duckdb::Result<()> {
-        self.commit_read_model(tx)
     }
     pub(crate) fn commit_read_model(&self, tx: duckdb::Transaction<'_>) -> duckdb::Result<()> {
         self.revision.commit(None, || tx.commit())

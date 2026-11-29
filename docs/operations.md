@@ -11,9 +11,15 @@ runtrace stop
 runtrace update         # back up the database, install the latest release, start again
 ```
 
-`runtrace start` runs one-time database updates (for example filling new analytic columns, about 20 to 40 s on a large history) before the service starts, so they never race the readiness wait. It records the process id beside the data folder and confirms readiness with the process id the service reports. `runtrace stop` stops only a process that answers as this install, by its database identity.
+## Startup and import
 
-Updates: the service asks GitHub for the latest release about 20 s after starting and then daily (`[update] check`, or `RUNTRACE_NO_UPDATE_CHECK=1`). The dashboard offers a newer release; starting it sends a POST that only this computer's dashboard can make (loopback host, same-origin, and a custom header a foreign page cannot send). The update runs in its own process: it downloads the platform's file, checks it against the release's SHA256SUMS, stops the service, copies the database and its write-ahead log into `backups/before-update-*` (keeping only the newest such copy), swaps the program and starts the new version, which applies its own database updates first.
+`runtrace start` opens and upgrades the database before launching the background service. During the first service startup after an upgrade, the service can build the read model, rollups, redacted search and turn costs before it reports ready. Runtrace publishes the layout and price catalog version when that build commits. The next start reuses the derived tables while performing its ordinary startup and quota-window refresh. For a large store, `runtrace migrate` applies both steps offline before the launcher's 60-second readiness wait. `runtrace stop` verifies the configured database identity before stopping a process.
+
+The default first import pins parallel readers to a read-only WAL snapshot even when T3 is writing. Later collection catches up with changes after the snapshot. The offline `import --all --immutable-source-readers N` override is for a frozen, fully checkpointed SQLite copy with no WAL or concurrent writer. It uses 1–16 immutable readers instead of the live WAL snapshot. Use the default for an active T3 database. The first agent session-log scan for per-request costs is separate. A recorded scan of a large history took about 55 minutes. [Performance and compression](performance-and-compression.md)
+
+## Collection and updates
+
+The service checks GitHub about 20 seconds after starting and then daily when update checks are enabled. The update process downloads and verifies the platform executable, stops the service, and takes an independent backup of the database, any WAL and registered cold segments. It installs the new executable, then checks readiness and version through the configured grace period. If verification fails, it restores the previous executable and uses the backup if the data changed. `runtrace status --json` reports the outcome under `update.last`.
 
 `serve` collects through a dedicated DuckDB connection while readers use a separate connection. Collection backs off on source errors and catches up from retained projections. Every project and every 1,000 changed entities form commit boundaries. Final checkpoints advance after successful scope completion. Existing history may be visible in stages during the first backfill; capture quality remains partial.
 
@@ -32,7 +38,41 @@ max_cpu_percent = 35
 
 Pause uses a small cross-process file next to the database. It does not wait for a database writer lock. The importer checks it between entities and rolls back the current uncommitted batch. Legacy database pause settings migrate to that file on startup. Resume does not change provider execution.
 
-Stop the service before standalone import, purge, retention, archive or compression benchmark commands. MCP can query the running service through HTTP. Automatic Windows logon/service registration is not installed; start.ps1 is the explicit launcher.
+Stop the service before standalone import, purge, retention and archive commands. MCP can query the running service through HTTP. `runtrace autostart on` registers startup on login and `runtrace autostart off` removes it.
+
+## Settings and environment
+
+`--config` selects the settings file explicitly. Otherwise Runtrace checks `RUNTRACE_CONFIG`, then `config/default.toml` in the current directory, then `config.toml` in the per-user Runtrace directory. Restart after editing the file. The [checkout example](../config/default.toml) lists the supported keys.
+
+| Table | Keys and purpose |
+| --- | --- |
+| `server` | `host` and `port` for the loopback API and dashboard. `allowed_hosts` adds exact authorities for a trusted proxy without changing the bind address. |
+| `dashboard` | `assets_path` is the filesystem fallback for a build without embedded assets. `timezone` remains accepted for compatibility. The browser stores the display time zone. |
+| `storage` | `duckdb_path`, `archive_path`, `hot_retention_days`, `content_retention_days`, `zstd_level`, `memory_limit_mb` and optional `purge_ledger_path`. The ledger defaults beside the TOML database path before any environment override. `memory_limit_mb` is a DuckDB engine budget. It defaults to 512 if omitted and is set to 2,048 in generated installation and checkout settings. |
+| `capture` | `default_policy` accepts `redacted_only`, `metadata_only`, `full_encrypted` and `disabled`. `store_stream_chunks` remains accepted for old settings files and has no effect on projection capture. |
+| `source` | `instance_id`, `display_name`, `sqlite_path`, `poll_seconds`, `collect_on_serve` and optional `justrunit_sqlite_path`. An empty `sqlite_path` resolves to the current user's T3 database. |
+| `source.background` | `enabled`, `idle_seconds`, `max_cpu_percent` and optional `min_available_memory_mb` control Windows scheduled collection. |
+| `quota` | `checks` enables external harness checks. `notifications` enables native Windows limit warnings. |
+| `update` | `check`, `repo`, `api_base`, `health_startup_seconds` and `health_grace_seconds`. |
+| `budget` | `estimate_margin_pct`, `forecast_safety_pct`, `max_quota_age_seconds`, `max_spend_age_seconds`, `reservation_seconds` and optional `limits`. Each limit has `period`, `resource`, `limit` and, where applicable, `provider` and `window`. A policy saved through the dashboard takes precedence. [Budget contract](dashboard-contract.md#spend-budgets) |
+| `sync` | `share`, `listen`, `token` and optional `peers`. Each peer has a `name`, `url` and `token`. Use the `runtrace sync` commands to manage them. [Remote machines](remote-machines.md) |
+
+Older files may contain `mcp.enabled`, `mcp.redacted_content_only`, `quota.normal_interval_seconds`, `quota.near_reset_interval_seconds`, `quota.near_reset_window_minutes` or `quota.waste_threshold_percentage`. The current loader ignores these entries.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `RUNTRACE_HOME` | Override the per-user Runtrace directory. |
+| `RUNTRACE_CONFIG` | Override the settings file. |
+| `RUNTRACE_DB`, `RUNTRACE_SOURCE` | Override the analytics database and T3 SQLite paths. Use a complete settings file when moving the archive or purge ledger as well. |
+| `RUNTRACE_NO_UPDATE_CHECK` | Any nonempty value disables scheduled update checks. |
+| `RUST_LOG` | Set the Rust log filter, for example `runtrace=info`. |
+| `RUNTRACE_TEST_FIXTURES`, `RUNTRACE_NOW`, `RUNTRACE_REQUEST_USAGE_ROOT` | Fixture processes set `RUNTRACE_TEST_FIXTURES=1` to enable either override. `RUNTRACE_NOW` takes an RFC 3339 instant. `RUNTRACE_REQUEST_USAGE_ROOT` redirects agent-log discovery for request pricing to a fixture directory. |
+| `RUNTRACE_SUPERVISOR_INTENT`, `RUNTRACE_SUPERVISOR_TRIAL` | Internal handoff from the launcher to its supervisor. |
+| `RUNTRACE_NOTIFY_TITLE`, `RUNTRACE_NOTIFY_BODY` | Internal variables passed to the Windows notification helper. |
+| `RUNTRACE_TEST_UPDATE_VERSION` | Compile-time version override for builds with the non-default `update-test-fixtures` feature. Faults are selected by an executable trailer and require the updater's dedicated scratch path and ports. |
+| `RUNTRACE_TEST_BACKUP_WAL_PATH`, `RUNTRACE_TEST_ARCHIVE_CRASH_STAGE`, `RUNTRACE_TEST_ARCHIVE_CRASH_ROOT` | Compiled test subprocess inputs for backup and archive crash tests. |
+
+The `T3UI_` prefix remains a fallback for the `HOME`, `CONFIG`, `DB`, `SOURCE`, `NO_UPDATE_CHECK`, `NOW` and `REQUEST_USAGE_ROOT` suffixes. Standard system environment and directory discovery also apply. Agent-log discovery uses the user's home and reads `USERPROFILE` or `HOME` for quota files. External quota checks search `PATH`. Peer sharing uses `COMPUTERNAME` or `HOSTNAME` as a suggested name. On Unix, the platform directory resolver uses the home directory and `XDG_DATA_HOME` where applicable. Cargo supplies `CARGO_PKG_VERSION`, `TARGET`, `CARGO_CFG_TARGET_OS`, `CARGO_CFG_TARGET_ENV` and `CARGO_MANIFEST_DIR` during build and `CARGO_BIN_EXE_runtrace` for CLI integration tests. The build script sets `RUNTRACE_TARGET` from `TARGET`. `PROPTEST_CASES` and `SOAK_PROFILE` apply only to the property test and soak runner respectively.
 
 ## Backup, restore and purge
 
@@ -42,7 +82,7 @@ Stop the service before standalone import, purge, retention, archive or compress
 
 For an ordinary file backup, stop the service and copy data/, config/ and the current purge ledger. Do not copy a live DuckDB file independently of its active writer. For source T3 backups use SQLite's backup API; never copy only a live SQLite main file while its WAL is active.
 
-Retention removes expired content from prompt, answer, tool and agent records when explicitly run. Metadata remains. It does not automatically rewrite old backup snapshots. Export remains a bounded redacted page, not a full disaster-recovery backup.
+`runtrace retention run` clears expired text from native prompt, answer, tool and agent records. Scheduled retention also refreshes the derived read model. Query-time retention masks expired text in logical reads, including reads from older cold segments. Metadata remains. Backup snapshots stay as written. Export returns a bounded redacted page.
 
 ## Upgrade and removal
 
@@ -54,17 +94,6 @@ The source checkout data directory is a Windows junction to the installed D: dat
 
 The explicit maintenance configuration at D:/Code/Runtrace/config/maintenance.toml uses a 4,096 MB DuckDB budget for full snapshot verification; the normal service retains 512 MB. Run expensive maintenance offline. Live queries use the normal configuration again after start.ps1.
 
-`runtrace start` applies database updates before starting the service; if they fail, the service is not started and the database is left as it was. Older snapshot restores rebuild missing search cache versions. Retention clears the cache and captured content together.
+Older snapshot restores rebuild missing search data.
 
 Full snapshots stream native row order with insertion-order preservation and verify every column in bounded ranges before publication. Unexpected ordering/schema/value differences fail closed. Replay of the current purge ledger precedes cache hydration. The completed-dataset snapshot and restore are qualified using the existing offline 4 GB maintenance budget; normal serving stays at 512 MB. See hill-climb-20261106.md for measured durations.
-
-
-For the search-cache v2 upgrade, stop and back up the database including any WAL, run the new binary's `init` offline, then start. On the frozen 275k-row checkpoint the one-time rebuild took 220 seconds, beyond the launcher's readiness window. Keep the installation's latest purge ledger with the backup.
-
-For an offline rollback to a v1-cache binary, preserve original records and rebuild the derived cache: stop the service, invalidate cache versions in the analytics database, run the OLD binary's `init`, then restart that binary. With this installation's Python/DuckDB available, the invalidation command is:
-
-```powershell
-python -c "import duckdb; c=duckdb.connect('D:/Code/Runtrace/data/t3-usage.duckdb'); c.execute('UPDATE records SET search_version=0'); c.execute('CHECKPOINT'); c.close()"
-```
-
-Run this only with Runtrace stopped, against its analytics database. Merely switching executables does not restore the old cache representation; original JSON is retained so regeneration preserves newly collected data. Never run the command against the T3 source SQLite database.

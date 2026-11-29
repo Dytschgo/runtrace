@@ -36,6 +36,7 @@ ROUTES = ("overview", "threads?limit=50", "quota/windows", "usage/tools")
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 ENV = {key: value for key, value in os.environ.items() if not key.startswith(("RUNTRACE_", "T3UI_"))}
 ENV["RUNTRACE_NOW"] = NOW
+ENV["RUNTRACE_TEST_FIXTURES"] = "1"
 
 
 class Release(http.server.SimpleHTTPRequestHandler):

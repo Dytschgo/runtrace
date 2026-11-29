@@ -1,6 +1,6 @@
 //! Ownership of immutable files is committed independently of publication.
 //! A manifest transition and its ownership change share one DuckDB transaction.
-use super::{TABLES, index, manifest_path, sync_backup_file};
+use super::{TABLES, index, manifest_path, sync_file};
 use crate::{config::Config, storage::Store};
 use anyhow::{Context, Result, ensure};
 use duckdb::{Connection, params};
@@ -208,12 +208,12 @@ impl Publication {
         match self.kind {
             Kind::Segment => {
                 ensure!(meta.is_file(), "Cold segment staging path is not a file");
-                sync_backup_file(&self.temporary)?;
+                sync_file(&self.temporary)?;
             }
             Kind::Snapshot => {
                 ensure!(meta.is_dir(), "Snapshot staging path is not a directory");
                 for file in snapshot_files(&self.temporary)? {
-                    sync_backup_file(&file)?;
+                    sync_file(&file)?;
                 }
                 sync_directory(&self.temporary)?;
             }

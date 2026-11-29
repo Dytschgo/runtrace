@@ -71,7 +71,7 @@ export default async function globalSetup() {
   ].join('\n'));
 
   // The fixture never asks GitHub for releases.
-  const env: NodeJS.ProcessEnv = { ...process.env, RUNTRACE_CONFIG: config, RUNTRACE_NOW: now, RUNTRACE_NO_UPDATE_CHECK: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, RUNTRACE_CONFIG: config, RUNTRACE_TEST_FIXTURES: '1', RUNTRACE_NOW: now, RUNTRACE_NO_UPDATE_CHECK: '1' };
   // These would point the service at another database, source, clock or settings file.
   for (const k of ['T3UI_DB', 'T3UI_SOURCE', 'T3UI_CONFIG', 'T3UI_NOW', 'RUNTRACE_DB', 'RUNTRACE_SOURCE', 'RUNTRACE_HOME']) delete env[k];
   const dll = duckdbDir(exe);

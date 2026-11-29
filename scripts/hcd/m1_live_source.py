@@ -84,7 +84,7 @@ def main():
     command = setup(case, source, template, args.exe)
     empty_sessions = out / "empty-agent-logs"
     empty_sessions.mkdir()
-    env = dict(os.environ, RUST_LOG="off", RUNTRACE_REQUEST_USAGE_ROOT=str(empty_sessions))
+    env = dict(os.environ, RUST_LOG="off", RUNTRACE_TEST_FIXTURES="1", RUNTRACE_REQUEST_USAGE_ROOT=str(empty_sessions))
     for override in ("RUNTRACE_DB", "RUNTRACE_SOURCE", "T3UI_DB", "T3UI_SOURCE"):
         env.pop(override, None)
     date = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
