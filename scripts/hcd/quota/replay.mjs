@@ -77,6 +77,7 @@ function forecastErrors(window) {
   let closest = 0;
   let targetPoints = 0;
   const errors = [];
+  let abstained = 0;
   for (let now = startAt + STEP; now + HORIZON <= resetAt; now += STEP) {
     const target = now + HORIZON;
     while (closest + 1 < readings.length && readings[closest + 1].at < target) closest++;
@@ -88,10 +89,17 @@ function forecastErrors(window) {
 
     targetPoints++;
     while (lastKnown < readings.length && readings[lastKnown].at <= now) lastKnown++;
-    const predicted = forecast(context, readings.slice(0, lastKnown), now, target);
-    if (predicted !== null) errors.push(Math.abs(predicted - actual.used));
+    const prefix = readings.slice(0, lastKnown);
+    let predicted = forecast(context, prefix, now, target);
+    // An abstention still leaves the user looking at the current reading, so it is scored as "no change":
+    // the latest observed usage (0 before the first reading). Abstaining can never lower the error.
+    if (predicted === null) {
+      abstained++;
+      predicted = prefix.length ? prefix.reduce((peak, reading) => Math.max(peak, reading.used), 0) : 0;
+    }
+    errors.push(Math.abs(predicted - actual.used));
   }
-  return { window, targetPoints, errors };
+  return { window, targetPoints, errors, abstained };
 }
 
 function mean(values) {
@@ -113,6 +121,7 @@ function forecastStats(results) {
     contributing_windows: windowMeans.length,
     target_points: results.reduce((total, result) => total + result.targetPoints, 0),
     forecast_points: points.length,
+    abstained_points_scored_as_no_change: results.reduce((total, result) => total + result.abstained, 0),
     window_mean_mae_pp: mean(windowMeans),
     window_median_mae_pp: median(windowMeans),
     pooled_mae_pp: mean(points),
