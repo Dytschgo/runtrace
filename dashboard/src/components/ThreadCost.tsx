@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import { COST_PARTS, COST_STATUS, explainThreadCost, fmtUsd, readTotals } from '../lib/cost';
-import { useThreadCost } from '../lib/data';
+import { useCostProgress, useThreadCost } from '../lib/data';
+import { awaitingEvidence } from '../lib/costProgress';
 import { fmtInt, fmtShortDateTime } from '../lib/format';
 import { useUrl } from '../lib/url';
 import { PartsStrip, SCOPE_NOTE } from './cost';
@@ -15,6 +16,7 @@ export function ThreadCost({ id, instance, tz }: { id: string; instance?: string
   const cost = useThreadCost(id, { instance });
   const story = useMemo(() => (cost.data ? explainThreadCost(cost.data) : null), [cost.data]);
   const totals = useMemo(() => readTotals(cost.data?.summary), [cost.data]);
+  const { progress } = useCostProgress(true);
   return (
     <Panel title="Why was this expensive?" hint={`The two sentences are built from this thread's turns, tool calls and runs by a fixed rule, not written by a model. ${SCOPE_NOTE} Tool calls are not billed themselves.`}>
       <Async query={cost} skeleton={<SkeletonRows rows={3} label="Loading what this thread cost" />}>
@@ -41,7 +43,7 @@ export function ThreadCost({ id, instance, tz }: { id: string; instance?: string
                         <td className="mono">{t.model ?? <Unknown label="Not recorded" />}</td>
                         <td className="num">{t.usd === null ? <Unknown label="Not priced" /> : fmtUsd(t.usd)}</td>
                         <td>{t.part ? COST_PARTS.find((p) => p.key === t.part)?.label : <span className="fine">None</span>}</td>
-                        <td title={COST_STATUS[t.status]?.why}>{COST_STATUS[t.status]?.label ?? t.status}</td>
+                        <td title={[COST_STATUS[t.status]?.why, awaitingEvidence(progress, t.at, t.status) ? 'Its request log has not been read yet, so this may still become exact.' : ''].filter(Boolean).join(' ') || undefined}>{COST_STATUS[t.status]?.label ?? t.status}</td>
                       </tr>
                     ))}
                   </tbody>
