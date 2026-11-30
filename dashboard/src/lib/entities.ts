@@ -152,6 +152,12 @@ export interface TurnRow {
   log?: boolean;
   /** occurred_at in milliseconds, read once, so filtering thousands of turns on every slider move parses nothing. */
   at?: number;
+  /** A row summed by the service (src/lib/usage.ts) stands for this many turns or session-log hours. One when absent. */
+  n?: number;
+  /** For a summed row: whether any of its turns reported any token field. */
+  anyTokens?: boolean;
+  /** For a summed row grouped by provider: the family the service worked out. */
+  family?: import('./modelColors').Provider | null;
 }
 /** When a turn happened, in milliseconds. */
 export const turnMs = (t: Pick<TurnRow, 'at' | 'occurred_at'>) => t.at ?? Date.parse(t.occurred_at);

@@ -6,10 +6,11 @@ import { Counter } from '../components/motion';
 import { TraceChart } from '../components/TraceChart';
 import { AppLink, Async, ChartPanel, EmptyState, ErrorState, NotLoaded, PageHeader, Panel, plural, Segmented, SelectField, Skeleton, SkeletonRows, Unknown } from '../components/ui';
 import { buildHeatmap, captureGaps, delta, summaryFromTurns, tokenSummary } from '../lib/analytics';
-import { toCsv } from '../lib/api';
+import { ApiError, toCsv } from '../lib/api';
 import { hasTurnUsage, turnMs } from '../lib/entities';
-import { useAgents, useCollectorReadiness, useFilters, useHourly, useHourlyMany, useLiveTurns, useModels, useModelSlots, useOverview, useOverviews, useProjects, useQuota, useThreads, useToolAggregates, useToolAggregatesMany, useToolScan } from '../lib/data';
-import { inTimeRange, previousWindow, windowTest, zoomInTrail, zoomOutPatch } from '../lib/filters';
+import { useAgents, useCollectorReadiness, useFilters, useHourly, useHourlyMany, useModels, useModelSlots, useModelTurns, useOverview, useOverviews, useProjects, useQuota, useThreads, useToolAggregates, useToolAggregatesMany, useToolScan } from '../lib/data';
+import { cellTurns, dayClass, firstHour, rollupTypeSummary, seriesMetric, seriesRequests, useAfterPaint, useHarnessUsage, useSeries, useThreadTurns, useThreadUsage, useWhenNear, type SeriesRow } from '../lib/usage';
+import { inTimeRange, previousWindow, windowTest, zoomInTrail, zoomOutPatch, type Filters } from '../lib/filters';
 import { fmtInt, isKnown, repairText } from '../lib/format';
 import { modelProvider, OTHER_COLOR } from '../lib/modelColors';
 import { buildTrace, effectiveResolution, idleGroup, METRICS, RESOLUTION_MS, turnGroupKey, type GroupBy, type LineTotal, type Metric, type Resolution } from '../lib/series';
@@ -19,8 +20,9 @@ import { buildForest } from '../lib/tree';
 import { useUrl } from '../lib/url';
 import { dataOf, fromQueries, fromQuery, type Load } from '../lib/load';
 import type { HourRow } from '../lib/types';
+import type { TurnRow } from '../lib/entities';
 import { ChangeArrow, GapCell, GroupLine, signedPct, TokenTypes } from './overview/parts';
-import { DelegationPanel, KeyTotals, RecentThreadsPanel, ToolsPanel, type ThreadActivity } from './overview/panels';
+import { DelegationPanel, KeyTotals, recentThreads, RecentThreadsPanel, ToolsPanel, type ThreadActivity } from './overview/panels';
 import { GROUPS, isGroup, isMetric, isRes, periodBefore, RES_OPTIONS, RES_WORDS } from './overview/trace';
 
 /** The landing page: tokens over time by model, provider or project, with the totals and panels that follow the same window. */
@@ -59,30 +61,34 @@ export default function Overview() {
   const allHours = useHourly({ instance: f.instance, status: f.status });
   const readiness = useCollectorReadiness();
   const slots = useModelSlots();
-  // Every turn in scope, unfiltered by time, so the headline, list and chart agree and follow the slider without a request per day moved.
-  // Older history waits until the panels on screen have their data, unless the window reaches back past the recent turns.
-  // A one-way latch: held, then released for good once the window needs older history, the panels on screen have their
-  // data, or the recent read failed. It never closes again.
-  const [historyGo, setHistoryGo] = useState(false);
-  const { all: wholeTurns, recent: recentTurns, rows: turnRows, coversFrom, coverage: turnCoverage } = useLiveTurns(f, true, !historyGo);
-  // Heavy reads slow each other down on the service, so what the chart needs goes first and the rest follows.
-  const chartReady = !!(recentTurns.data || wholeTurns.data) || recentTurns.isError;
-  const models = useModels(f, chartReady);
-  const threads = useThreads(f, chartReady);
-  const agents = useAgents(f, chartReady);
-  const needsHistory = !live.since || Date.parse(live.since) < coversFrom;
-  const panelsIn = (threads.isFetched || threads.isError) && (agents.isFetched || agents.isError);
-  // A window reaching past the recent days needs the history, but the headline can be drawn from the service's model
-  // totals first, so the history is asked for once those are in rather than sharing the line with them.
-  const headlineIn = models.isFetched || models.isError;
-  useEffect(() => { if (!historyGo && ((needsHistory && headlineIn) || panelsIn || recentTurns.isError)) setHistoryGo(true); }, [historyGo, needsHistory, headlineIn, panelsIn, recentTurns.isError]);
-  const projects = useProjects();
-  const toolAggregates = useToolAggregates(f, chartReady);
-  const tools = useToolScan(f, 1000, toolAggregates.isError);
-  const quota = useQuota('quota/current', chartReady);
   const [hovered, setFocus] = useState<string | null>(null);
   const by: GroupBy = isGroup(params.get('by')) ? (params.get('by') as GroupBy) : 'model';
   const metric: Metric = isMetric(params.get('metric')) ? (params.get('metric') as Metric) : 'total';
+  // The chart, list and headline are summed by the service (usage/series): the window itself, exactly, in buckets that
+  // nest inside the chart's, and the whole history in local days, which the slider and the period before read while a
+  // handle is held. Each answer becomes weighted rows the chart code reads like turns (src/lib/usage.ts).
+  const rollupScope = useMemo<Filters>(() => ({ project: f.project, instance: f.instance, status: f.status, model: f.model }), [f.project, f.instance, f.status, f.model]);
+  const bounded = !!(f.since || f.until);
+  // A one-way latch: once the window's own numbers are in (or failed), the panels below and the whole history follow.
+  // Heavy reads slow each other down on the service, so what the headline needs goes first.
+  const [headlineReady, setHeadlineReady] = useState(false);
+  const chartReady = useAfterPaint(headlineReady);
+  // The panels below the chart read their data once they come near the screen (or the page has been quiet a moment).
+  const [panelsRef, panelsNear] = useWhenNear(chartReady);
+  const panelsGo = chartReady && panelsNear;
+  const measure = seriesMetric(metric);
+  // The whole history is cut where the clock changes from the first recorded hour on, so it waits for that hour.
+  const historyKnown0 = allHours.isSuccess || allHours.isError;
+  const historyStart = firstHour(allHours.data);
+  const wholeRequests = useMemo(() => (historyKnown0 ? seriesRequests(rollupScope, by, '1d', timezone, undefined, measure, historyStart) : null), [historyKnown0, rollupScope, by, timezone, measure, historyStart]);
+  const whole = useSeries(wholeRequests, !bounded || chartReady);
+  const models = useModels(f, chartReady);
+  const threads = useThreads(f, panelsGo);
+  const agents = useAgents(f, panelsGo);
+  const projects = useProjects();
+  const toolAggregates = useToolAggregates(f, panelsGo);
+  const tools = useToolScan(f, 1000, toolAggregates.isError);
+  const quota = useQuota('quota/current', chartReady);
   const resChoice: Resolution | 'auto' = isRes(params.get('res')) ? (params.get('res') as Resolution) : 'auto';
   const view = params.get('view') === 'stacked' || params.get('view') === 'cumulative' ? (params.get('view') as 'stacked' | 'cumulative') : 'lines';
   const compare = params.get('compare') === '1';
@@ -113,7 +119,7 @@ export default function Overview() {
   };
 
   // Picked rows count only once every picked row has loaded; one failure is said as such, never summed as 0.
-  const countsLoad: Load<Record<string, number>> = picks.size ? fromQueries(pickedCounts, sumCounts) : fromQuery(overview);
+  const countsLoad: Load<Record<string, number>> = useMemo(() => (picks.size ? fromQueries(pickedCounts, sumCounts) : fromQuery(overview)), [picks.size, pickedCounts, overview.data, overview.error, overview.isPending, overview.isError]); // eslint-disable-line react-hooks/exhaustive-deps
   const c = dataOf(countsLoad) ?? {};
   const prev = picks.size ? (previousScopes.length ? dataOf(fromQueries(pickedPrevious, sumCounts)) : undefined) : previous.data;
   // A comparison needs capture to cover the whole previous window; otherwise it would only measure when capture started.
@@ -137,18 +143,25 @@ export default function Overview() {
     return (instance: string, id: string) => names.get(sourceKey(instance, id)) ?? null;
   }, [projects.data]);
 
-  const projectName = (id: string) => {
+  // Kept as one function per project list: every trace below is memoised on it.
+  const projectName = useCallback((id: string) => {
     const names = new Set((projects.data ?? []).filter((p) => p.source_id === id).map((p) => repairText(String(p.data?.name ?? id))));
     return names.size === 1 ? [...names][0] : id;
-  };
+  }, [projects.data]);
 
-  const scoped = useMemo(() => turnRows.filter((t) => !f.model || t.model === f.model), [turnRows, f.model]);
-  const firstTurn = useMemo(() => scoped.reduce((m, t) => Math.min(m, turnMs(t)), Infinity), [scoped]);
-  // The recent turns are enough for a recent window. Anything earlier waits for the whole history, which is on its way in the background.
-  const covered = !!wholeTurns.data || (!!live.since && Date.parse(live.since) >= coversFrom);
-  // With the recent read failed, the whole history is the only way left to cover the window.
-  const allTurns = wholeTurns.data || !covered || recentTurns.isError ? wholeTurns : recentTurns;
-  const turnsFailed = turnCoverage(live.since ? Date.parse(live.since) : -Infinity) === 'failed';
+  // An older service has no usage/series (it answers 400, 404 or 405). Then the turns are read whole, as before, and
+  // summed here. Any other failure is shown as one, never estimated.
+  const unsupported = (e: unknown) => e instanceof ApiError && [400, 404, 405].includes(e.status ?? 0);
+  const wholeFailed = whole.isError && !whole.rows;
+  const seriesFailed = wholeFailed && unsupported(whole.error);
+  const fallback = useModelTurns({ project: f.project, instance: f.instance, status: f.status }, seriesFailed);
+  const fallbackTurns = useMemo(() => (fallback.data?.rows ?? []).filter((t) => !f.model || t.model === f.model), [fallback.data, f.model]);
+  const wholeRows = whole.rows;
+  const wholeTurns = useMemo(() => (wholeRows ? cellTurns(wholeRows, by, metric) : fallbackTurns), [wholeRows, by, metric, fallbackTurns]);
+  const firstTurn = useMemo(() => {
+    if (wholeRows) return wholeRows.reduce((m, r) => (r.first_at ? Math.min(m, Date.parse(r.first_at)) : m), Infinity);
+    return fallbackTurns.reduce((m, t) => Math.min(m, turnMs(t)), Infinity);
+  }, [wholeRows, fallbackTurns]);
   // The service's model totals answer only "all tokens": for the headline in any grouping, and for the list grouped by model.
   const headlineFallback = metric === 'total';
   const listFallback = metric === 'total' && by === 'model';
@@ -162,9 +175,10 @@ export default function Overview() {
   // Anything recorded counts as captured: prompts, and tokens from turns or session logs.
   const recordTimes = useMemo(() => {
     const times = (allHours.data ?? []).map((h) => h.hour);
-    if (!f.project && wholeTurns.data) for (const t of wholeTurns.data.rows) times.push(t.occurred_at);
+    if (!f.project && wholeRows) for (const r of wholeRows) { if (r.first_at) times.push(r.first_at); if (r.last_at) times.push(r.last_at); }
+    if (!f.project && !wholeRows) for (const t of fallbackTurns) times.push(t.occurred_at);
     return times;
-  }, [allHours.data, wholeTurns.data, f.project]);
+  }, [allHours.data, wholeRows, fallbackTurns, f.project]);
   const firstRecord = useMemo(() => recordTimes.reduce((m, t) => Math.min(m, Date.parse(t)), Infinity), [recordTimes]);
   const historyKnown = Number.isFinite(firstRecord);
   const beforeHistory = historyKnown && until < firstRecord;
@@ -188,6 +202,50 @@ export default function Overview() {
   // A bucket longer than the window falls back to the automatic choice, which always fits.
   const res = (() => { const r = effectiveResolution(resChoice, span); return tooCoarse(r) ? effectiveResolution('auto', span) : r; })();
   const resOptions = RES_OPTIONS.map((o) => (o.value === 'auto' ? o : effectiveResolution(o.value, span) !== o.value ? { ...o, disabled: true, title: 'Too fine for this window' } : tooCoarse(o.value) ? { ...o, disabled: true, title: 'Too long for this window' } : o));
+
+  // The window as chosen, read exactly at its edges in buckets no coarser than the chart's. The whole history is already
+  // in local days, so an open window drawn in days or weeks needs nothing more.
+  const exactRequests = useMemo(
+    // An open window drawn finer than days waits for the whole history, which says where it starts.
+    () => (bounded ? seriesRequests({ ...rollupScope, since: f.since, until: f.until }, by, res, timezone, undefined, measure) : dayClass(res) || !wholeRows ? null : seriesRequests(rollupScope, by, res, timezone, undefined, measure)),
+    [bounded, rollupScope, f.since, f.until, by, res, timezone, measure, wholeRows],
+  );
+  const exact = useSeries(exactRequests, !seriesFailed);
+  const prevRequests = useMemo(() => (prevWindow ? seriesRequests({ ...rollupScope, ...prevWindow }, by, res, timezone, undefined, measure) : null), [prevWindow, rollupScope, by, res, timezone, measure]);
+  const prevExact = useSeries(prevRequests, chartReady && !seriesFailed);
+  // A preset moves with the clock, so its request changes every minute; the answer for the minute before stands in
+  // until the new one arrives. Any other change waits for its own answer rather than showing another window's numbers.
+  const windowShape = `${f.range ?? `${f.since}|${f.until}`}|${by}|${res}|${rollupScope.project}|${rollupScope.model}|${rollupScope.instance}|${rollupScope.status}`;
+  // A window opened again (a preset after a zoom, say) shows its last answer at once while the new minute's arrives.
+  const seen = useRef(new Map<string, SeriesRow[]>());
+  if (exact.rows && !exact.placeholder && exactRequests) {
+    seen.current.delete(windowShape);
+    seen.current.set(windowShape, exact.rows);
+    if (seen.current.size > 12) seen.current.delete(seen.current.keys().next().value!);
+  }
+  const exactRows = exactRequests === null ? (bounded || dayClass(res) ? wholeRows : undefined) : exact.rows && !exact.placeholder ? exact.rows : f.range ? seen.current.get(windowShape) : undefined;
+  const exactFailed = exactRequests === null ? wholeFailed : (exact.isError && !exact.rows) || wholeFailed && !bounded;
+  useEffect(() => { if (!headlineReady && (exactRows || exactFailed || seriesFailed)) setHeadlineReady(true); }, [headlineReady, exactRows, exactFailed, seriesFailed]);
+  // While a handle is held the window has no answer of its own yet: the committed window's rows cover a draft inside it,
+  // and the whole history in days covers the rest.
+  const draftInside = !!draft && (!f.since || (!!live.since && live.since >= f.since)) && (!f.until || (!!live.until && live.until <= f.until));
+  const sourceRows = seriesFailed ? null : draft ? (draftInside && exactRows ? exactRows : wholeRows ?? exactRows ?? null) : exactRows ?? null;
+  const scoped = useMemo(() => (sourceRows ? cellTurns(sourceRows, by, metric) : fallbackTurns), [sourceRows, by, metric, fallbackTurns]);
+  const prevRows = seriesFailed ? null : draft ? wholeRows ?? null : prevExact.rows && !prevExact.placeholder ? prevExact.rows : null;
+  const prevScoped = useMemo(() => (prevRows ? cellTurns(prevRows, by, metric) : seriesFailed ? fallbackTurns : null), [prevRows, by, metric, seriesFailed, fallbackTurns]);
+  // One query-shaped view of where the window's rows stand, for the loading, failure and retry states below.
+  const allTurns = useMemo(() => {
+    const ready = seriesFailed ? fallback.data !== undefined : !!sourceRows;
+    const failed = seriesFailed ? fallback.isError : exactFailed && !sourceRows;
+    return {
+      data: ready ? { rows: scoped, complete: seriesFailed ? !!fallback.data?.complete : true } : undefined,
+      isPending: !ready && !failed, isSuccess: ready, isError: failed,
+      error: seriesFailed ? fallback.error : exact.error ?? whole.error,
+      refetch: () => { if (seriesFailed) void fallback.refetch(); else { exact.refetch(); whole.refetch(); } },
+    };
+  }, [seriesFailed, fallback, sourceRows, exactFailed, scoped, exact, whole]);
+  const turnsFailed = allTurns.isError;
+  const allLoad = useMemo(() => fromQuery<{ rows: TurnRow[]; complete: boolean }>(allTurns as never), [allTurns]);
   // The list always ranks every group. The chart and the headline follow the rows chosen, and turns that name no model stay off the chart until asked for.
   const chartTurns = useMemo(
     () => scoped.filter((t) => { const key = turnGroupKey(t, by); return picks.size ? picks.has(key) : showUnnamed || key !== 'not-recorded'; }),
@@ -227,13 +285,14 @@ export default function Overview() {
     if (!prevLive) return null;
     const pSince = Date.parse(prevLive.since);
     const pUntil = Date.parse(prevLive.until);
-    if (!Number.isFinite(firstTurn) || pSince < firstTurn || (!wholeTurns.data && pSince < coversFrom)) return null;
-    return buildTrace({ turns: chartTurns, by, metric, res, tz: timezone, since: pSince, until: pUntil, modelColors: slots, projectName, cumulative: view === 'cumulative', limit: 500 });
-  }, [prevLive, firstTurn, wholeTurns.data, coversFrom, chartTurns, by, metric, res, timezone, slots, projectName, view]);
+    if (!Number.isFinite(firstTurn) || pSince < firstTurn || !prevScoped) return null;
+    const turns = prevScoped.filter((t) => { const key = turnGroupKey(t, by); return picks.size ? picks.has(key) : showUnnamed || key !== 'not-recorded'; });
+    return buildTrace({ turns, by, metric, res, tz: timezone, since: pSince, until: pUntil, modelColors: slots, projectName, cumulative: view === 'cumulative', limit: 500 });
+  }, [prevLive, firstTurn, prevScoped, picks, showUnnamed, by, metric, res, timezone, slots, projectName, view]);
   const previousHead = useMemo(() => {
-    if (!previousTrace || !prevLive || picks.size) return previousTrace;
-    return buildTrace({ turns: scoped, by, metric, res, tz: timezone, since: Date.parse(prevLive.since), until: Date.parse(prevLive.until), modelColors: slots, projectName, totalsOnly: true, limit: 500 });
-  }, [previousTrace, prevLive, picks.size, scoped, by, metric, res, timezone, slots, projectName]);
+    if (!previousTrace || !prevLive || picks.size || !prevScoped) return previousTrace;
+    return buildTrace({ turns: prevScoped, by, metric, res, tz: timezone, since: Date.parse(prevLive.since), until: Date.parse(prevLive.until), modelColors: slots, projectName, totalsOnly: true, limit: 500 });
+  }, [previousTrace, prevLive, picks.size, prevScoped, by, metric, res, timezone, slots, projectName]);
   // Focus only holds while its line is on the chart, so nothing can dim everything with no way back.
   const focus = hovered && trace.series.some((s) => s.key === hovered) ? hovered : null;
   // With a group in focus, compare that group with itself. Otherwise compare totals, and draw this period's total so like meets like.
@@ -270,7 +329,7 @@ export default function Overview() {
     if (fromTurns || (turnsLoading && !listFallback)) {
       // Every model and provider stays listed, ranked by use, so one that was quiet in this window can still be chosen.
       const seen = new Set(listTrace.lines.map((l) => l.key));
-      const known = f.model || by === 'project' ? [] : by === 'model' ? [...slots.keys()] : by === 'harness' ? [...new Set(scoped.flatMap((t) => t.provider ?? []))] : [...new Set([...slots.keys()].flatMap((m) => modelProvider(m) ?? []))];
+      const known = f.model || by === 'project' ? [] : by === 'model' ? [...slots.keys()] : by === 'harness' ? [...new Set((wholeTurns.length ? wholeTurns : scoped).flatMap((t) => t.provider ?? []))] : [...new Set([...slots.keys()].flatMap((m) => modelProvider(m) ?? []))];
       const idle = known.filter((k) => !seen.has(k)).flatMap((k) => { const info = idleGroup(by, k, slots); return info ? [{ key: k, value: 0, turns: 0, reported: 0, partial: false, info }] : []; });
       return [...listTrace.lines, ...idle];
     }
@@ -281,7 +340,7 @@ export default function Overview() {
       key: m.model ?? 'not-recorded', value: m.total_tokens ?? 0, turns: m.observed_provider_turns ?? 0, reported: m.turns_with_usage ?? m.observed_provider_turns ?? 0, partial: !!m.turns_with_usage,
       info: { key: m.model ?? 'not-recorded', label: m.model ?? 'Not recorded', color: m.model ? slots.get(m.model) ?? OTHER_COLOR : OTHER_COLOR, model: m.model ?? null, provider: null, dash: !m.model },
     })).sort((a, b) => b.value - a.value);
-  }, [fromTurns, turnsLoading, turnsFailed, listFallback, metric, by, f.model, listTrace.lines, modelRows, slots, scoped]);
+  }, [fromTurns, turnsLoading, turnsFailed, listFallback, metric, by, f.model, listTrace.lines, modelRows, slots, scoped, wholeTurns]);
   // Some turns reported and some did not, so the sum is at least this much.
   const lowerBound = isKnown(total) && total > 0 && metric !== 'turns' && (fromTurns ? head.reported < head.turns : !!summary.turns && (summary.withUsage ?? 0) < summary.turns);
   // A model can report some fields but no complete total, and that is said plainly.
@@ -317,11 +376,11 @@ export default function Overview() {
   useEffect(() => {
     if (hovered && !shownLines.some((l) => (drawn.has(l.key) ? l.key : 'Other') === hovered)) setFocus(null);
   }, [hovered, shownLines, drawn]);
-  const zoomTo = (from: number, to: number) => {
+  const zoomTo = useCallback((from: number, to: number) => {
     const zoom = zoomRange(from, to);
     // Opening a bar has to show something finer, so a fixed resolution gives way to the automatic one.
     set({ since: new Date(from).toISOString(), until: new Date(to - 1).toISOString(), zs: new Date(zoom.from).toISOString(), ze: new Date(zoom.to).toISOString(), range: null, res: null, track: null, rp: null, offset: null, up: zoomInTrail(params) });
-  };
+  }, [set, params]);
   const exportCsv = () => {
     // A group that ran but reported nothing is left blank, because that is not a zero.
     const csv = toCsv(['Time', ...trace.series.map((x) => x.label), 'Ran but reported nothing', 'Lower bound, some turns missing'], trace.rows.map((r, i) => [new Date(r.t).toISOString(), ...trace.series.map((x) => (missingRows.get(i)?.has(x.key) ? null : Number(r[x.key] ?? 0))), trace.unreported.get(i)?.join('; ') ?? null, [...(trace.partials.get(i) ?? [])].map((k) => trace.series.find((x) => x.key === k)?.label ?? k).join('; ') || null]));
@@ -335,8 +394,15 @@ export default function Overview() {
 
   // The panels below the chart follow the window once a drag pauses, so moving the slider redraws the chart and headline first.
   const settled = useDeferredValue(live);
-  // What each thread did inside the window. A thread started last week still counts if it ran today.
+  // What each thread did inside the window, summed by the service (usage/threads) for the chosen rows, or from the turns
+  // when the service has no rollups. A thread started last week still counts if it ran today.
+  const threadScopes = useMemo(() => (picks.size ? scopes : [f]), [picks.size, scopes, f]);
+  // An open window holds every thread already, so only the newest are needed for their activity, unless the list is
+  // ranked by tokens or filtered by chosen rows.
+  const threadLimit = !bounded && !picks.size && params.get('threads') !== 'tokens' ? 100 : 20_000;
+  const threadUsage = useThreadUsage(threadScopes, panelsGo && !seriesFailed, threadLimit);
   const activity = useMemo(() => {
+    if (!seriesFailed) return (threadUsage.data ?? new Map()) as Map<string, ThreadActivity>;
     const m = new Map<string, ThreadActivity>();
     const inLive = windowTest(settled);
     for (const t of picks.size ? chartTurns : scoped) {
@@ -348,28 +414,48 @@ export default function Overview() {
       m.set(sourceKey(t.instance_id, t.thread_id), e);
     }
     return m;
-  }, [scoped, chartTurns, picks.size, settled]);
+  }, [seriesFailed, threadUsage.data, scoped, chartTurns, picks.size, settled]);
   const inWindow = useMemo(
     () => (threadRows ?? []).filter((t) => activity.has(sourceKey(t.instance_id, t.source_id)) || (!picks.size && inTimeRange(t.occurred_at, settled) && (!f.model || t.model === f.model))),
     [threadRows, activity, settled, f.model, picks.size],
   );
   const mainThreads = useMemo(() => inWindow.filter((t) => t.type !== 'child').length, [inWindow]);
 
-  const hourlyLoad: Load<HourRow[]> = picks.size ? pickedHourly : fromQuery(hourly);
-  const heat = useMemo(() => buildHeatmap(dataOf(hourlyLoad) ?? [], timezone), [hourlyLoad, timezone]);
+  const hourlyOne = useMemo(() => fromQuery(hourly), [hourly.data, hourly.error, hourly.isPending, hourly.isError]); // eslint-disable-line react-hooks/exhaustive-deps
+  const hourlyLoad: Load<HourRow[]> = picks.size ? pickedHourly : hourlyOne;
+  // Tokens by type need every field, which the chart's single-measure series leaves out: the window's totals per harness
+  // (usage/harnesses) carry them, for each chosen row or for the whole scope, and are added up here.
+  const typeScopes = useMemo(() => (picks.size ? scopes.length ? scopes : [] : [f]), [picks.size, scopes, f]);
+  const typeQueries = useHarnessUsage(typeScopes, panelsGo && !seriesFailed);
+  const typeRows = useMemo(() => (typeQueries.length && typeQueries.every((q) => q.data) ? typeQueries.flatMap((q) => q.data!) : null), [typeQueries]);
+  const typeLoad = useMemo(() => fromQueries(typeQueries, (lists) => lists), [typeQueries]);
+  const hourRows = dataOf(hourlyLoad);
+  const heat = useMemo(() => buildHeatmap(hourRows ?? [], timezone), [hourRows, timezone]);
   // The tokens by type follow the rows chosen too.
   // The parts are taken from turns that reported a total, so they add up to the headline. Turns with parts but no total are counted and named, not mixed in.
   const { typeSummary, partsOnly } = useMemo(() => {
     if (!fromTurns) return { typeSummary: summary, partsOnly: 0 };
     const inLive = windowTest(settled);
+    if (!seriesFailed) {
+      // Every field for the committed window, from the per-harness totals of each chosen row (or the whole scope).
+      if (!typeRows) return { typeSummary: null, partsOnly: 0 };
+      const { summary: parts, partsOnly: left } = rollupTypeSummary(typeRows);
+      return { typeSummary: parts, partsOnly: left };
+    }
     const here = (picks.size ? chartTurns : scoped).filter((t) => inLive(turnMs(t)));
     const all = summaryFromTurns(here);
     const parts = summaryFromTurns(here.filter((t) => t.total !== null));
     return { typeSummary: { ...parts, turns: all.turns, withUsage: all.withUsage }, partsOnly: here.filter((t) => t.total === null && hasTurnUsage(t)).length };
-  }, [fromTurns, picks.size, chartTurns, scoped, settled, summary]);
+  }, [fromTurns, seriesFailed, typeRows, picks.size, chartTurns, scoped, settled, summary]);
   const hasTokens = summary.total !== null;
   const callsKnown = (models.data ?? []).some((m) => isKnown(m.calls));
-  const resolvedKnown = useMemo(() => turnRows.some((t) => t.resolved !== null), [turnRows]);
+  // Each listed thread's own turns draw its small line; read only for the threads on screen, once the list is in.
+  const threadSort = params.get('threads') === 'tokens' ? 'tokens' : 'recent';
+  const listed = useMemo(() => recentThreads(inWindow, activity, threadSort), [inWindow, activity, threadSort]);
+  const threadTurns = useThreadTurns(listed.map((t) => ({ instance_id: t.instance_id, thread_id: t.source_id })), !seriesFailed && !!threads.data);
+  const detailTurns = seriesFailed ? fallbackTurns : threadTurns.rows;
+  const detailDone = seriesFailed ? !turnsLoading : threadTurns.done && listed.length > 0;
+  const resolvedKnown = useMemo(() => detailTurns.some((t) => t.resolved !== null), [detailTurns]);
   const quotaKnown = !!quota.data?.data?.length;
   // A quiet window is not an empty database, so the page stays and reads as zero.
   const noData = overview.isSuccess && !Object.values(overview.data ?? {}).some((v) => v > 0) && firstEver.isSuccess && !firstEver.data?.length && !picks.size;
@@ -406,7 +492,7 @@ export default function Overview() {
               </span>
             </div>
             <Segmented label="Group by" value={by} options={GROUPS} onChange={(v) => { setFocus(null); set({ by: v === 'model' ? null : v, pick: null }); }} />
-            <Async<unknown> query={fromTurns || (turnsFailed && !listFallback) ? allTurns : models} skeleton={<SkeletonRows rows={4} label="Loading groups" />} compact empty={<></>} isEmpty={() => !lines.length && !turnsLoading}>
+            <Async<unknown> query={fromTurns || (turnsFailed && !listFallback) ? allLoad : fromQuery(models)} skeleton={<SkeletonRows rows={4} label="Loading groups" />} compact empty={<></>} isEmpty={() => !lines.length && !turnsLoading}>
               {() => (
                 <>
                   <ul className="model-lines" ref={fadeRef} onScroll={fadeCheck} data-open={listOpen ? 'true' : undefined} onKeyDown={roveTo} aria-label={`${GROUPS.find((g) => g.value === by)!.label}. Arrow keys move between rows.`} data-focus={focus ? 'true' : undefined} data-picking={picks.size ? 'true' : undefined}>
@@ -446,7 +532,7 @@ export default function Overview() {
               unknownWindow ? <div className="before-history"><b>{unknownWindow.title}</b><span>{unknownWindow.text}</span></div>
                 : loadFailed ? <ErrorState error={allTurns.error} onRetry={() => { allTurns.refetch(); models.refetch(); }} compact />
                 : !isKnown(total) && !empty && !turnsLoading && !models.isPending && metric === 'total' ? <p className="fine">No complete token totals here. Another measure may show what was reported.</p>
-                : <Async query={allTurns} skeleton={<Skeleton height="520px" label="Loading tokens" />} isEmpty={() => !trace.rows.length} compact>{() => (
+                : <Async query={allLoad} skeleton={<Skeleton height="520px" label="Loading tokens" />} isEmpty={() => !trace.rows.length} compact>{() => (
                   <div className="trace-wrap">
                     <TraceChart rows={trace.rows} series={trace.series} focus={focus} replay={replayKey} height={520} stacked={view === 'stacked'} ghost={before?.values ?? null} ghostSilent={before?.silent} ghostLower={before?.lower} scaleTop={scaleTop} windowStart={plotSince} windowEnd={live.until ? until : undefined} ghostLabel="Period before" unit={metricInfo.unit} onZoom={zoomTo} aside={asideTrace} gaps={trace.unreported} missingAt={missingRows} blackout={blackout} partialAt={trace.partials} totalLine={totalLine} whole={metric === 'turns'} />
                     {empty && <p className="trace-empty">Nothing ran in this window</p>}
@@ -472,7 +558,7 @@ export default function Overview() {
       )}
 
       {(!overview.isError || picks.size > 0) && (
-        <KeyTotals counts={countsLoad} previous={prev} comparable={comparable} windowed={!!(f.since || f.until)} turnsSeen={turnRows.length > 0} unscopable={unscopable} unknown={unknownWindow} stale={countsLoad.state === 'ready' && (!!draft || (!picks.size && overview.isPlaceholderData))} />
+        <KeyTotals counts={countsLoad} previous={prev} comparable={comparable} windowed={!!(f.since || f.until)} turnsSeen={scoped.length > 0 || wholeTurns.length > 0} unscopable={unscopable} unknown={unknownWindow} stale={countsLoad.state === 'ready' && (!!draft || (!picks.size && overview.isPlaceholderData))} />
       )}
 
       {unknownWindow ? (
@@ -486,16 +572,16 @@ export default function Overview() {
         </Panel>
       ) : (
         <>
-          <div className="split split-even">
+          <div className="split split-even" ref={panelsRef}>
             <Panel title="Tokens by type">
-              <Async<unknown> query={fromTurns ? allTurns : models} skeleton={<SkeletonRows rows={2} label="Loading token types" />} compact>{() => <TokenTypes s={typeSummary} partsOnly={partsOnly} />}</Async>
+              <Async<unknown> query={fromTurns ? (seriesFailed ? allLoad : typeLoad) : fromQuery(models)} skeleton={<SkeletonRows rows={2} label="Loading token types" />} compact>{() => (typeSummary ? <TokenTypes s={typeSummary} partsOnly={partsOnly} /> : null)}</Async>
             </Panel>
             <Panel title="When you work">
               <Async query={hourlyLoad} skeleton={<Skeleton height="10rem" label="Loading activity" />} isEmpty={(d) => !d.length} compact>{() => <ActivityHeatmap data={heat} />}</Async>
             </Panel>
           </div>
 
-          <RecentThreadsPanel threads={threads} inWindow={inWindow} activity={activity} turns={turnRows} agentsByThread={childCounts} slots={slots} projectName={projectNameForMachine} />
+          <RecentThreadsPanel threads={threads} recent={listed} activity={activity} turns={detailTurns} agentsByThread={childCounts} slots={slots} projectName={projectNameForMachine} />
 
           <div className="split split-even">
             <ToolsPanel aggregates={toolAggregates} sample={tools} picked={picks.size ? pickedTools : null} />
@@ -509,7 +595,7 @@ export default function Overview() {
         {!models.isPending && !hasTokens && <GapCell label="Complete token total" why="No complete provider-turn total is recorded in this view." />}
         {!callsKnown && <GapCell label="Model calls" why="A provider turn can contain several model calls. Only turns are recorded." />}
         <GapCell label="Billed cost" why="Runtrace estimates cost at public API list prices (see Cost). Subscription charges and plan discounts are not recorded." />
-        {!turnsLoading && !resolvedKnown && <GapCell label="Resolved model" why="Only the requested model is recorded." />}
+        {detailDone && !resolvedKnown && <GapCell label="Resolved model" why="Only the requested model is recorded." />}
         {quotaKnown || quota.isPending ? null : <GapCell label="Quota" why="No quota snapshots exist, and past capacity cannot be reconstructed." />}
         <AppLink className="gaps-link" href={hrefPage('Data Quality')}>What is captured <ArrowUpRight size={13} aria-hidden="true" /></AppLink>
       </section>

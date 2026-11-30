@@ -2,6 +2,9 @@ import { useMemo } from 'react';
 import { useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { CheckCircle2, TriangleAlert, XCircle } from 'lucide-react';
 import { BudgetPanel } from '../components/Budget';
+import { IntegrationsPanel } from '../components/Integrations';
+import { LiveBudgetPanel } from '../components/LiveBudget';
+import { QuotaNotificationsPanel } from '../components/QuotaNotifications';
 import { AppLink, Async, Command, PageHeader, Panel, Segmented, SelectField, SkeletonRows, Tag, Tokens, Unknown } from '../components/ui';
 import { getJson } from '../lib/api';
 import { useFilters, useHealth, useThreads, useUsage } from '../lib/data';
@@ -47,7 +50,13 @@ export default function Settings() {
           </div>
         </Panel>
 
+      <LiveBudgetPanel />
+
       <BudgetPanel />
+
+      <QuotaNotificationsPanel />
+
+      <IntegrationsPanel />
 
       <Panel title="Privacy and capture" hint="Default policy stores redacted text only. These change only through the CLI, so a browser session can never widen access.">
         <h3 className="command-group">Capture</h3>

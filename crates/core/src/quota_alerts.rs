@@ -4,9 +4,9 @@ use crate::{
     quota_forecast::{LimitHitBand, MINUTE_MS, WARNING_HORIZON_MS},
     storage::{Store, parse_time},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -32,10 +32,103 @@ fn snooze_key(provider: &str) -> String {
     format!("quota:snooze:{}", provider.to_ascii_lowercase())
 }
 
+/// Notification choices saved from the dashboard. Once saved they take precedence over `[quota]` in config.toml, the
+/// same way a saved budget policy does; deleting them returns to the configuration.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct NotificationSettings {
+    pub notifications: bool,
+    pub early_notice_used_pct: Option<u8>,
+    #[serde(default)]
+    pub muted_providers: Vec<String>,
+}
+
+const SETTINGS_KEY: &str = "quota:notification_settings";
+/// How long a snooze lasts.
+pub const SNOOZE_MINUTES: i64 = 30;
+
+impl NotificationSettings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.early_notice_used_pct
+                .is_none_or(|pct| (1..=99).contains(&pct)),
+            "early_notice_used_pct must be between 1 and 99"
+        );
+        ensure!(
+            self.muted_providers.len() <= 32,
+            "muted_providers can name at most 32 providers"
+        );
+        ensure!(
+            self.muted_providers.iter().all(|p| valid_provider(p)),
+            "muted_providers must contain provider identifiers"
+        );
+        Ok(())
+    }
+}
+
+/// The saved choices, if any were saved and still parse.
+pub fn saved_settings(s: &Store) -> Option<NotificationSettings> {
+    s.setting(SETTINGS_KEY)
+        .and_then(|v| serde_json::from_str::<NotificationSettings>(&v).ok())
+        .filter(|v| v.validate().is_ok())
+}
+
+/// The options notices are checked against: the saved choices over the configuration.
+pub fn effective(s: &Store, config: &Quota) -> Quota {
+    match saved_settings(s) {
+        Some(saved) => Quota {
+            notifications: saved.notifications,
+            early_notice_used_pct: saved.early_notice_used_pct,
+            muted_providers: saved.muted_providers,
+            ..config.clone()
+        },
+        None => config.clone(),
+    }
+}
+
+pub fn save_settings(s: &Store, settings: &NotificationSettings) -> Result<()> {
+    settings.validate()?;
+    s.set(SETTINGS_KEY, &serde_json::to_string(settings)?)
+}
+
+pub fn clear_settings(s: &Store) -> Result<()> {
+    s.conn
+        .execute("DELETE FROM settings WHERE key=?", [SETTINGS_KEY])?;
+    Ok(())
+}
+
+/// What the dashboard shows: the options in effect, where they come from, and every provider still snoozed.
+pub fn settings_report(s: &Store, config: &Quota, now_ms: i64) -> Result<Value> {
+    let saved = saved_settings(s);
+    let quota = effective(s, config);
+    let mut statement = s
+        .conn
+        .prepare("SELECT key, value FROM settings WHERE key LIKE 'quota:snooze:%' ORDER BY key")?;
+    let snoozed = statement
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .filter_map(|row| row.ok())
+        .filter_map(|(key, value)| {
+            let until = value.parse::<i64>().ok().filter(|until| *until > now_ms)?;
+            Some(json!({
+                "provider": key.trim_start_matches("quota:snooze:"),
+                "snoozed_until": DateTime::from_timestamp_millis(until)?,
+            }))
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "notifications": quota.notifications,
+        "early_notice_used_pct": quota.early_notice_used_pct,
+        "muted_providers": quota.muted_providers,
+        "source": if saved.is_some() { "saved" } else { "config" },
+        "snooze_minutes": SNOOZE_MINUTES,
+        "snoozed": snoozed,
+    }))
+}
+
 pub fn snooze(s: &Store, provider: &str, now_ms: i64) -> Result<DateTime<Utc>> {
     anyhow::ensure!(valid_provider(provider), "Invalid quota provider");
     let until = DateTime::from_timestamp_millis(now_ms)
-        .and_then(|now| now.checked_add_signed(chrono::Duration::minutes(30)))
+        .and_then(|now| now.checked_add_signed(chrono::Duration::minutes(SNOOZE_MINUTES)))
         .ok_or_else(|| anyhow::anyhow!("Invalid snooze timestamp"))?;
     s.set(&snooze_key(provider), &until.timestamp_millis().to_string())?;
     Ok(until)
@@ -311,6 +404,66 @@ mod tests {
         .unwrap();
         assert_eq!(repeated["state"], "failed");
         assert_eq!(repeated["failed"], 1);
+    }
+
+    #[test]
+    fn saved_notification_settings_override_config_and_list_live_snoozes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = config(&tmp);
+        let s = Store::open(&c).unwrap();
+        let at = parse_time("2026-11-17T12:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let configured = Quota {
+            early_notice_used_pct: Some(80),
+            ..Quota::default()
+        };
+        let report = settings_report(&s, &configured, at).unwrap();
+        assert_eq!(report["source"], "config");
+        assert_eq!(report["early_notice_used_pct"], 80);
+        assert_eq!(report["snoozed"], json!([]));
+        let invalid = NotificationSettings {
+            notifications: true,
+            early_notice_used_pct: Some(100),
+            muted_providers: vec![],
+        };
+        assert!(save_settings(&s, &invalid).is_err());
+        let bad_provider = NotificationSettings {
+            early_notice_used_pct: None,
+            muted_providers: vec!["not a provider".into()],
+            ..invalid.clone()
+        };
+        assert!(save_settings(&s, &bad_provider).is_err());
+        let saved = NotificationSettings {
+            notifications: false,
+            early_notice_used_pct: Some(70),
+            muted_providers: vec!["codex".into()],
+        };
+        save_settings(&s, &saved).unwrap();
+        let quota = effective(&s, &configured);
+        assert!(!quota.notifications);
+        assert_eq!(quota.early_notice_used_pct, Some(70));
+        assert_eq!(quota.muted_providers, vec!["codex".to_string()]);
+        assert!(quota.checks);
+        snooze(&s, "claude", at).unwrap();
+        snooze(&s, "grok", at - 31 * MINUTE_MS).unwrap();
+        let report = settings_report(&s, &configured, at).unwrap();
+        assert_eq!(report["source"], "saved");
+        assert_eq!(report["snoozed"].as_array().unwrap().len(), 1);
+        assert_eq!(report["snoozed"][0]["provider"], "claude");
+        assert_eq!(
+            dispatch_configured(&s, &quota, at, &[row(at, at + 60 * MINUTE_MS, 98.)], |_| {
+                panic!("disabled")
+            })
+            .unwrap()["state"],
+            "disabled"
+        );
+        clear_settings(&s).unwrap();
+        assert_eq!(
+            settings_report(&s, &configured, at).unwrap()["source"],
+            "config"
+        );
+        assert_eq!(effective(&s, &configured).early_notice_used_pct, Some(80));
     }
 
     #[test]

@@ -19,11 +19,13 @@ export function AppLink({ href, className, children, title, ariaCurrent, ariaLab
   return <a href={href} className={className} style={style} onClick={onClick} title={title} aria-current={ariaCurrent} aria-label={ariaLabel} tabIndex={tabIndex}>{children}</a>;
 }
 
-export function Panel({ title, sub, hint, action, children, className = '', flush, id }: {
+export function Panel({ title, sub, hint, action, children, className = '', flush, id, ref }: {
   title?: ReactNode; sub?: ReactNode; hint?: ReactNode; action?: ReactNode; children: ReactNode; className?: string; flush?: boolean; id?: string;
+  /** The section element, for a panel that loads its data when it comes near the screen. */
+  ref?: (el: HTMLElement | null) => void;
 }) {
   return (
-    <section className={`panel ${className}`} id={id}>
+    <section className={`panel ${className}`} id={id} ref={ref}>
       {(title || action) && (
         <header className="panel-head">
           <div className="panel-title">

@@ -332,7 +332,7 @@ export function Shell({ children }: { children: ReactNode }) {
 
   return (
     <div className="shell" data-density={density}>
-      <a className="skip-link" href="#content" onClick={(e) => { e.preventDefault(); mainRef.current?.querySelector<HTMLElement>('[data-page-title]')?.focus(); }}>Skip to content</a>
+      <a className="skip-link" href="#content" onClick={(e) => { e.preventDefault(); focusTitle(mainRef.current); }}>Skip to content</a>
       <header className="sticky-head">
         <Topbar searchRef={searchRef} />
         <FilterBar />
@@ -364,4 +364,11 @@ export function Shell({ children }: { children: ReactNode }) {
       <ShortcutsDialog open={help} onClose={() => setHelp(false)} />
     </div>
   );
+}
+
+/** Moves focus to the page's heading, waiting a few frames for a page that is still being drawn. */
+function focusTitle(main: HTMLElement | null, frames = 60) {
+  const title = main?.querySelector<HTMLElement>('[data-page-title]');
+  if (title) { title.focus(); return; }
+  if (frames > 0) requestAnimationFrame(() => focusTitle(main, frames - 1));
 }

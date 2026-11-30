@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { fmtCompact, fmtInt } from '../lib/format';
 import type { GroupInfo, TraceRow } from '../lib/series';
 import { prefersStill } from './motion';
@@ -45,7 +45,7 @@ export interface TraceChartProps {
 }
 
 /** One line per group on a shared axis: the page's signature. It rises from the left once, and whenever a new view is chosen. Drag across it to zoom in. */
-export function TraceChart({ rows, series, focus, replay, height: tall = 400, stacked, ghost, ghostSilent, ghostLower, scaleTop = 0, windowStart, windowEnd, blackout, ghostLabel, unit = 'tokens', onZoom, aside, gaps, totalLine, whole, missingAt, partialAt }: TraceChartProps) {
+function TraceChartView({ rows, series, focus, replay, height: tall = 400, stacked, ghost, ghostSilent, ghostLower, scaleTop = 0, windowStart, windowEnd, blackout, ghostLabel, unit = 'tokens', onZoom, aside, gaps, totalLine, whole, missingAt, partialAt }: TraceChartProps) {
   const box = useRef<HTMLDivElement>(null);
   const uid = useId().replace(/:/g, '');
   const [width, setWidth] = useState(0);
@@ -297,3 +297,6 @@ export function TraceChart({ rows, series, focus, replay, height: tall = 400, st
     </div>
   );
 }
+
+/* Skips a render when its props are unchanged: the Overview re-renders for every answer that arrives. */
+export const TraceChart = memo(TraceChartView);

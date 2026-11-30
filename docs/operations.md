@@ -90,6 +90,9 @@ If both are due at the same check, the forecast warning takes precedence.
 Set `muted_providers = ["claude", "codex"]` to silence both notice types for
 those providers. Provider identifiers come from `/api/v1/quota/current` and
 match case-insensitively. Set `notifications = false` to disable native notices.
+The dashboard's Settings › Quota notifications edits the same three options
+and snoozes a provider. Options saved there are stored in the database and win
+over these config values until **Use config.toml again** removes them.
 
 ## Backup, restore and purge
 

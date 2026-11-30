@@ -17,13 +17,23 @@ test('a picked row whose counts fail reads Not loaded on every tile, never 0', a
   await expect(prompts.locator('strong')).not.toHaveText('0');
 });
 
-test('with the whole history failing, another measure over 30 days is not loaded rather than the last 15 days', async ({ page }) => {
+test('with the window\'s own sums failing, another measure over 30 days is not loaded rather than estimated from whole days', async ({ page }) => {
   fixtureOnly();
-  // The recent read (with a start date) still answers; only the whole history fails.
-  await failWhen(page, (u) => u.pathname.endsWith('/model-turns') && !u.searchParams.get('since') && u.searchParams.get('limit') !== '200');
+  // The whole history in days still answers; only the exact read of the window (with a start date) fails.
+  await failWhen(page, (u) => u.pathname.endsWith('/usage/series') && !!u.searchParams.get('since'));
   await page.goto('/?range=30d&metric=output');
   const hero = page.locator('.tokens-hero');
   await expect(hero).toContainText('Not loaded', { timeout: 30_000 });
+});
+
+test('a service without usage rollups still draws the overview from the turns', async ({ page, request }) => {
+  fixtureOnly();
+  await page.route('**/api/v1/usage/series**', (r) => r.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: { code: 'not_found' } }) }));
+  const models = (await (await request.get('/api/v1/models')).json()).data as { total_tokens?: number | null }[];
+  const all = models.reduce((s, m) => s + (m.total_tokens ?? 0), 0);
+  await page.goto('/?range=all');
+  await expect(page.locator('.tokens-hero strong')).toHaveAttribute('title', new RegExp(`${all.toLocaleString('en-US')} tokens$`), { timeout: 30_000 });
+  await expect(page.locator('.trace-line').first()).toBeVisible();
 });
 
 test('Agent Trees says its tokens are not loaded when the turns covering the window fail', async ({ page }) => {
