@@ -142,7 +142,6 @@ pub(crate) fn finish_import_rollups(s: &Store) -> Result<()> {
     let tx = s.conn.unchecked_transaction()?;
     rollups::finish_import(&tx).context("Combine streamed rollups")?;
     rollups::rebuild_status(&tx).context("Build per-status rollups")?;
-    search_index::rebuild(&tx).context("Build search postings")?;
     tx.commit()?;
     trace_import_step("rollups_and_counters", started);
     refresh_import_quota(s)
@@ -163,6 +162,10 @@ pub(crate) fn initialize_import(s: &mut Store, c: &Config) -> Result<()> {
         materialize_import(s, c)?;
         refresh_import_quota(s)?;
     }
+    let started = std::time::Instant::now();
+    s.reopen_import_writer(c)?;
+    search_index::rebuild_import(&s.conn).context("Build search postings")?;
+    trace_import_step("search_postings", started);
     // Reopen between ART builds so each starts with the full memory budget.
     for index in RECORD_INDEXES
         .into_iter()
@@ -269,7 +272,6 @@ fn materialize_import(s: &mut Store, c: &Config) -> Result<()> {
     trace_import_step("turn_prices", started);
     let started = std::time::Instant::now();
     rollups::rebuild(s).context("Calculate initial rollups and counters")?;
-    search_index::rebuild(&s.conn).context("Build search postings")?;
     trace_import_step("rollups_and_counters", started);
     Ok(())
 }

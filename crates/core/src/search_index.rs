@@ -5,17 +5,18 @@ use crate::analytics::Filter;
 use anyhow::Result;
 use duckdb::{
     Connection,
-    core::{DataChunkHandle, LogicalTypeId},
+    core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId},
     ffi::{duckdb_string_t, duckdb_uhugeint},
     types::DuckString,
     vscalar::{ScalarFunctionSignature, VScalar},
     vtab::arrow::WritableVector,
 };
+use std::collections::HashSet;
 
 fn postings(filter: &str) -> String {
     format!(
         "SELECT bucket,instance_id,project_id,model,provider_family,kind,
-                unnest(list_distinct(regexp_extract_all(search_text,'[a-z0-9]+'))) AS token,
+                unnest(runtrace_search_tokens(search_text)) AS token,
                 struct_pack(at_us := at_us,id := id) AS document
          FROM analytics_records a WHERE search_text IS NOT NULL AND {filter}"
     )
@@ -30,10 +31,7 @@ fn grouped_postings(filter: &str) -> String {
 }
 
 pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
-    conn.execute_batch(&format!(
-        "CREATE OR REPLACE TABLE analytics_search_postings AS {}",
-        grouped_postings("false"),
-    ))?;
+    create_postings(conn)?;
     // Keep the token expansion bounded to one day at a time during a backfill.
     let mut groups = conn.prepare(
         "SELECT min(bucket),max(bucket) FROM analytics_records WHERE search_text IS NOT NULL
@@ -55,6 +53,70 @@ pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
         ))?;
     }
     Ok(())
+}
+
+fn create_postings(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TABLE analytics_search_postings AS {}",
+        grouped_postings("false"),
+    ))?;
+    Ok(())
+}
+
+/// The offline writer has exclusive access and publishes the read model only
+/// after this returns. Commit each slice so nested list blocks from previous
+/// slices can be evicted. A resumed build starts with an empty postings table.
+pub(crate) fn rebuild_import(conn: &Connection) -> Result<()> {
+    const SLICE_BYTES: u64 = 16 * 1024 * 1024;
+    const SLICE_ROWS: i64 = 16 * 1024;
+    create_postings(conn)?;
+    let mut sizes = conn.prepare(
+        "SELECT rowid,strlen(search_text) FROM analytics_records
+         WHERE search_text IS NOT NULL ORDER BY rowid",
+    )?;
+    let mut slices = Vec::new();
+    let mut current = None;
+    for row in sizes.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, u64>(1)?)))? {
+        let (id, size) = row?;
+        current = Some(match current {
+            Some((first, last, bytes))
+                if bytes + size > SLICE_BYTES || id - first >= SLICE_ROWS =>
+            {
+                slices.push((first, last));
+                (id, id, size)
+            }
+            Some((first, _, bytes)) => (first, id, bytes + size),
+            None => (id, id, size),
+        });
+    }
+    if let Some((first, last, _)) = current {
+        slices.push((first, last));
+    }
+    // Disjoint slices may emit multiple lists for a bucket and token. Search
+    // deduplicates documents after unnesting, and refresh replaces whole buckets.
+    let mut insert = conn.prepare(&format!(
+        "INSERT INTO analytics_search_postings {}",
+        grouped_postings("a.rowid BETWEEN ? AND ?"),
+    ))?;
+    for (first, last) in slices {
+        insert_slice(&mut insert, first, last)?;
+    }
+    Ok(())
+}
+
+fn insert_slice(insert: &mut duckdb::Statement<'_>, first: i64, last: i64) -> Result<()> {
+    match insert.execute([first, last]) {
+        Ok(_) => Ok(()),
+        Err(error) if first < last && error.to_string().contains("Out of Memory") => {
+            // A slice of very diverse text can expand to many more posting
+            // groups than other slices of the same size. Retry the rolled-back
+            // statement with two smaller ranges.
+            let middle = first + (last - first) / 2;
+            insert_slice(insert, first, middle)?;
+            insert_slice(insert, middle + 1, last)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn stage(conn: &Connection) -> Result<()> {
@@ -397,7 +459,57 @@ pub(crate) fn needle(text: &str) -> Option<String> {
 }
 
 pub(crate) fn register(conn: &Connection) -> duckdb::Result<()> {
-    conn.register_scalar_function::<Signature>("runtrace_trigrams")
+    conn.register_scalar_function::<Signature>("runtrace_trigrams")?;
+    conn.register_scalar_function::<Tokens>("runtrace_search_tokens")
+}
+
+struct Tokens;
+
+impl VScalar for Tokens {
+    type State = ();
+
+    fn invoke(
+        _: &(),
+        input: &mut DataChunkHandle,
+        output: &mut dyn WritableVector,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let source = input.flat_vector(0);
+        let mut lists = output.list_vector();
+        let mut distinct = HashSet::new();
+        let mut tokens = Vec::new();
+        for row in 0..input.len() {
+            if source.row_is_null(row as u64) {
+                lists.set_null(row);
+                continue;
+            }
+            // The signature guarantees VARCHAR and each slot lives for the
+            // duration of the call, including strings stored inline.
+            let value = unsafe { &mut *source.as_mut_ptr::<duckdb_string_t>().add(row) };
+            let first = tokens.len();
+            // Match [a-z0-9]+ and drop duplicate tokens before allocating
+            // DuckDB list entries. Tool output often repeats the same words.
+            tokens.extend(
+                DuckString::new(value)
+                    .as_bytes()
+                    .split(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit()))
+                    .filter(|token| !token.is_empty() && distinct.insert(*token)),
+            );
+            distinct.clear();
+            lists.set_entry(row, first, tokens.len() - first);
+        }
+        let child = lists.child(tokens.len());
+        for (index, token) in tokens.iter().enumerate() {
+            child.insert(index, *token);
+        }
+        lists.try_set_len(tokens.len())?;
+        Ok(())
+    }
+
+    fn signatures() -> Vec<ScalarFunctionSignature> {
+        let text = LogicalTypeId::Varchar.into();
+        let tokens = LogicalTypeHandle::list(&text);
+        vec![ScalarFunctionSignature::exact(vec![text], tokens)]
+    }
 }
 
 struct Signature;
