@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { parseArgs } from 'node:util';
 import { replayNative } from './forecast.mjs';
+import { continuationMetrics, continuationTargets, indexActivity } from './continuation.mjs';
 
 const MINUTE = 60_000;
 const HORIZON = 180 * MINUTE;
@@ -202,11 +204,14 @@ function score(fraction) {
   return Math.max(1, Math.min(10, 1 + 9 * fraction));
 }
 
-const [samplesPath, windowsPath, option, split = 'test', ...extra] = process.argv.slice(2);
-if (!samplesPath || !windowsPath || extra.length || (option && option !== '--split')
-  || (option && process.argv.length !== 6) || !['tuning', 'test'].includes(split)) {
-  throw new Error('Usage: node scripts/hcd/quota/replay.mjs SAMPLES_JSON WINDOWS_JSON [--split tuning|test]');
+const { positionals, values: { split, activity: activityPath } } = parseArgs({
+  allowPositionals: true,
+  options: { split: { type: 'string', default: 'test' }, activity: { type: 'string' } },
+});
+if (positionals.length !== 2 || !['tuning', 'test'].includes(split)) {
+  throw new Error('Usage: node scripts/hcd/quota/replay.mjs SAMPLES_JSON WINDOWS_JSON [--split tuning|test] [--activity ACTIVITY_JSON]');
 }
+const [samplesPath, windowsPath] = positionals;
 const samples = readExport(samplesPath);
 const summaries = readExport(windowsPath);
 const { exportAt, groupCount, tuningCount, eligible } = splitWindows(samples.data, summaries.data);
@@ -214,7 +219,10 @@ const history = split === 'tuning' ? eligible.slice(0, tuningCount) : eligible;
 const first = split === 'tuning' ? 0 : tuningCount;
 const evaluated = history.slice(first);
 const targets = evaluated.map(forecastTargets);
-const { predictions, first_warnings } = replayNative(history, first, targets);
+const activityContents = activityPath ? readFileSync(activityPath) : null;
+const activity = activityContents && indexActivity(JSON.parse(activityContents));
+const continuation = activity && evaluated.map((window) => continuationTargets(window, activity));
+const { predictions, first_warnings, continuation_predictions } = replayNative(history, first, targets, continuation);
 const m5 = forecastMetrics(evaluated, targets, predictions);
 const m6 = warningMetrics(evaluated, first_warnings);
 console.log(JSON.stringify({
@@ -230,4 +238,9 @@ console.log(JSON.stringify({
   evaluated_windows: evaluated.length,
   m5,
   m6,
+  ...(activity && {
+    activity_sha256: createHash('sha256').update(activityContents).digest('hex'),
+    activity_through: new Date(activity.through).toISOString(),
+    m5c: continuationMetrics(evaluated, continuation, continuation_predictions),
+  }),
 }, null, 2));
