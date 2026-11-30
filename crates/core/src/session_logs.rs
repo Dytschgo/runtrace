@@ -10,8 +10,30 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 mod request_usage;
 
+pub use request_usage::{RequestUsageProgress, RequestUsageState};
+
 pub fn collect_request_usage(c: &crate::config::Config, s: &Store) -> Result<usize> {
-    if crate::importer::pause_path(c).exists() || c.capture.default_policy == "disabled" {
+    scan_request_usage(c, s, &Default::default(), || true, |_| {})
+}
+
+pub fn scan_request_usage(
+    c: &crate::config::Config,
+    s: &Store,
+    writer: &std::sync::Mutex<()>,
+    running: impl Fn() -> bool + Sync,
+    mut report: impl FnMut(&RequestUsageProgress),
+) -> Result<usize> {
+    let pause = crate::importer::pause_path(c);
+    let running = || running() && !pause.exists();
+    if c.capture.default_policy == "disabled" || !running() {
+        report(&RequestUsageProgress {
+            state: if c.capture.default_policy == "disabled" {
+                RequestUsageState::Disabled
+            } else {
+                RequestUsageState::Paused
+            },
+            ..Default::default()
+        });
         return Ok(0);
     }
     let root = crate::config::fixture_env("REQUEST_USAGE_ROOT")
@@ -23,7 +45,14 @@ pub fn collect_request_usage(c: &crate::config::Config, s: &Store) -> Result<usi
         &c.source.instance_id,
         &root,
         std::path::Path::new(&c.source.sqlite_path),
+        writer,
+        running,
+        report,
     )
+}
+
+pub fn lower_request_usage_thread_priority() {
+    request_usage::lower_thread_priority();
 }
 
 pub(crate) use request_usage::audit as request_cost_audit;

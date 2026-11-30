@@ -2571,6 +2571,7 @@ dependencies = [
  "flate2",
  "hex",
  "keyring",
+ "libc",
  "memchr",
  "parquet",
  "proptest",

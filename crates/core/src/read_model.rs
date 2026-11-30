@@ -496,7 +496,7 @@ pub(crate) fn append_initial_records(
     refresh_prices(conn, ttl_changes(conn)?)
 }
 
-fn changed_records(conn: &Connection) -> Result<Vec<ChangedRecord>> {
+pub(crate) fn changed_records(conn: &Connection) -> Result<Vec<ChangedRecord>> {
     Ok(conn
         .prepare(
             "SELECT kind,instance_id,project_id,model,provider_family,at_us
@@ -515,7 +515,7 @@ fn changed_records(conn: &Connection) -> Result<Vec<ChangedRecord>> {
         .collect::<duckdb::Result<_>>()?)
 }
 
-fn ttl_changes(conn: &Connection) -> Result<bool> {
+pub(crate) fn ttl_changes(conn: &Connection) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM request_cost_evidence
              WHERE turn_id IN (SELECT id FROM analytics_changes) AND write_5m+write_1h>0)",
@@ -525,21 +525,31 @@ fn ttl_changes(conn: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn refresh_prices(conn: &Connection, refresh_ttl: bool) -> Result<()> {
+    let predicate = write_prices(conn, refresh_ttl)?;
+    rollups::finish_refresh(conn, predicate)
+}
+
+pub(crate) fn refresh_request_prices(conn: &Connection, refresh_ttl: bool) -> Result<()> {
+    let predicate = write_prices(conn, refresh_ttl)?;
+    rollups::refresh_costs(conn, predicate)
+}
+
+fn write_prices(conn: &Connection, refresh_ttl: bool) -> Result<&'static str> {
     // Evidence can change an inferred duration on another turn. Only turns
     // with cache writes can use that inference, even across archive segments.
     let changed = "id IN (SELECT id FROM analytics_changes)";
-    let affected = if refresh_ttl {
-        " OR id IN (SELECT id FROM analytics_records WHERE kind='model_turn' AND cache_write_tokens>0)"
+    let predicate = if refresh_ttl {
+        "id IN (SELECT id FROM analytics_changes)
+         OR id IN (SELECT id FROM analytics_records WHERE kind='model_turn' AND cache_write_tokens>0)"
     } else {
-        ""
+        changed
     };
-    let predicate = format!("{changed}{affected}");
     conn.execute_batch(&format!(
         "DELETE FROM analytics_costs WHERE {predicate};
          INSERT INTO analytics_costs {};",
         priced(&format!("kind='model_turn' AND ({predicate})")),
     ))?;
-    rollups::finish_refresh(conn, &predicate)
+    Ok(predicate)
 }
 
 pub(crate) fn purge(s: &Store, condition: &str, source: &str, ids: &[String]) -> Result<()> {

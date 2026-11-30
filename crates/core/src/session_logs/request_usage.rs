@@ -2,15 +2,13 @@
 use crate::{cost, privacy, storage::Store};
 use anyhow::Result;
 use duckdb::params;
-use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
-    io::{BufRead, BufReader, Seek, SeekFrom},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
+
+mod backfill;
+pub use backfill::{RequestUsageProgress, RequestUsageState};
+pub(super) use backfill::{collect, lower_thread_priority};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Provider {
@@ -376,309 +374,6 @@ fn fingerprint(turns: &[Turn], horizon: i64) -> String {
     privacy::hash(&serde_json::to_string(&keys).expect("serializable turn windows"))
 }
 
-fn scan(
-    s: &Store,
-    instance: &str,
-    provider: Provider,
-    path: &Path,
-    session: &str,
-    turns: &[Turn],
-    seen: &mut HashSet<String>,
-) -> Result<usize> {
-    let Ok(file) = File::open(path) else {
-        return Ok(0);
-    };
-    let Ok(meta) = file.metadata() else {
-        return Ok(0);
-    };
-    let file_key = privacy::hash(&format!("{instance}\0{}", path.to_string_lossy()));
-    if !seen.insert(file_key.clone()) {
-        return Ok(0);
-    }
-    let stored: Option<String> = s.conn.query_row(
-        "SELECT (SELECT cursor_json FROM request_cost_cursors WHERE instance_id=? AND file_key=?)",
-        params![instance, file_key],
-        |r| r.get(0),
-    )?;
-    let mut cursor: Cursor = stored
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
-    let created = meta.created().ok();
-    let modified = meta.modified().ok();
-    let compressed = path.extension().is_some_and(|x| x == "zst");
-    let muse = provider == Provider::Muse;
-    // A Muse journal has a native run ID and a terminal marker. Match by ID
-    // because journal writes can finish after the projected turn window.
-    let horizon = if muse {
-        i64::MAX
-    } else {
-        turns.iter().map(|t| t.end).max().unwrap_or_default()
-    };
-    const PARSER_VERSION: u32 = 4;
-    let reset = cursor.parser_version != PARSER_VERSION
-        || cursor.observed_len > meta.len()
-        || (!compressed && cursor.offset > meta.len())
-        || cursor.created != created
-        || (cursor.observed_len == meta.len() && cursor.modified != modified)
-        || cursor.price_version != cost::version()
-        || cursor.windows != fingerprint(turns, cursor.horizon)
-        || ((compressed || muse)
-            && (cursor.observed_len != meta.len() || cursor.horizon != horizon));
-    if reset {
-        cursor = Cursor {
-            parser_version: PARSER_VERSION,
-            created,
-            price_version: cost::version().into(),
-            ..Default::default()
-        };
-    }
-    if !reset && cursor.observed_len == meta.len() && cursor.horizon == horizon {
-        return Ok(0);
-    }
-    let mut reader: Box<dyn BufRead> = if compressed {
-        let Ok(decoder) = zstd::stream::read::Decoder::new(file) else {
-            return Ok(0);
-        };
-        Box::new(BufReader::new(decoder))
-    } else {
-        let mut reader = BufReader::new(file);
-        if reader.seek(SeekFrom::Start(cursor.offset)).is_err() {
-            return Ok(0);
-        }
-        Box::new(reader)
-    };
-    let mut line = Vec::new();
-    let mut updates: HashMap<usize, TurnUpdates> = HashMap::new();
-    let native_turns: HashMap<_, _> = turns
-        .iter()
-        .enumerate()
-        .filter_map(|(i, turn)| Some((turn.native_turn.as_deref()?, i)))
-        .collect();
-    let mut resume = None;
-    let markers: &[&[u8]] = match provider {
-        Provider::Codex => &[
-            b"\"token_count\"",
-            b"\"token_usage_record\"",
-            b"\"turn_context\"",
-            b"\"task_started\"",
-            b"\"task_complete\"",
-        ],
-        Provider::Claude => &[b"\"assistant\""],
-        Provider::Muse => &[b"\"model_completed\"", b"\"terminal\""],
-    };
-    let markers: Vec<_> = markers.iter().map(memmem::Finder::new).collect();
-    let mut parsed = 0;
-    loop {
-        line.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut line) else {
-            return Ok(0);
-        };
-        if n == 0 || line.last() != Some(&b'\n') {
-            break;
-        }
-        if !markers.iter().any(|marker| marker.find(&line).is_some()) {
-            cursor.offset += n as u64;
-            continue;
-        }
-        if muse {
-            if read_muse(&line, &native_turns, &mut updates).is_some() {
-                parsed += 1;
-            }
-            cursor.offset += n as u64;
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_slice::<Entry>(&line) {
-            if entry
-                .timestamp
-                .as_deref()
-                .and_then(time)
-                .is_some_and(|at| at > horizon)
-            {
-                if provider != Provider::Codex || native_turns.is_empty() {
-                    break;
-                }
-                // Native Codex records can arrive after the T3 window has
-                // closed. Keep the offset before the tail so the next pass
-                // can attach rows for turns that are still open today.
-                if resume.is_none() {
-                    resume = Some(cursor.clone());
-                }
-            }
-            if provider == Provider::Codex && entry.kind == "token_usage_record" {
-                if let Some((index, request)) =
-                    read_codex_native(entry, &cursor.model, &native_turns)
-                {
-                    updates.entry(index).or_default().requests.push(request);
-                    parsed += 1;
-                }
-                cursor.offset += n as u64;
-                continue;
-            }
-            let request = match provider {
-                Provider::Codex => read_codex(entry, &mut cursor),
-                Provider::Claude => read_claude(entry, session),
-                Provider::Muse => unreachable!(),
-            };
-            if let Some(mut req) = request
-                && let Some(at) = time(&req.at)
-            {
-                let mut matched = turns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, turn)| turn.start <= at && at <= turn.end);
-                let window = matched
-                    .next()
-                    .filter(|_| matched.next().is_none())
-                    .map(|(i, _)| i);
-                let task = if provider == Provider::Codex {
-                    cursor
-                        .active_task
-                        .as_deref()
-                        .and_then(|id| native_turns.get(id))
-                        .copied()
-                } else {
-                    None
-                };
-                req.task_match = task.is_some();
-                req.window_match = window.is_some() && (task.is_none() || task == window);
-                if let Some(index) = task.or(window) {
-                    updates.entry(index).or_default().requests.push(req);
-                    parsed += 1;
-                }
-            }
-        }
-        cursor.offset += n as u64;
-    }
-    if let Some(before_tail) = resume {
-        cursor = before_tail;
-    }
-    cursor.horizon = horizon;
-    cursor.observed_len = meta.len();
-    cursor.modified = modified;
-    cursor.windows = fingerprint(turns, horizon);
-    let tx = s.conn.unchecked_transaction()?;
-    let mut changed_turns = Vec::new();
-    if s.analytics_ready() && reset {
-        changed_turns = tx
-            .prepare("SELECT turn_id FROM request_cost_evidence WHERE file_key=?")?
-            .query_map([&file_key], |row| row.get(0))?
-            .collect::<duckdb::Result<_>>()?;
-    }
-    if reset {
-        tx.execute(
-            "DELETE FROM request_cost_evidence WHERE file_key=?",
-            [&file_key],
-        )?;
-    }
-    for (index, added) in updates {
-        if added.requests.is_empty() || (muse && !added.terminal) {
-            continue;
-        }
-        let turn = &turns[index];
-        changed_turns.push(turn.id.clone());
-        let existing: Option<String> = if reset {
-            None
-        } else {
-            tx.prepare_cached(
-                "SELECT (SELECT coalesce(alternative_requests_json,requests_json)
-                  FROM request_cost_evidence WHERE turn_id=? AND file_key=? AND payload_hash=?)",
-            )?
-            .query_row(params![turn.id, file_key, turn.revision], |r| r.get(0))?
-        };
-        let old: Vec<Request> = existing
-            .map(|v| serde_json::from_str(&v))
-            .transpose()?
-            .unwrap_or_default();
-        let mut by_id = HashMap::<String, Request>::new();
-        for mut req in old.into_iter().chain(added.requests) {
-            if let Some(previous) = by_id.get(&req.id) {
-                // A Claude API message may be repeated for several content blocks.
-                if previous.tokens[3] > req.tokens[3] {
-                    continue;
-                }
-                if time(&previous.at) < time(&req.at) {
-                    req.at.clone_from(&previous.at);
-                }
-            }
-            by_id.insert(req.id.clone(), req);
-        }
-        let mut requests: Vec<_> = by_id.into_values().collect();
-        requests.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(a.id.cmp(&b.id)));
-        let mut alternatives = None;
-        if provider == Provider::Codex {
-            // A root ID can also label child responses. Try the direct rows
-            // first, then the full native group. The two sources overlap:
-            // consider rollout tasks and the window independently.
-            let groups: [fn(&Request) -> bool; 4] = [
-                |req: &Request| req.direct_match,
-                |req: &Request| req.native_match,
-                |req: &Request| req.task_match,
-                |req: &Request| req.window_match,
-            ];
-            let mut selected = Vec::new();
-            for filter in groups {
-                let group: Vec<_> = requests.iter().filter(|req| filter(req)).cloned().collect();
-                if reconciles(turn, &group) {
-                    selected = group;
-                    break;
-                }
-                if selected.is_empty() {
-                    selected = group;
-                }
-            }
-            if requests.len() != selected.len() {
-                alternatives = Some(serde_json::to_string(&requests)?);
-            }
-            requests = selected;
-        }
-        let reconciled = reconciles(turn, &requests);
-        let result = reconciled
-            .then(|| price_requests(turn, &requests))
-            .flatten();
-        let units = result
-            .map(|(_, units, _)| serde_json::to_string(&units))
-            .transpose()?;
-        let [write_5m, write_1h] = if reconciled {
-            requests
-                .iter()
-                .filter_map(|req| Some((req.tokens[2], req.cache_write_1h?)))
-                .fold([0, 0], |[m, h], (writes, hour)| {
-                    [m + writes - hour, h + hour]
-                })
-        } else {
-            [0, 0]
-        };
-        tx.prepare_cached("INSERT INTO request_cost_evidence
-            (turn_id,payload_hash,price_version,file_key,requests_json,tier,units,reconciled,
-             write_5m,write_1h,unknown_ttl_units,alternative_requests_json)
-            SELECT ?,?,?,?,?,?,?::BIGINT[],?,?,?,?,?
-            WHERE NOT EXISTS (SELECT 1 FROM tombstones WHERE scope='record' AND source_id=?)
-            ON CONFLICT(turn_id) DO UPDATE SET payload_hash=excluded.payload_hash,price_version=excluded.price_version,
-              file_key=excluded.file_key,requests_json=excluded.requests_json,tier=excluded.tier,units=excluded.units,
-              reconciled=excluded.reconciled,write_5m=excluded.write_5m,write_1h=excluded.write_1h,
-              unknown_ttl_units=excluded.unknown_ttl_units,alternative_requests_json=excluded.alternative_requests_json
-            WHERE request_cost_evidence.file_key=excluded.file_key OR request_cost_evidence.units IS NULL
-              OR request_cost_evidence.payload_hash<>excluded.payload_hash
-              OR request_cost_evidence.price_version<>excluded.price_version")?.execute(
-            params![turn.id, turn.revision, cost::version(), file_key, serde_json::to_string(&requests)?,
-                result.map(|(tier,_,_)| tier), units, reconciled, write_5m, write_1h,
-                result.map_or(0, |(_,_,delta)| delta), alternatives, turn.id])?;
-    }
-    tx.execute("INSERT INTO request_cost_cursors VALUES (?,?,?) ON CONFLICT(instance_id,file_key) DO UPDATE SET cursor_json=excluded.cursor_json",
-        params![instance, file_key, serde_json::to_string(&cursor)?])?;
-    if s.analytics_ready() && !changed_turns.is_empty() {
-        crate::read_model::stage(&tx, &changed_turns)?;
-        crate::rollups::start_refresh(&tx)?;
-        crate::read_model::refresh_prices(&tx, true)?;
-    }
-    if changed_turns.is_empty() {
-        tx.commit()?;
-    } else {
-        s.commit_read_model(tx)?;
-    }
-    Ok(parsed)
-}
-
 fn provider(id: &str) -> Option<(Provider, &str)> {
     let (driver, session) = id
         .strip_prefix("provider-thread:provider:")?
@@ -690,147 +385,6 @@ fn provider(id: &str) -> Option<(Provider, &str)> {
         _ => return None,
     };
     Some((driver, session))
-}
-
-pub(super) fn collect(s: &Store, instance: &str, home: &Path, source: &Path) -> Result<usize> {
-    let roots = [
-        (".codex/sessions", Provider::Codex),
-        (".codex/archived_sessions", Provider::Codex),
-        (".codex-meta/sessions", Provider::Codex),
-        (".codex-meta/archived_sessions", Provider::Codex),
-        (".codex-ollama/sessions", Provider::Codex),
-        (".codex-ollama/archived_sessions", Provider::Codex),
-        (".claude/projects", Provider::Claude),
-        (".local/share/muse/sessions", Provider::Muse),
-    ];
-    if !roots.iter().any(|(root, _)| home.join(root).is_dir()) {
-        return Ok(0);
-    }
-    let aliases = session_aliases(source);
-    let mut by_session: HashMap<(Provider, String), Vec<Turn>> = HashMap::new();
-    let snapshot = crate::cold::read_selected(
-        s,
-        &["records"],
-        &crate::cold::RecordScope {
-            kinds: &["model_turn"],
-            materialized: s.analytics_ready(),
-            ..Default::default()
-        },
-    )?;
-    let mut stmt = s.conn.prepare("SELECT id,payload_hash,thread_id,project_id,
-        json_extract_string(preview_doc,'$.provider_thread_id'),
-        json_extract_string(preview_doc,'$.started_at'),json_extract_string(preview_doc,'$.completed_at'),
-        coalesce(resolved_model,model,''),input_tokens,coalesce(cached_input_tokens,0),coalesce(cache_write_tokens,0),
-        output_tokens,coalesce(reasoning_tokens,0),json_extract_string(preview_doc,'$.native_turn_id')
-      FROM records WHERE instance_id=? AND kind='model_turn' AND capture_source IS DISTINCT FROM 'session_logs'
-        AND (usage_status='complete' OR (usage_status='partial' AND agent_provider='muse'))
-        AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL
-        AND project_id NOT IN (SELECT substr(key,9) FROM settings WHERE starts_with(key,'privacy:') AND value='disabled')")?;
-    let mut rows = stmt.query([instance])?;
-    while let Some(r) = rows.next()? {
-        let Some(id) = r.get::<_, Option<String>>(4)? else {
-            continue;
-        };
-        let Some((provider, native)) = provider(&id) else {
-            continue;
-        };
-        let thread: String = r.get(2)?;
-        let session = if native_id(native) {
-            native
-        } else if let Some(alias) = aliases.get(&(thread, id.clone())) {
-            alias
-        } else {
-            continue;
-        };
-        let Some(start) = r.get::<_, Option<String>>(5)?.as_deref().and_then(time) else {
-            continue;
-        };
-        let Some(end) = r.get::<_, Option<String>>(6)?.as_deref().and_then(time) else {
-            continue;
-        };
-        if start > end {
-            continue;
-        }
-        by_session
-            .entry((provider, session.to_ascii_lowercase()))
-            .or_default()
-            .push(Turn {
-                id: r.get(0)?,
-                revision: r.get(1)?,
-                start,
-                end,
-                model: r.get(7)?,
-                tokens: [r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?, r.get(12)?],
-                native_turn: r.get(13)?,
-            });
-    }
-    drop(rows);
-    drop(stmt);
-    drop(snapshot);
-    if by_session.is_empty() {
-        return Ok(0);
-    }
-    let mut parsed = 0;
-    let mut seen = HashSet::new();
-    for (root, driver) in roots {
-        let mut paths = Vec::new();
-        let dir = home.join(root);
-        crate::quota_sources::files_with_extension(&dir, "jsonl", &mut paths);
-        if driver == Provider::Codex {
-            crate::quota_sources::files_with_extension(&dir, "zst", &mut paths);
-        }
-        paths.sort_unstable();
-        for path in paths {
-            let Some(stem) = path.file_stem().and_then(|v| v.to_str()) else {
-                continue;
-            };
-            let stem = stem.strip_suffix(".jsonl").unwrap_or(stem);
-            let session = match driver {
-                Provider::Codex => stem
-                    .strip_prefix("rollout-")
-                    .and_then(|s| s.get(s.len().saturating_sub(36)..)),
-                Provider::Claude => Some(stem),
-                Provider::Muse if stem == "session" => path
-                    .ancestors()
-                    .skip(1)
-                    .filter_map(|part| part.file_name()?.to_str())
-                    .find(|id| by_session.contains_key(&(driver, id.to_ascii_lowercase()))),
-                Provider::Muse => None,
-            };
-            if let Some(session) = session.filter(|s| native_id(s))
-                && let Some(turns) = by_session.get(&(driver, session.to_ascii_lowercase()))
-            {
-                parsed += scan(s, instance, driver, &path, session, turns, &mut seen)?;
-            }
-        }
-    }
-    Ok(parsed)
-}
-
-// A pending provider thread is only usable when the source still associates
-// that very same provider thread with its native session ID.
-fn session_aliases(source: &Path) -> HashMap<(String, String), String> {
-    fn read(source: &Path) -> rusqlite::Result<HashMap<(String, String), String>> {
-        let conn = rusqlite::Connection::open_with_flags(
-            source,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        let mut stmt = conn.prepare(
-            "SELECT thread_id,provider_thread_id,
-            json_extract(payload_json,'$.nativeThreadRef.nativeId')
-            FROM orchestration_v2_projection_provider_threads
-            WHERE json_extract(payload_json,'$.nativeThreadRef.strength')='strong'",
-        )?;
-        let mut aliases = HashMap::new();
-        for row in stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, String>(2)?)))? {
-            let (key, session) = row?;
-            if native_id(&session) {
-                aliases.insert(key, session);
-            }
-        }
-        Ok(aliases)
-    }
-    read(source).unwrap_or_default()
 }
 
 pub(crate) fn audit(s: &Store, turn_id: &str) -> Result<Value> {
@@ -871,6 +425,7 @@ pub(crate) fn audit(s: &Store, turn_id: &str) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::{analytics, config};
+    use std::fs::File;
 
     const AT: &str = "2026-11-29T12:01:00Z";
     const SESSION: &str = "01840000-0000-7000-8000-000000000001";
@@ -992,8 +547,18 @@ mod tests {
         writeln!(file, "{}", usage(200000)).unwrap();
         writeln!(file, "{}", usage(200000)).unwrap();
         write!(file, "{}", usage(400000)).unwrap();
-        let refresh =
-            || collect(&s, "test", tmp.path(), &tmp.path().join("missing.sqlite")).unwrap();
+        let refresh = || {
+            collect(
+                &s,
+                "test",
+                tmp.path(),
+                &tmp.path().join("missing.sqlite"),
+                &Default::default(),
+                || true,
+                |_| {},
+            )
+            .unwrap()
+        };
         assert_eq!(refresh(), 1);
         let query = || analytics::query(&s, "model-turns", &Default::default()).unwrap();
         assert_eq!(query()["data"][0]["data"]["cost_status"], "estimated_tier");
@@ -1005,6 +570,13 @@ mod tests {
             result,
             analytics::query(&raw, "model-turns", &Default::default()).unwrap()
         );
+        for route in ["cost/coverage", "activity/hourly"] {
+            assert_eq!(
+                analytics::query(&s, route, &Default::default()).unwrap(),
+                analytics::query(&raw, route, &Default::default()).unwrap(),
+                "{route}"
+            );
+        }
         let row = &result["data"][0];
         assert_eq!(row["data"]["price_tier"], "standard");
         assert_eq!(row["data"]["cost_status"], "priced");
@@ -1045,16 +617,7 @@ mod tests {
             native_turn: Some("task".into()),
         };
         assert_eq!(
-            scan(
-                &s,
-                "test",
-                Provider::Codex,
-                &file,
-                SESSION,
-                &[turn],
-                &mut HashSet::new()
-            )
-            .unwrap(),
+            backfill::scan_test_file(&s, file, turn, SESSION).unwrap(),
             2
         );
         let (reconciled, requests): (bool, String) = s
@@ -1070,6 +633,134 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].task_match);
         assert!(!requests[0].window_match);
+    }
+
+    #[test]
+    fn newest_session_commits_first_and_a_restart_keeps_exact_evidence() {
+        use crate::session_logs::RequestUsageState;
+        use std::{
+            fs::FileTimes,
+            io::Write,
+            sync::atomic::{AtomicBool, Ordering},
+            time::{Duration, UNIX_EPOCH},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let c: config::Config = toml::from_str(&config::default_config(tmp.path())).unwrap();
+        let store = Store::open(&c).unwrap();
+        let old_session = "01840000-0000-7000-8000-000000000002";
+        let old_at = "2026-11-22T12:01:00Z";
+        for (session, at) in [(SESSION, AT), (old_session, old_at)] {
+            store.put("test","model_turn",session,"p","t","r",at,at,"partial","fixture",json!({
+                "provider_thread_id":format!("provider-thread:provider:claudeAgent:native-thread:{session}"),
+                "started_at":at,"completed_at":at,"model":"claude-opus-5-5","usage_status":"complete",
+                "input_tokens":100,"output_tokens":20
+            })).unwrap();
+        }
+        store.enable_analytics().unwrap();
+        for (folder, session, at, modified) in [
+            ("a", SESSION, AT, 200),
+            ("z", SESSION, AT, 300),
+            ("a", old_session, old_at, 100),
+        ] {
+            let folder_path = tmp.path().join(".claude/projects").join(folder);
+            std::fs::create_dir_all(&folder_path).unwrap();
+            let mut file = File::create(folder_path.join(format!("{session}.jsonl"))).unwrap();
+            writeln!(
+                file,
+                "{}",
+                json!({
+                    "type":"assistant","sessionId":session,"timestamp":at,
+                    "message":{"id":folder,"model":"claude-opus-5-5",
+                               "usage":{"input_tokens":100,"output_tokens":20}}
+                })
+            )
+            .unwrap();
+            file.set_times(
+                FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(modified)),
+            )
+            .unwrap();
+        }
+        let source = tmp.path().join("missing.sqlite");
+        let stop = AtomicBool::new(false);
+        let mut latest = RequestUsageProgress::default();
+        let first = collect(
+            &store,
+            "test",
+            tmp.path(),
+            &source,
+            &Default::default(),
+            || !stop.load(Ordering::Relaxed),
+            |progress| {
+                latest = progress.clone();
+                if progress.files_done == 1 {
+                    stop.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(latest.state, RequestUsageState::Paused);
+        assert_eq!(
+            (
+                latest.files_done,
+                latest.files_total,
+                latest.turns_exactly_priced
+            ),
+            (1, 3, 1)
+        );
+        let get = |store: &Store, session: &str| {
+            let id = crate::storage::id("test", "model_turn", session);
+            store
+                .conn
+                .prepare("SELECT requests_json FROM request_cost_evidence WHERE turn_id=?")
+                .unwrap()
+                .query_row([id], |r| r.get::<_, String>(0))
+                .ok()
+        };
+        let exact = get(&store, SESSION).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&exact).unwrap()[0]["id"], "a");
+        assert!(get(&store, old_session).is_none());
+        drop(store);
+        let store = Store::open(&c).unwrap();
+        let restart = collect(
+            &store,
+            "test",
+            tmp.path(),
+            &source,
+            &Default::default(),
+            || true,
+            |progress| latest = progress.clone(),
+        )
+        .unwrap();
+        assert_eq!(restart, 2);
+        assert_eq!(latest.state, RequestUsageState::Complete);
+        assert_eq!(
+            (
+                latest.files_done,
+                latest.files_total,
+                latest.turns_exactly_priced
+            ),
+            (3, 3, 2)
+        );
+        assert_eq!(get(&store, SESSION).unwrap(), exact);
+        assert!(get(&store, old_session).is_some());
+        assert_eq!(
+            latest.oldest_covered_at.unwrap().timestamp_micros(),
+            time(old_at).unwrap()
+        );
+        assert_eq!(
+            collect(
+                &store,
+                "test",
+                tmp.path(),
+                &source,
+                &Default::default(),
+                || true,
+                |_| {}
+            )
+            .unwrap(),
+            0,
+        );
     }
 
     #[test]
@@ -1107,8 +798,18 @@ mod tests {
             })
         )
         .unwrap();
-        let refresh =
-            || collect(&s, "test", tmp.path(), &tmp.path().join("missing.sqlite")).unwrap();
+        let refresh = || {
+            collect(
+                &s,
+                "test",
+                tmp.path(),
+                &tmp.path().join("missing.sqlite"),
+                &Default::default(),
+                || true,
+                |_| {},
+            )
+            .unwrap()
+        };
         assert_eq!(refresh(), 2);
         assert_eq!(refresh(), 0);
         let result = analytics::query(&s, "model-turns", &Default::default()).unwrap();

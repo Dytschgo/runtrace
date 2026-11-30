@@ -171,6 +171,35 @@ pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Resul
     search_index::refresh(conn)
 }
 
+/// Evidence changes only turn prices. Keep the other hourly rows, thread
+/// metadata, storage sizes, run status keys and search postings intact.
+pub(crate) fn refresh_costs(conn: &duckdb::Connection, repriced: &str) -> Result<()> {
+    let dirty_hours = "kind='model_turn' AND EXISTS(
+        SELECT 1 FROM request_price_hours d WHERE a.bucket IS NOT DISTINCT FROM d.bucket
+          AND a.instance_id=d.instance_id AND a.project_id IS NOT DISTINCT FROM d.project_id)";
+    let dirty_threads =
+        "(instance_id,thread_id) IN (SELECT instance_id,thread_id FROM request_price_threads)";
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE request_price_hours AS
+           SELECT DISTINCT {COORDINATES} FROM analytics_records WHERE kind='model_turn' AND ({repriced});
+         CREATE OR REPLACE TEMP TABLE request_price_threads AS
+           SELECT DISTINCT instance_id,thread_id FROM analytics_records WHERE kind='model_turn' AND ({repriced});
+         DELETE FROM analytics_hours a WHERE {dirty_hours};
+         INSERT INTO analytics_hours {};
+         DELETE FROM analytics_status_hours a WHERE {dirty_hours};
+         INSERT INTO analytics_status_hours {};
+         DELETE FROM analytics_thread_costs WHERE {dirty_threads};
+         INSERT INTO analytics_thread_costs {};
+         DELETE FROM analytics_status_thread_costs WHERE {dirty_threads};
+         INSERT INTO analytics_status_thread_costs {}",
+        summarize(PRICED_RECORDS, &dirty_hours.replace("a.", "r."), None, false),
+        summarize(&status_source(&dirty_hours.replace("a.", "r.")), "true", None, true),
+        summarize_thread_costs(PRICED_RECORDS, dirty_threads, false),
+        summarize_thread_costs(&status_source(&format!("kind='model_turn' AND {dirty_threads}")), "true", true),
+    ))?;
+    Ok(())
+}
+
 fn summarize_thread_costs(source: &str, predicate: &str, status: bool) -> String {
     let status_dimension = if status { ",run_status_mask" } else { "" };
     format!(
