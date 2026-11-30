@@ -69,7 +69,7 @@ impl Drop for Background<'_> {
         let mut state = self.0.state.lock().unwrap();
         state.jobs -= 1;
         if state.idle && state.jobs == 0 {
-            state.park(&self.0.config);
+            state.park(&self.0.config, false);
         }
         self.0.job_done.notify_one();
     }
@@ -160,8 +160,8 @@ impl Memory {
         }
         if state.idle {
             if state.disconnected {
-                // A store that refused to release its indexes gets the normal
-                // bounded working budget, then disconnects again between jobs.
+                // Use the configured working budget for one idle job, then
+                // disconnect again so native allocations can be reclaimed.
                 state.wake(&self.config, 1)?;
             } else if let Err(error) = state.limit(self.active_mb.min(BACKGROUND_MB)) {
                 tracing::warn!(operation = "idle_background_limit", limit_mb = state.limit_mb, %error);
@@ -234,7 +234,7 @@ impl Memory {
             tracing::warn!(operation = "idle_threads", %error);
         }
         state.idle = true;
-        state.park(&self.config);
+        state.park(&self.config, true);
         self.activity.send_modify(|mode| mode.idle = true);
     }
 }
@@ -269,17 +269,26 @@ impl State {
         Ok(())
     }
 
-    fn park(&mut self, config: &Config) {
+    fn park(&mut self, config: &Config, entering_idle: bool) {
         self.control.analytics_revision().release_history();
-        let target = config.storage.memory_limit_mb.min(PARKED_MB);
-        self.idle_limit_error = self.limit(target).err().map(|error| error.to_string());
-        if let Some(error) = &self.idle_limit_error {
-            tracing::warn!(operation = "idle_release", requested_mb = target, limit_mb = self.limit_mb, %error);
-            if config.storage.duckdb_path != ":memory:" {
-                match self.control.disconnect_idle() {
-                    Ok(()) => self.disconnected = true,
-                    Err(error) => tracing::warn!(operation = "idle_disconnect", %error),
-                }
+        let file_backed = config.storage.duckdb_path != ":memory:";
+        if entering_idle || !file_backed {
+            let target = config.storage.memory_limit_mb.min(PARKED_MB);
+            self.idle_limit_error = self.limit(target).err().map(|error| error.to_string());
+            if let Some(error) = &self.idle_limit_error {
+                tracing::warn!(operation = "idle_release", requested_mb = target, limit_mb = self.limit_mb, %error);
+            }
+        }
+        // The buffer limit excludes native allocations that can stay resident
+        // even after DuckDB accepts 32 MB. Close the instance after checkpointing
+        // with the normal budget so these allocations can be reclaimed too.
+        if file_backed {
+            let result = self
+                .limit(config.storage.memory_limit_mb)
+                .and_then(|_| self.control.disconnect_idle());
+            match result {
+                Ok(()) => self.disconnected = true,
+                Err(error) => tracing::warn!(operation = "idle_disconnect", %error),
             }
         }
         release_heap();
@@ -404,7 +413,8 @@ mod tests {
         memory.release_if_quiet(|| queries.release());
         let idle = memory.report();
         assert_eq!(idle.memory_mode, "idle");
-        assert_eq!(idle.duckdb_memory_limit_mb, Some(PARKED_MB));
+        assert_eq!(idle.duckdb_memory_limit_mb, None);
+        assert_eq!(idle.duckdb_idle_limit_error, None);
 
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut requests = tokio::task::JoinSet::new();
