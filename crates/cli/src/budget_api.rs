@@ -1,5 +1,5 @@
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Query, State},
     http::StatusCode,
     routing::{get, post},
@@ -14,16 +14,23 @@ use t3ui_core::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::memory::RequestUse;
+
 type Ledger = Arc<Mutex<Budget>>;
 type Reply = (StatusCode, Json<Value>);
+type Admission = (Check, oneshot::Sender<Value>, RequestUse);
 
 #[derive(Clone)]
 struct Shared {
     ledger: Ledger,
-    checks: mpsc::Sender<(Check, oneshot::Sender<Value>)>,
+    checks: mpsc::Sender<Admission>,
 }
 
-pub fn routes(store: Store, config: &Config, quota_cache: QuotaCache) -> anyhow::Result<Router> {
+pub fn routes(
+    store: Store,
+    config: &Config,
+    quota_cache: QuotaCache,
+) -> anyhow::Result<(Router, impl Fn() + use<>)> {
     let mut budget = Budget::new(
         store,
         config.budget.clone(),
@@ -35,13 +42,20 @@ pub fn routes(store: Store, config: &Config, quota_cache: QuotaCache) -> anyhow:
     let ledger = Arc::new(Mutex::new(budget));
     let (checks, receiver) = mpsc::channel(128);
     tokio::spawn(admissions(ledger.clone(), receiver));
-    Ok(Router::new()
+    let idle_ledger = ledger.clone();
+    let router = Router::new()
         .route("/api/v1/budget", get(policy).put(set_policy))
         .route("/api/v1/budget/status", get(status))
         .route("/api/v1/budget/can-i-spend", post(check))
         .route("/api/v1/budget/report-spend", post(report))
         .route("/api/v1/budget/release", post(release))
-        .with_state(Shared { ledger, checks }))
+        .with_state(Shared { ledger, checks });
+    Ok((router, move || {
+        idle_ledger
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .release_caches();
+    }))
 }
 
 #[derive(Deserialize)]
@@ -52,40 +66,52 @@ struct StatusQuery {
     limit: Option<usize>,
 }
 
-async fn status(State(state): State<Shared>, Query(query): Query<StatusQuery>) -> Reply {
+async fn status(
+    State(state): State<Shared>,
+    Extension(usage): Extension<RequestUse>,
+    Query(query): Query<StatusQuery>,
+) -> Reply {
     let limit = query.limit.unwrap_or(20);
     if limit > MAX_RECENT_DECISIONS {
         return invalid(format!("limit must be at most {MAX_RECENT_DECISIONS}"));
     }
-    run(state.ledger, move |budget| {
+    run(state.ledger, usage, move |budget| {
         budget.status(query.thread_id, query.session_id, limit)
     })
     .await
 }
 
-async fn policy(State(state): State<Shared>) -> Reply {
-    run(state.ledger, |budget| {
+async fn policy(State(state): State<Shared>, Extension(usage): Extension<RequestUse>) -> Reply {
+    run(state.ledger, usage, |budget| {
         Ok(serde_json::to_value(budget.policy()?)?)
     })
     .await
 }
 
-async fn set_policy(State(state): State<Shared>, Json(policy): Json<Policy>) -> Reply {
+async fn set_policy(
+    State(state): State<Shared>,
+    Extension(usage): Extension<RequestUse>,
+    Json(policy): Json<Policy>,
+) -> Reply {
     if let Err(error) = policy.validate() {
         return invalid(error);
     }
-    run(state.ledger, |budget| {
+    run(state.ledger, usage, |budget| {
         Ok(serde_json::to_value(budget.set_policy(policy)?)?)
     })
     .await
 }
 
-async fn check(State(state): State<Shared>, Json(request): Json<Check>) -> Reply {
+async fn check(
+    State(state): State<Shared>,
+    Extension(usage): Extension<RequestUse>,
+    Json(request): Json<Check>,
+) -> Reply {
     if let Err(error) = request.validate() {
         return invalid(error);
     }
     let (respond, result) = oneshot::channel();
-    if state.checks.try_send((request, respond)).is_err() {
+    if state.checks.try_send((request, respond, usage)).is_err() {
         return unavailable();
     }
     match result.await {
@@ -94,7 +120,7 @@ async fn check(State(state): State<Shared>, Json(request): Json<Check>) -> Reply
     }
 }
 
-async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<(Check, oneshot::Sender<Value>)>) {
+async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<Admission>) {
     while let Some(first) = pending.recv().await {
         let mut batch = vec![first];
         // Batch requests already reaching the queue without a timer tick.
@@ -103,32 +129,39 @@ async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<(Check, oneshot:
             let Ok(next) = pending.try_recv() else { break };
             batch.push(next);
         }
-        let (checks, replies): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let (checks, replies): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .map(|(check, reply, usage)| (check, (reply, usage)))
+            .unzip();
         let ledger = ledger.clone();
         let result = tokio::task::spawn_blocking(move || {
-            ledger
+            let decisions = ledger
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?
-                .check_batch(checks)
+                .check_batch(checks)?;
+            for ((reply, _usage), decision) in replies.into_iter().zip(decisions) {
+                let _ = reply.send(decision);
+            }
+            Ok::<_, anyhow::Error>(())
         })
         .await;
         match result {
-            Ok(Ok(decisions)) => {
-                for (reply, decision) in replies.into_iter().zip(decisions) {
-                    let _ = reply.send(decision);
-                }
-            }
+            Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(operation = "budget_check", error = %error),
             Err(error) => tracing::warn!(operation = "budget_check", error = %error),
         }
     }
 }
 
-async fn report(State(state): State<Shared>, Json(request): Json<Finish>) -> Reply {
+async fn report(
+    State(state): State<Shared>,
+    Extension(usage): Extension<RequestUse>,
+    Json(request): Json<Finish>,
+) -> Reply {
     if request.actual.is_none() {
         return invalid("Supply actual spend amounts");
     }
-    finish(state.ledger, request).await
+    finish(state.ledger, usage, request).await
 }
 
 #[derive(Deserialize)]
@@ -137,9 +170,14 @@ struct Release {
     reservation_id: String,
 }
 
-async fn release(State(state): State<Shared>, Json(request): Json<Release>) -> Reply {
+async fn release(
+    State(state): State<Shared>,
+    Extension(usage): Extension<RequestUse>,
+    Json(request): Json<Release>,
+) -> Reply {
     finish(
         state.ledger,
+        usage,
         Finish {
             reservation_id: request.reservation_id,
             actual: None,
@@ -149,11 +187,12 @@ async fn release(State(state): State<Shared>, Json(request): Json<Release>) -> R
     .await
 }
 
-async fn finish(state: Ledger, request: Finish) -> Reply {
+async fn finish(state: Ledger, usage: RequestUse, request: Finish) -> Reply {
     if let Err(error) = request.validate() {
         return invalid(error);
     }
     let result = tokio::task::spawn_blocking(move || {
+        let _usage = usage;
         state
             .lock()
             .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?
@@ -189,9 +228,11 @@ fn unavailable() -> Reply {
 
 async fn run(
     state: Ledger,
+    usage: RequestUse,
     f: impl FnOnce(&mut Budget) -> anyhow::Result<Value> + Send + 'static,
 ) -> Reply {
     let result = tokio::task::spawn_blocking(move || {
+        let _usage = usage;
         let mut budget = state
             .lock()
             .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?;

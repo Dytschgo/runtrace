@@ -7,6 +7,9 @@ use t3ui_core::{
     storage::{Store, clock},
 };
 
+use crate::memory::{Memory, RequestUse};
+use std::sync::{Arc, Mutex};
+
 pub fn run(c: &Config, s: &Store) -> Result<Value> {
     let now = clock();
     // Choices saved from the dashboard take precedence over [quota] in config.toml.
@@ -36,9 +39,24 @@ pub fn run(c: &Config, s: &Store) -> Result<Value> {
 /// Work on the store for one notification-settings request, run off the async runtime.
 type SettingsJob = Box<dyn FnOnce(&Store) -> Result<Value> + Send>;
 
-pub fn routes(store: Store, config: t3ui_core::config::Quota) -> axum::Router {
+struct SettingsAccess {
+    memory: Arc<Memory>,
+    serial: Mutex<()>,
+}
+
+impl SettingsAccess {
+    fn run(&self, job: SettingsJob) -> Result<Value> {
+        let _serial = self
+            .serial
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Quota store lock unavailable"))?;
+        job(&self.memory.connect()?)
+    }
+}
+
+pub fn routes(memory: Arc<Memory>, config: t3ui_core::config::Quota) -> axum::Router {
     use axum::{
-        Json,
+        Extension, Json,
         http::StatusCode,
         routing::{get, post},
     };
@@ -47,17 +65,18 @@ pub fn routes(store: Store, config: t3ui_core::config::Quota) -> axum::Router {
     struct Snooze {
         provider: String,
     }
-    let store = std::sync::Arc::new(std::sync::Mutex::new(store));
+    let access = Arc::new(SettingsAccess {
+        memory,
+        serial: Mutex::new(()),
+    });
     // Notification choices: read, save (validated, stored in the database) or return to config.toml.
     let settings = {
-        let (read, write, reset) = (store.clone(), store.clone(), store.clone());
+        let (read, write, reset) = (access.clone(), access.clone(), access.clone());
         let (read_config, write_config, reset_config) = (config.clone(), config.clone(), config);
-        let blocking = |store: std::sync::Arc<std::sync::Mutex<Store>>, job: SettingsJob| async move {
+        let blocking = |access: Arc<SettingsAccess>, usage: RequestUse, job: SettingsJob| async move {
             match tokio::task::spawn_blocking(move || {
-                let store = store
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("Quota store lock unavailable"))?;
-                job(&store)
+                let _usage = usage;
+                access.run(job)
             })
             .await
             {
@@ -68,16 +87,17 @@ pub fn routes(store: Store, config: t3ui_core::config::Quota) -> axum::Router {
                 ),
             }
         };
-        get(move || {
+        get(move |Extension(usage): Extension<RequestUse>| {
             let store = read.clone();
             let config = read_config.clone();
             blocking(
                 store,
+                usage,
                 Box::new(move |s: &Store| quota_alerts::settings_report(s, &config, clock().timestamp_millis())),
             )
         })
         .put(
-            move |Json(request): Json<quota_alerts::NotificationSettings>| {
+            move |Extension(usage): Extension<RequestUse>, Json(request): Json<quota_alerts::NotificationSettings>| {
                 let store = write.clone();
                 let config = write_config.clone();
                 async move {
@@ -89,6 +109,7 @@ pub fn routes(store: Store, config: t3ui_core::config::Quota) -> axum::Router {
                     }
                     blocking(
                         store,
+                        usage,
                         Box::new(move |s| {
                             quota_alerts::save_settings(s, &request)?;
                             quota_alerts::settings_report(s, &config, clock().timestamp_millis())
@@ -98,11 +119,12 @@ pub fn routes(store: Store, config: t3ui_core::config::Quota) -> axum::Router {
                 }
             },
         )
-        .delete(move || {
+        .delete(move |Extension(usage): Extension<RequestUse>| {
             let store = reset.clone();
             let config = reset_config.clone();
             blocking(
                 store,
+                usage,
                 Box::new(move |s| {
                     quota_alerts::clear_settings(s)?;
                     quota_alerts::settings_report(s, &config, clock().timestamp_millis())
@@ -114,38 +136,38 @@ pub fn routes(store: Store, config: t3ui_core::config::Quota) -> axum::Router {
         .route("/api/v1/quota/notifications/settings", settings)
         .route(
             "/api/v1/quota/notifications/snooze",
-            post(move |Json(request): Json<Snooze>| {
-                let store = store.clone();
-                async move {
-                    if !quota_alerts::valid_provider(&request.provider) {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({"error":{"code":"invalid_quota_provider"}})),
-                        );
+            post(
+                move |Extension(usage): Extension<RequestUse>, Json(request): Json<Snooze>| {
+                    let access = access.clone();
+                    async move {
+                        if !quota_alerts::valid_provider(&request.provider) {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(json!({"error":{"code":"invalid_quota_provider"}})),
+                            );
+                        }
+                        match tokio::task::spawn_blocking(move || {
+                            let _usage = usage;
+                            access.run(Box::new(move |store| {
+                                let until = quota_alerts::snooze(
+                                    store,
+                                    &request.provider,
+                                    clock().timestamp_millis(),
+                                )?;
+                                Ok(json!({"provider":request.provider,"snoozed_until":until}))
+                            }))
+                        })
+                        .await
+                        {
+                            Ok(Ok(body)) => (StatusCode::OK, Json(body)),
+                            _ => (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({"error":{"code":"quota_snooze_unavailable"}})),
+                            ),
+                        }
                     }
-                    match tokio::task::spawn_blocking(move || {
-                        let store = store
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("Quota store lock unavailable"))?;
-                        let until = quota_alerts::snooze(
-                            &store,
-                            &request.provider,
-                            clock().timestamp_millis(),
-                        )?;
-                        Ok::<_, anyhow::Error>(
-                            json!({"provider":request.provider,"snoozed_until":until}),
-                        )
-                    })
-                    .await
-                    {
-                        Ok(Ok(body)) => (StatusCode::OK, Json(body)),
-                        _ => (
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            Json(json!({"error":{"code":"quota_snooze_unavailable"}})),
-                        ),
-                    }
-                }
-            }),
+                },
+            ),
         )
 }
 

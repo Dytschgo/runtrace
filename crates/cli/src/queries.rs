@@ -11,6 +11,8 @@ use t3ui_core::{
 };
 use tokio::sync::Semaphore;
 
+use crate::memory::{Memory, RequestUse};
+
 // Each query has its own connection and snapshot. Bound concurrent heavy
 // scans so they share the existing DuckDB budget with the collector.
 const MAX_READERS: usize = 5;
@@ -18,6 +20,7 @@ const CACHE_ENTRIES: usize = 128;
 const CACHE_VALUE_BYTES: usize = 64 * 1024;
 
 pub struct Queries {
+    memory: Arc<Memory>,
     stores: Mutex<Vec<Store>>,
     permits: Arc<Semaphore>,
     revision: AnalyticsRevision,
@@ -43,23 +46,30 @@ impl Drop for Reader<'_> {
 }
 
 impl Queries {
-    pub fn new(store: Store) -> Result<Self> {
-        let revision = store.analytics_revision();
+    pub fn new(memory: Arc<Memory>) -> Result<Self> {
+        let revision = memory.connect()?.analytics_revision();
         let readers =
             std::thread::available_parallelism().map_or(1, |cores| cores.get().min(MAX_READERS));
-        let mut stores = (1..readers)
-            .map(|_| store.try_clone())
-            .collect::<Result<Vec<_>>>()?;
-        stores.push(store);
         Ok(Self {
-            stores: Mutex::new(stores),
+            memory,
+            stores: Mutex::new(Vec::with_capacity(readers)),
             permits: Arc::new(Semaphore::new(readers)),
             revision,
             cache: Mutex::new(HashMap::new()),
         })
     }
 
-    pub async fn get(self: Arc<Self>, name: String, filter: Filter) -> Result<Bytes> {
+    pub fn release(&self) {
+        self.stores.lock().unwrap().clear();
+        *self.cache.lock().unwrap() = HashMap::new();
+    }
+
+    pub async fn get(
+        self: Arc<Self>,
+        name: String,
+        filter: Filter,
+        usage: RequestUse,
+    ) -> Result<Bytes> {
         let received = Instant::now();
         let key = cache_key(&name, &filter);
         if let Some(key) = &key
@@ -77,10 +87,15 @@ impl Queries {
         let permit = self.permits.clone().acquire_owned().await?;
         let admitted = Instant::now();
         tokio::task::spawn_blocking(move || {
+            let _usage = usage;
             let _permit = permit;
+            let store = self.stores.lock().unwrap().pop();
             let reader = Reader {
                 pool: &self.stores,
-                store: self.stores.lock().unwrap().pop(),
+                store: Some(match store {
+                    Some(store) => store,
+                    None => self.memory.connect()?,
+                }),
             };
             let store = reader.store.as_ref().expect("permit reserves a reader");
             let revision = key.as_ref().and_then(|_| self.revision.try_current());

@@ -3893,15 +3893,17 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
     };
     seed_quota(&service);
     service.enable_analytics().unwrap();
+    let mut poll = importer::CollectorSnapshot::default();
     let mut admission_calls = 0;
-    let first = importer::collect_while(&c, &service, || {
-        admission_calls += 1;
-        if admission_calls == 2 {
-            write_message("snapshot-after");
-        }
-        true
-    })
-    .unwrap();
+    let first = poll
+        .collect_while(&c, &service, false, || {
+            admission_calls += 1;
+            if admission_calls == 2 {
+                write_message("snapshot-after");
+            }
+            true
+        })
+        .unwrap();
     assert_eq!(first["partial_sync"], false, "{first}");
     let row_count = |store: &Store, sql: &str| -> i64 {
         store.conn.query_row(sql, [], |row| row.get(0)).unwrap()
@@ -3913,14 +3915,13 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
         1
     );
     assert_eq!(
-        importer::collect_while(&c, &service, || true).unwrap()["changed"],
+        poll.collect_while(&c, &service, true, || true).unwrap()["changed"],
         1
     );
     assert_eq!(row_count(&service, late_row), 1);
-    assert_eq!(
-        importer::collect_while(&c, &service, || true).unwrap()["changed"],
-        0
-    );
+    let unchanged = poll.collect_while(&c, &service, true, || true).unwrap();
+    assert_eq!(unchanged["changed"], 0);
+    assert_eq!(unchanged["source_unchanged"], true);
 
     c.storage.duckdb_path = tmp.path().join("incremental.duckdb").display().to_string();
     let incremental = Store::open(&c).unwrap();

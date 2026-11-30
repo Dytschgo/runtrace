@@ -6,6 +6,7 @@ mod host_load;
 mod hosts;
 mod integrations;
 mod mcp;
+mod memory;
 mod peers;
 mod power_history;
 mod queries;
@@ -483,6 +484,7 @@ async fn main() -> Result<()> {
                     thread_limit,
                     archive_batches: true,
                     immutable_source_readers,
+                    idle_pacing: false,
                     parallel_checkpoint: threads.is_none(),
                 };
                 let mut report = if exclusive_import {

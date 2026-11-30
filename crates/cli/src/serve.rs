@@ -1,7 +1,8 @@
 //! HTTP service, background jobs and readiness.
 use crate::{
-    assets, budget_api, collector, host_load, hosts, peers, power_history, queries, quota_notify,
-    quota_sampler, request_usage, update,
+    assets, budget_api, collector, host_load, hosts,
+    memory::{Memory, RequestUse},
+    peers, power_history, queries, quota_notify, quota_sampler, request_usage, update,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ where
     use axum::{Router, routing::get};
     let addr = format!("{}:{}", c.server.host, c.server.port);
     let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let memory = Memory::new(&c, s);
     // The collector's state lives in one typed value; see collector.rs for its states and transitions.
     let status = Arc::new(Mutex::new(collector::CollectorStatus::initial(
         c.source.collect_on_serve,
@@ -37,21 +39,22 @@ where
     // The scanners parse and attribute on a separate connection. Only a
     // bounded publication batch shares the import writer's admission.
     let writer_admission = Arc::new(Mutex::new(()));
-    let request_usage = request_usage::Job::start(&c, &s, writer_admission.clone());
+    let request_usage = request_usage::Job::start(&c, memory.clone(), writer_admission.clone());
     let request_usage_health = request_usage.progress.clone();
     let request_usage_api = request_usage.progress.clone();
     let collector_poll_seconds = c.source.poll_seconds;
+    let idle_poll_seconds = c.source.idle_poll_seconds;
     let storage_identity = c.storage_identity()?;
     let budget_quota = t3ui_core::budget::QuotaCache::default();
     let quota_for_budget = budget_quota.clone();
     let (quota_status, _quota_task) =
-        quota_sampler::spawn(c.clone(), s.try_clone()?, move |config, store| {
+        quota_sampler::spawn(c.clone(), memory.clone(), move |config, store| {
             let report = refresh(config, store)?;
             quota_for_budget.refresh(store)?;
             Ok(report)
         });
     // Other computers: pulls from added peers, and the listener a hub reads this computer from.
-    let peer_status = peers::spawn_pulls(&c, s.try_clone()?);
+    let peer_status = peers::spawn_pulls(&c, memory.clone());
     let sync_health = {
         let peer_status = peer_status.clone();
         let sharing = c.sync.share.then(|| c.sync.listen.clone());
@@ -59,50 +62,65 @@ where
     };
     if c.sync.share {
         let share_config = c.clone();
-        let share_store = s.try_clone()?;
+        let share_memory = memory.clone();
         tokio::spawn(async move {
-            if let Err(error) = peers::share(&share_config, share_store).await {
+            if let Err(error) = peers::share(&share_config, share_memory).await {
                 tracing::error!(target: "runtrace", operation = "sync_share", error = %error);
             }
         });
     }
     if c.source.collect_on_serve {
-        // A spare connection, so a crashed import round can be retried with a fresh writer instead of ending collection.
-        let spare = s.try_clone()?;
-        let writer = s.try_clone()?;
+        let collect_memory = memory.clone();
         let collect_config = c.clone();
         let request_usage_wake = request_usage.wake.clone();
         tokio::spawn(async move {
             use collector::Event;
-            let mut writer = writer;
+            let mut snapshot = t3ui_core::importer::CollectorSnapshot::default();
             let mut delay = collect_config.source.poll_seconds;
             let poll = collect_config.source.poll_seconds;
+            let mut activity = collect_memory.activity();
+            let mut seen_wakes = activity.borrow().wakes;
+            let mut catching_up = false;
             let backoff = |d: u64| (d * 2).min(3600);
             loop {
-                let config = collect_config.clone();
+                let mut config = collect_config.clone();
+                let mut host_limits = config.source.background.clone();
+                if catching_up {
+                    // A request woke memory mode. Keep the CPU and RAM checks
+                    // but allow this catch-up during keyboard or mouse use.
+                    host_limits.idle_seconds = 0;
+                }
                 let started = std::time::Instant::now();
                 let writer_admission = writer_admission.clone();
                 let wake = request_usage_wake.clone();
+                let round_memory = collect_memory.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let _permit = writer_admission
-                        .lock()
-                        .unwrap_or_else(|poison| poison.into_inner());
-                    let report = collector::run_round(
-                        &config,
-                        &writer,
-                        |sample_cpu| host_load::busy(&config.source.background, sample_cpu),
-                        || {
-                            if let Some(wake) = wake {
-                                let _ = wake.try_send(());
-                            }
-                        },
-                    );
-                    (writer, report)
+                    let result = round_memory.background(|writer, limit, idle| {
+                        config.storage.memory_limit_mb = limit;
+                        let _permit = writer_admission
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner());
+                        collector::at_priority(idle, || {
+                            collector::run_round(
+                                &config,
+                                writer,
+                                &mut snapshot,
+                                idle,
+                                |sample_cpu| host_load::busy(&host_limits, sample_cpu),
+                                || {
+                                    if let Some(wake) = wake {
+                                        let _ = wake.try_send(());
+                                    }
+                                },
+                            )
+                        })
+                    });
+                    (snapshot, result)
                 })
                 .await;
                 let event = match result {
                     Ok((returned, report)) => {
-                        writer = returned;
+                        snapshot = returned;
                         match report {
                             Ok(collector::Round::Finished(report)) => {
                                 delay = poll;
@@ -130,9 +148,9 @@ where
                     }
                     Err(error) => {
                         tracing::error!(target: "runtrace", operation = "collect", error = %error, "The import task crashed; retrying with a fresh connection");
-                        match spare.try_clone() {
-                            Ok(fresh) => {
-                                writer = fresh;
+                        match collect_memory.connect() {
+                            Ok(_) => {
+                                snapshot = Default::default();
                                 delay = backoff(delay);
                                 Event::TaskCrashed {
                                     retry_seconds: delay,
@@ -150,7 +168,13 @@ where
                     let mut st = status.lock().unwrap();
                     *st = st.after(event);
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                catching_up = collector::wait_for_poll(
+                    &mut activity,
+                    &mut seen_wakes,
+                    delay,
+                    idle_poll_seconds,
+                )
+                .await;
             }
         });
     }
@@ -182,8 +206,17 @@ where
     let apply_config = c.clone();
     let apply_path = config_path.clone();
     let port = c.server.port;
-    let budgets = budget_api::routes(s.try_clone()?, &c, budget_quota)?;
-    let quota_actions = quota_notify::routes(s.try_clone()?, c.quota.clone());
+    let (budgets, release_budget) = budget_api::routes(memory.connect()?, &c, budget_quota)?;
+    let quota_actions = quota_notify::routes(memory.clone(), c.quota.clone());
+    let queries = Arc::new(queries::Queries::new(memory.clone())?);
+    let release_queries = Arc::downgrade(&queries);
+    memory.monitor(move || {
+        if let Some(queries) = release_queries.upgrade() {
+            queries.release();
+        }
+        release_budget();
+    });
+    let ready_memory = memory.clone();
     let app = Router::new()
         .route(
             "/api/v1/update",
@@ -242,8 +275,14 @@ where
                 let quota_status = quota_status.clone();
                 let request_usage = request_usage_health.clone();
                 let sync = sync_health();
+                let report = ready_memory.report();
+                let poll_seconds = if report.memory_mode == "idle" {
+                    u64::from(idle_poll_seconds)
+                } else {
+                    collector_poll_seconds
+                };
                 async move {
-                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync});
+                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb});
                     #[cfg(feature = "update-test-fixtures")]
                     let (http, body) = update::test_faults::readiness(body).await;
                     #[cfg(not(feature = "update-test-fixtures"))]
@@ -256,8 +295,9 @@ where
             let progress = request_usage_api.clone();
             async move { axum::Json(progress.lock().unwrap().clone()) }
         }))
+        .route("/api/v1/mcp/activity", axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }))
         .route("/api/v1/{*path}", get(api))
-        .with_state(Arc::new(queries::Queries::new(s)?))
+        .with_state(queries)
         .merge(budgets)
         .merge(quota_actions)
         ;
@@ -284,6 +324,7 @@ where
     let app = app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let policy = host_policy.clone();
+            let memory = memory.clone();
             async move {
                 use axum::response::IntoResponse;
                 if let Err(code) = policy.check(request.headers()) {
@@ -293,7 +334,24 @@ where
                     )
                         .into_response();
                 }
-                next.run(request).await
+                if matches!(request.uri().path(), "/health/live" | "/health/ready") {
+                    return next.run(request).await;
+                }
+                let mut request = request;
+                match memory.request().await {
+                    Ok(usage) => {
+                        request.extensions_mut().insert(usage.clone());
+                        next.run(request).await
+                    }
+                    Err(error) => {
+                        tracing::error!(operation = "memory_wake", %error);
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(json!({"error":{"code":"database_unavailable"}})),
+                        )
+                            .into_response()
+                    }
+                }
             }
         },
     ));
@@ -328,6 +386,7 @@ pub(crate) fn refresh_quota(c: &Config, s: &Store) -> Result<Value> {
 }
 async fn api(
     axum::extract::State(s): axum::extract::State<Shared>,
+    axum::Extension(usage): axum::Extension<RequestUse>,
     axum::extract::Path(path): axum::extract::Path<String>,
     query: Result<axum::extract::Query<Filter>, axum::extract::rejection::QueryRejection>,
 ) -> axum::response::Response {
@@ -354,7 +413,7 @@ async fn api(
         Ok(request) => request,
         Err(refused) => return answer(refused),
     };
-    match s.get(name, f).await {
+    match s.get(name, f, usage).await {
         Ok(bytes) => ([(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
         Err(error) if error.is::<tokio::task::JoinError>() => {
             answer((500, json!({"error":{"code":"query_task_failed"}})))

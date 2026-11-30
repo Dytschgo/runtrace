@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use t3ui_core::{config::Config, storage::Store};
 
+use crate::memory::Memory;
+
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -30,7 +32,7 @@ pub struct Status {
 /// A fresh connection each cycle also discards a failed transaction or panic.
 pub fn spawn<F>(
     config: Config,
-    connection: Store,
+    memory: Arc<Memory>,
     refresh: F,
 ) -> (Arc<Mutex<Status>>, Option<tokio::task::JoinHandle<()>>)
 where
@@ -58,17 +60,14 @@ where
         loop {
             shared_status.lock().unwrap().state = State::Running;
             let began = Instant::now();
-            let result = match connection.try_clone() {
-                Ok(writer) => {
-                    let config = config.clone();
-                    let refresh = refresh.clone();
-                    match tokio::task::spawn_blocking(move || refresh(&config, &writer)).await {
-                        Ok(result) => result,
-                        Err(error) => Err(error.into()),
-                    }
-                }
-                Err(error) => Err(error),
-            };
+            let refresh_config = config.clone();
+            let refresh = refresh.clone();
+            let memory = memory.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                memory.background(|store, _, _| refresh(&refresh_config, store))
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.into()));
             {
                 let mut current = shared_status.lock().unwrap();
                 current.duration_ms = Some(began.elapsed().as_millis());
@@ -161,7 +160,8 @@ mod tests {
             "INSERT INTO quota_samples VALUES ('neutral','five_hour',?,90,?,300,NULL,'fixture')",
             [&baseline, &reset],
         ).unwrap();
-        let (status, task) = spawn(config, store.try_clone().unwrap(), move |_, sample| {
+        let memory = Memory::new(&config, store.try_clone().unwrap());
+        let (status, task) = spawn(config, memory, move |_, sample| {
             let now = clock();
             std::fs::write(cache.join("neutral.json"), json!({"driver":"synthetic","instanceId":"neutral","enabled":true,"usageLimits":{"checkedAt":now.to_rfc3339(),"windows":[{"id":"five_hour","usedPercent":amount.load(Ordering::SeqCst),"resetsAt":reset,"windowDurationMins":300}]}}).to_string())?;
             quota_sources::collect_from(sample, &home, Some(&cache))?;
@@ -219,7 +219,8 @@ mod tests {
         let (_temp, config, store) = setup();
         let attempts = Arc::new(AtomicUsize::new(0));
         let calls = attempts.clone();
-        let (status, task) = spawn(config, store.try_clone().unwrap(), move |_, sample| {
+        let memory = Memory::new(&config, store.try_clone().unwrap());
+        let (status, task) = spawn(config, memory, move |_, sample| {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
             sample.conn.execute_batch("BEGIN")?;
             sample.set("quota:test-uncommitted", "pending")?;
@@ -241,7 +242,10 @@ mod tests {
         let (_temp, mut config, store) = setup();
         // Exercise a real source failure regardless of the test host's load.
         config.source.background.enabled = false;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = std::env::var("RUNTRACE_TEST_SERVER_PORT")
+            .map(|value| value.parse::<u16>().expect("fixture port"))
+            .unwrap_or(0);
+        let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
         config.server.port = listener.local_addr().unwrap().port();
         drop(listener);
         let url = format!("http://127.0.0.1:{}/health/ready", config.server.port);

@@ -13,13 +13,14 @@ mod request_usage;
 pub use request_usage::{RequestUsageProgress, RequestUsageState};
 
 pub fn collect_request_usage(c: &crate::config::Config, s: &Store) -> Result<usize> {
-    scan_request_usage(c, s, &Default::default(), || true, |_| {})
+    scan_request_usage(c, s, &Default::default(), false, || true, |_| {})
 }
 
 pub fn scan_request_usage(
     c: &crate::config::Config,
     s: &Store,
     writer: &std::sync::Mutex<()>,
+    idle: bool,
     running: impl Fn() -> bool + Sync,
     mut report: impl FnMut(&RequestUsageProgress),
 ) -> Result<usize> {
@@ -45,7 +46,7 @@ pub fn scan_request_usage(
         &c.source.instance_id,
         &root,
         std::path::Path::new(&c.source.sqlite_path),
-        writer,
+        request_usage::ScanLimits { writer, idle },
         running,
         report,
     )

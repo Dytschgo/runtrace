@@ -25,6 +25,10 @@ pub(crate) struct ChangedRecord {
 }
 
 impl AnalyticsRevision {
+    pub fn release_history(&self) {
+        self.0.lock().unwrap().changes = VecDeque::new();
+    }
+
     pub fn try_current(&self) -> Option<u64> {
         Some(self.0.try_lock().ok()?.revision)
     }

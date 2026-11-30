@@ -117,11 +117,23 @@ pub fn serve_remote(c: &t3ui_core::config::Config) -> Result<()> {
                 query_remote(&client, &base, op, filter)
             }
         },
+        || {
+            if local.is_none() {
+                // These protocol requests have no analytics or budget HTTP call of their own.
+                let _ = client
+                    .post(format!("{base}/mcp/activity"))
+                    .config()
+                    .timeout_global(Some(std::time::Duration::from_secs(2)))
+                    .build()
+                    .send_empty();
+            }
+        },
     )
 }
 fn serve(
     budget: impl Fn(&str, &Value) -> Value,
     query: impl Fn(&str, &Filter) -> Result<String>,
+    activity: impl Fn(),
 ) -> Result<()> {
     use std::io::{BufRead, Write};
     for line in std::io::stdin().lock().lines() {
@@ -132,6 +144,20 @@ fn serve(
             Err(_) => continue,
         };
         let Some(id) = r.get("id") else { continue };
+        if matches!(
+            r["method"].as_str(),
+            Some(
+                "initialize"
+                    | "ping"
+                    | "tools/list"
+                    | "resources/list"
+                    | "resources/templates/list"
+                    | "prompts/list"
+                    | "prompts/get"
+            )
+        ) {
+            activity();
+        }
         println!(
             "{}",
             match dispatch(&r, &budget, &query) {

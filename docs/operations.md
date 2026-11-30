@@ -21,9 +21,9 @@ The default first import pins parallel readers to a read-only WAL snapshot even 
 
 The service checks GitHub about 20 seconds after starting and then daily when update checks are enabled. The update process downloads and verifies the platform executable, stops the service, and takes an independent backup of the database, any WAL and registered cold segments. It installs the new executable, then checks readiness and version through the configured grace period. If verification fails, it restores the previous executable and uses the backup if the data changed. `runtrace status --json` reports the outcome under `update.last`.
 
-`serve` collects through a dedicated DuckDB connection while readers use a separate connection. Collection backs off on source errors and catches up from retained projections. Every project and every 1,000 changed entities form commit boundaries. Final checkpoints advance after successful scope completion. Existing history may be visible in stages during the first backfill; capture quality remains partial.
+`serve` collects through a dedicated DuckDB connection while readers use a separate connection. Collection backs off on source errors and catches up from retained projections. A verified unchanged source snapshot skips the projection scan and refreshes the instance checkpoint. Every project and every 1,000 changed entities form commit boundaries. Final checkpoints advance after successful scope completion. Existing history may be visible in stages during the first backfill; capture quality remains partial.
 
-On Windows, scheduled thread collection waits for 60 seconds of keyboard and mouse inactivity in Runtrace's session, CPU usage of 35% or less, and 15% of RAM available with a minimum of 2 GiB. It checks at startup and on the normal `source.poll_seconds` schedule. During a pass it checks input activity and available RAM again between projects and before cold storage maintenance. The dashboard shows when a sync is deferred and the last successful sync time. A project or maintenance operation already in progress can finish.
+On Windows, scheduled thread collection normally waits for 60 seconds of keyboard and mouse inactivity in Runtrace's session, CPU usage of 35% or less, and 15% of RAM available with a minimum of 2 GiB. It checks at startup and on each collector round. During a pass it checks input activity and available RAM again between projects and before cold storage maintenance. The dashboard shows when a sync is deferred and the last successful sync time. A project or maintenance operation already in progress can finish.
 
 The defaults apply to existing settings files. To tune them, add the following section and restart Runtrace. Set `idle_seconds = 0` to allow collection during light work, or `enabled = false` to bypass the resource checks. The standalone `import` and `collect` commands run on demand.
 
@@ -40,17 +40,25 @@ Pause uses a small cross-process file next to the database. It does not wait for
 
 Stop the service before standalone import, purge, retention and archive commands. MCP can query the running service through HTTP. `runtrace autostart on` registers startup on login and `runtrace autostart off` removes it.
 
+## Dashboard idle memory
+
+After five minutes without dashboard, API or proxied MCP activity, Runtrace closes its pooled analytics readers, drops cached query results, and reduces DuckDB's buffer budget. The collector, quota sampler and request-cost scanner continue on one working connection at a time with a reduced budget while idle. A running request keeps the service active until its work finishes. The first request after idle restores `storage.memory_limit_mb` and opens readers as needed, so it can take longer while the cache warms.
+
+While idle, the collector waits `source.idle_poll_seconds` between rounds, 15 minutes by default. It uses one DuckDB worker, smaller write batches and short pauses between projects and batches. On Windows the idle collector thread also runs below normal priority. Waking queues a catch-up poll and restores the normal `source.poll_seconds` schedule. The wake poll keeps the CPU and RAM admission checks and can run while there is keyboard or mouse input. Quota sampling continues at its usual cadence.
+
+`GET /health/ready` reports `memory_mode` (`active` or `idle`), `last_use_at` (UTC, or `null` before the first request), `duckdb_memory_limit_mb`, and the current collector interval in `poll_seconds`. Idle release aims for a 32 MB DuckDB buffer limit between jobs and up to 112 MB during a job, bounded by the active setting. Loaded index buffers can require a higher limit. Health probes do not reset the quiet period. A dashboard left open can keep the service active through its regular API refreshes. Set `server.idle_release_minutes = 0` to keep the active budget.
+
 ## Settings and environment
 
 `--config` selects the settings file explicitly. Otherwise Runtrace checks `RUNTRACE_CONFIG`, then `config/default.toml` in the current directory, then `config.toml` in the per-user Runtrace directory. Restart after editing the file. The [checkout example](../config/default.toml) lists the supported keys.
 
 | Table | Keys and purpose |
 | --- | --- |
-| `server` | `host` and `port` for the loopback API and dashboard. `allowed_hosts` adds exact authorities for a trusted proxy without changing the bind address. |
+| `server` | `host` and `port` for the loopback API and dashboard. `allowed_hosts` adds exact authorities for a trusted proxy without changing the bind address. `idle_release_minutes` defaults to 5. Set it to 0 to disable idle release. |
 | `dashboard` | `assets_path` is the filesystem fallback for a build without embedded assets. `timezone` remains accepted for compatibility. The browser stores the display time zone. |
 | `storage` | `duckdb_path`, `archive_path`, `hot_retention_days`, `content_retention_days`, `zstd_level`, `memory_limit_mb` and optional `purge_ledger_path`. The ledger defaults beside the TOML database path before any environment override. `memory_limit_mb` is a DuckDB engine budget. It defaults to 512 if omitted and is set to 2,048 in generated installation and checkout settings. |
 | `capture` | `default_policy` accepts `redacted_only`, `metadata_only`, `full_encrypted` and `disabled`. `store_stream_chunks` remains accepted for old settings files and has no effect on projection capture. |
-| `source` | `instance_id`, `display_name`, `sqlite_path`, `poll_seconds`, `collect_on_serve` and optional `justrunit_sqlite_path`. An empty `sqlite_path` resolves to the current user's T3 database. |
+| `source` | `instance_id`, `display_name`, `sqlite_path`, `poll_seconds`, `idle_poll_seconds`, `collect_on_serve` and optional `justrunit_sqlite_path`. The idle collector interval defaults to 900 seconds and accepts values from 5 seconds. An empty `sqlite_path` resolves to the current user's T3 database. |
 | `source.background` | `enabled`, `idle_seconds`, `max_cpu_percent` and optional `min_available_memory_mb` control Windows scheduled collection. |
 | `quota` | `checks` enables external harness checks. `notifications` enables native Windows limit warnings. Optional `early_notice_used_pct` sets the reminder threshold. `muted_providers` lists providers to silence. |
 | `update` | `check`, `repo`, `api_base`, `health_startup_seconds` and `health_grace_seconds`. |

@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 mod backfill;
 pub use backfill::{RequestUsageProgress, RequestUsageState};
-pub(super) use backfill::{collect, lower_thread_priority};
+pub(super) use backfill::{ScanLimits, collect, lower_thread_priority};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Provider {
@@ -553,7 +553,10 @@ mod tests {
                 "test",
                 tmp.path(),
                 &tmp.path().join("missing.sqlite"),
-                &Default::default(),
+                ScanLimits {
+                    writer: &Default::default(),
+                    idle: false,
+                },
                 || true,
                 |_| {},
             )
@@ -688,7 +691,10 @@ mod tests {
             "test",
             tmp.path(),
             &source,
-            &Default::default(),
+            ScanLimits {
+                writer: &Default::default(),
+                idle: false,
+            },
             || !stop.load(Ordering::Relaxed),
             |progress| {
                 latest = progress.clone();
@@ -727,7 +733,10 @@ mod tests {
             "test",
             tmp.path(),
             &source,
-            &Default::default(),
+            ScanLimits {
+                writer: &Default::default(),
+                idle: true,
+            },
             || true,
             |progress| latest = progress.clone(),
         )
@@ -754,7 +763,10 @@ mod tests {
                 "test",
                 tmp.path(),
                 &source,
-                &Default::default(),
+                ScanLimits {
+                    writer: &Default::default(),
+                    idle: true
+                },
                 || true,
                 |_| {}
             )
@@ -804,7 +816,10 @@ mod tests {
                 "test",
                 tmp.path(),
                 &tmp.path().join("missing.sqlite"),
-                &Default::default(),
+                ScanLimits {
+                    writer: &Default::default(),
+                    idle: false,
+                },
                 || true,
                 |_| {},
             )

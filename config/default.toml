@@ -2,6 +2,8 @@
 # The dashboard binds only to loopback. Configure [sync] for the separate sharing listener.
 host = "127.0.0.1"
 port = 4310
+# Release query memory after this many quiet minutes. Set to 0 to disable.
+idle_release_minutes = 5
 # Exact additional Host headers for a trusted local proxy, including its public port.
 # Example: ["dashboard.example.test:12443"]. Empty keeps HTTP admission localhost-only.
 allowed_hosts = []
@@ -42,6 +44,8 @@ sqlite_path = ""
 # justrunit_sqlite_path = "path/to/justrunit.sqlite"
 # Scheduled collection interval, in seconds (minimum 5).
 poll_seconds = 60
+# Collection interval while the dashboard memory mode is idle, in seconds (minimum 5).
+idle_poll_seconds = 900
 collect_on_serve = true
 
 # Windows admission checks for scheduled thread collection.

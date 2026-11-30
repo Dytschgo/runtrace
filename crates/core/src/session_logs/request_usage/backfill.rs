@@ -690,7 +690,7 @@ fn plan_files<'a>(
 const BATCH_FILES: usize = 64;
 const BATCH_BYTES: u64 = 256 * 1024 * 1024;
 
-fn pending_batch<'a>(jobs: &'a [FileJob<'a>]) -> &'a [FileJob<'a>] {
+fn pending_batch<'a>(jobs: &'a [FileJob<'a>], max_bytes: u64) -> &'a [FileJob<'a>] {
     let mut bytes: u64 = 0;
     let mut sessions = HashSet::new();
     let count = jobs
@@ -698,7 +698,7 @@ fn pending_batch<'a>(jobs: &'a [FileJob<'a>]) -> &'a [FileJob<'a>] {
         .take(BATCH_FILES)
         .take_while(|job| {
             let combined = bytes.saturating_add(job.meta.len());
-            let accepted = (sessions.is_empty() || combined <= BATCH_BYTES)
+            let accepted = (sessions.is_empty() || combined <= max_bytes)
                 && sessions.insert((job.provider, job.session.to_ascii_lowercase()));
             bytes = combined;
             accepted
@@ -741,15 +741,21 @@ fn progress_cutoff(
         .and_then(chrono::DateTime::from_timestamp_micros)
 }
 
+pub(in crate::session_logs) struct ScanLimits<'a> {
+    pub writer: &'a Mutex<()>,
+    pub idle: bool,
+}
+
 pub(in crate::session_logs) fn collect(
     s: &Store,
     instance: &str,
     home: &Path,
     source: &Path,
-    writer: &Mutex<()>,
+    limits: ScanLimits<'_>,
     running: impl Fn() -> bool + Sync,
     mut report: impl FnMut(&RequestUsageProgress),
 ) -> Result<usize> {
+    let ScanLimits { writer, idle } = limits;
     let started = Instant::now();
     let mut progress = RequestUsageProgress {
         state: RequestUsageState::Complete,
@@ -789,10 +795,15 @@ pub(in crate::session_logs) fn collect(
         (Duration::ZERO, Duration::ZERO, Duration::ZERO);
     let mut parsed = 0;
     let mut position = 0;
+    let max_bytes = if idle { 32 * 1024 * 1024 } else { BATCH_BYTES };
     'scan: while position < jobs.len() && running() {
-        let batch = pending_batch(&jobs[position..]);
+        let batch = pending_batch(&jobs[position..], max_bytes);
         let phase = Instant::now();
-        let scans = scan_batch(batch, &running);
+        let scans = if idle {
+            batch.iter().map(|job| scan_file(job, &running)).collect()
+        } else {
+            scan_batch(batch, &running)
+        };
         decode += phase.elapsed();
         if !running() {
             break;
@@ -856,6 +867,11 @@ pub(in crate::session_logs) fn collect(
             };
         }
         report(&progress);
+        // Yield to quota and collection once this round has committed a batch.
+        // Even a large individual log can make progress on the next pass.
+        if idle && scan_started.elapsed() >= Duration::from_secs(5) {
+            break;
+        }
     }
     if position < jobs.len() {
         progress.state = RequestUsageState::Paused;

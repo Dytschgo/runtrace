@@ -214,8 +214,11 @@ pub(super) fn decode_project(
                     });
                 }
             }
-            if batch.full(initial) {
+            if batch.full(initial, o.idle_pacing) {
                 flush(&mut batch, Some(project), None)?;
+                if o.idle_pacing && !initial {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
             }
             Ok(())
         };

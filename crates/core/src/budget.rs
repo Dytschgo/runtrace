@@ -280,6 +280,16 @@ impl Budget {
         self
     }
 
+    pub fn release_caches(&mut self) {
+        self.saved_policy = None;
+        self.entries = None;
+        self.readings = HashMap::new();
+        self.recorded = HashMap::new();
+        self.checkpoint = None;
+        self.store.conn.flush_prepared_statement_cache();
+        self.reader.conn.flush_prepared_statement_cache();
+    }
+
     pub fn policy(&mut self) -> Result<Policy> {
         if let Some(policy) = &self.saved_policy {
             return Ok(policy.clone());

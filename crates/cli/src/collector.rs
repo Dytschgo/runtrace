@@ -11,9 +11,11 @@
 //! ```
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 use t3ui_core::{cold, config::Config, importer, storage::Store};
+use tokio::{sync::watch, time::Instant};
 
-use crate::host_load::DeferReason;
+use crate::{host_load::DeferReason, memory::Activity};
 
 pub enum Round {
     Finished(Value),
@@ -23,12 +25,14 @@ pub enum Round {
 pub fn run_round(
     config: &Config,
     writer: &Store,
+    snapshot: &mut importer::CollectorSnapshot,
+    idle: bool,
     mut busy: impl FnMut(bool) -> Option<DeferReason>,
     source_ready: impl FnOnce(),
 ) -> anyhow::Result<Round> {
     let mut sample_cpu = true;
     let mut reason = None;
-    let report = importer::collect_while(config, writer, || {
+    let report = snapshot.collect_while(config, writer, idle, || {
         reason = busy(std::mem::take(&mut sample_cpu));
         reason.is_none()
     });
@@ -45,6 +49,74 @@ pub fn run_round(
     let mut report = report?;
     report["storage_maintenance"] = maintenance?;
     Ok(Round::Finished(report))
+}
+
+/// Wait from the last finished round. A new wake schedules catch-up ahead of
+/// the next regular active poll and gives the first requests time to start.
+pub(crate) async fn wait_for_poll(
+    activity: &mut watch::Receiver<Activity>,
+    seen_wakes: &mut u64,
+    active_delay: u64,
+    idle_delay: u32,
+) -> bool {
+    let finished = Instant::now();
+    loop {
+        let mode = *activity.borrow_and_update();
+        let woke = std::mem::replace(seen_wakes, mode.wakes) != mode.wakes;
+        if woke && !mode.idle {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return true;
+        }
+        let delay = if mode.idle {
+            u64::from(idle_delay)
+        } else {
+            active_delay
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(finished + Duration::from_secs(delay)) => return false,
+            changed = activity.changed() => if changed.is_err() { return false; },
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn at_priority<T>(idle: bool, run: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        },
+    };
+
+    struct ResetPriority(HANDLE, i32);
+    impl Drop for ResetPriority {
+        fn drop(&mut self) {
+            // SAFETY: This thread still owns the pseudo-handle and is returning to the Tokio pool.
+            unsafe { SetThreadPriority(self.0, self.1) };
+        }
+    }
+    let _restore = if idle {
+        // SAFETY: The pseudo-handle identifies the blocking worker for this call.
+        unsafe {
+            let current = GetCurrentThread();
+            let original = GetThreadPriority(current);
+            // Win32 defines THREAD_PRIORITY_ERROR_RETURN as MAXLONG.
+            if original == i32::MAX || SetThreadPriority(current, THREAD_PRIORITY_BELOW_NORMAL) == 0
+            {
+                None
+            } else {
+                Some(ResetPriority(current, original))
+            }
+        }
+    } else {
+        None
+    };
+    run()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn at_priority<T>(_idle: bool, run: impl FnOnce() -> T) -> T {
+    run()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -191,6 +263,26 @@ impl CollectorStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn wake_schedules_catch_up_even_if_idle_and_active_updates_coalesce() {
+        let (activity, mut subscribed) = watch::channel(Activity::default());
+        activity.send_modify(|mode| mode.idle = true);
+        activity.send_modify(|mode| {
+            mode.idle = false;
+            mode.wakes += 1;
+        });
+        let mut seen_wakes = 0;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                wait_for_poll(&mut subscribed, &mut seen_wakes, 60, 900),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(seen_wakes, 1);
+    }
 
     fn synced(report: Value, at: &str) -> Event {
         Event::Synced {

@@ -122,9 +122,16 @@ fn default_api() -> String {
 pub struct Server {
     pub host: String,
     pub port: u16,
+    /// Quiet minutes before the service releases query memory. Zero keeps it active.
+    #[serde(default = "default_idle_release_minutes")]
+    pub idle_release_minutes: u32,
     /// Additional exact HTTP authorities, including a non-default port. Binding stays loopback-only.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+}
+
+fn default_idle_release_minutes() -> u32 {
+    5
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Dashboard {
@@ -169,12 +176,18 @@ pub struct Source {
     pub display_name: String,
     pub sqlite_path: String,
     pub poll_seconds: u64,
+    #[serde(default = "default_idle_poll_seconds")]
+    pub idle_poll_seconds: u32,
     #[serde(default = "default_true")]
     pub collect_on_serve: bool,
     #[serde(default)]
     pub background: BackgroundSync,
     #[serde(default)]
     pub justrunit_sqlite_path: Option<String>,
+}
+
+fn default_idle_poll_seconds() -> u32 {
+    900
 }
 
 /// Windows resource checks for scheduled thread collection.
@@ -258,6 +271,7 @@ pub fn default_config(home: &std::path::Path) -> String {
 # Only this computer can reach the dashboard.
 host = "127.0.0.1"
 port = 4310
+idle_release_minutes = 5
 allowed_hosts = []
 
 [dashboard]
@@ -282,6 +296,7 @@ display_name = "Local T3"
 # Empty finds T3 Code's history in your home folder (.t3/userdata/statev2.sqlite).
 sqlite_path = ""
 poll_seconds = 60
+idle_poll_seconds = 900
 collect_on_serve = true
 
 [source.background]
@@ -377,6 +392,10 @@ impl Config {
             "poll_seconds must be at least 5"
         );
         ensure!(
+            c.source.idle_poll_seconds >= 5,
+            "idle_poll_seconds must be at least 5"
+        );
+        ensure!(
             (1..=100).contains(&c.source.background.max_cpu_percent),
             "source.background.max_cpu_percent must be between 1 and 100"
         );
@@ -430,5 +449,37 @@ impl Config {
             );
         }
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn idle_release_minutes_defaults_and_accepts_zero() {
+        let template = super::default_config(std::path::Path::new("neutral"));
+        let parse = |value: &str| {
+            toml::from_str::<Config>(&template.replace("idle_release_minutes = 5\n", value))
+                .unwrap()
+                .server
+                .idle_release_minutes
+        };
+        assert_eq!(parse(""), 5);
+        assert_eq!(parse("idle_release_minutes = 0\n"), 0);
+        assert_eq!(parse("idle_release_minutes = 17\n"), 17);
+    }
+
+    #[test]
+    fn idle_poll_seconds_defaults_and_accepts_an_override() {
+        let template = super::default_config(std::path::Path::new("neutral"));
+        let parse = |value: &str| {
+            toml::from_str::<Config>(&template.replace("idle_poll_seconds = 900\n", value))
+                .unwrap()
+                .source
+                .idle_poll_seconds
+        };
+        assert_eq!(parse(""), 900);
+        assert_eq!(parse("idle_poll_seconds = 450\n"), 450);
     }
 }

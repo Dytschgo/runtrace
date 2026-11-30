@@ -30,6 +30,8 @@ pub struct Options {
     pub immutable_source_readers: Option<u16>,
     /// The default offline load can parallelize the final checkpoint.
     pub parallel_checkpoint: bool,
+    /// A scheduled idle sync uses smaller transactions and yields between batches.
+    pub idle_pacing: bool,
 }
 pub fn lineage(id: &str, threads: &HashMap<String, Value>) -> (String, usize, bool) {
     let mut cur = id.to_string();
@@ -104,11 +106,15 @@ struct ImportBatch {
 }
 
 impl ImportBatch {
-    fn full(&self, initial: bool) -> bool {
-        let rows = if initial { 4096 } else { 1000 };
+    fn full(&self, initial: bool, idle: bool) -> bool {
+        let (rows, bytes) = if idle {
+            (256, 1024 * 1024)
+        } else {
+            (if initial { 4096 } else { 1000 }, 4 * 1024 * 1024)
+        };
         self.records.len() >= rows
             || self.revisions.len() >= rows
-            || self.content_bytes >= 4 * 1024 * 1024
+            || self.content_bytes >= bytes
             || (initial && self.hot_bytes >= 768 * 1024)
     }
 
@@ -1190,6 +1196,82 @@ pub fn import_while(
 
 pub fn collect_while(c: &Config, s: &Store, ready: impl FnMut() -> bool) -> Result<Value> {
     import_with_admission(c, s, &Options::default(), true, ready)
+}
+
+/// A live collector can skip a full projection pass when the SQLite snapshot
+/// and capture policy match its last successful pass in this process.
+#[derive(Default)]
+pub struct CollectorSnapshot(Option<(String, Value)>);
+
+impl CollectorSnapshot {
+    pub fn collect_while(
+        &mut self,
+        c: &Config,
+        s: &Store,
+        idle: bool,
+        mut ready: impl FnMut() -> bool,
+    ) -> Result<Value> {
+        if pause_path(c).exists() || c.capture.default_policy == "disabled" {
+            return Ok(json!({"paused":true}));
+        }
+        if !ready() {
+            return Ok(json!({"deferred":true}));
+        }
+        let started = Instant::now();
+        let signature = source_snapshot_signature(c, s, false).ok().flatten();
+        if let (Some(signature), Some((previous, report))) = (&signature, &self.0)
+            && signature == previous
+        {
+            let mut report = report.clone();
+            report["changed"] = json!(0);
+            report["unchanged_source_rows_skipped"] = json!(0);
+            report["source_unchanged"] = json!(true);
+            report["duration_ms"] = json!(started.elapsed().as_millis());
+            let at = now();
+            s.conn.execute(
+                "UPDATE checkpoints SET last_successful_sync_at=? WHERE instance_id=?",
+                duckdb::params![at, c.source.instance_id],
+            )?;
+            s.set(
+                &format!("import_report:{}", c.source.instance_id),
+                &report.to_string(),
+            )?;
+            s.set(
+                &format!("collector_progress:{}", c.source.instance_id),
+                &json!({"state":"synced","projects_discovered":report["projects_discovered"],
+                    "projects_completed_this_pass":report["projects_synced"],"finished_at":at})
+                .to_string(),
+            )?;
+            return Ok(report);
+        }
+        self.0 = None;
+        // The first admission already succeeded before reading the signature.
+        let mut admitted = true;
+        let options = Options {
+            idle_pacing: idle,
+            ..Options::default()
+        };
+        let report = import_with_admission(c, s, &options, true, || {
+            if std::mem::take(&mut admitted) {
+                return true;
+            }
+            if idle {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            ready()
+        })?;
+        if completed(&report)
+            && let Some(signature) = signature
+            && source_snapshot_signature(c, s, false)
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(&signature)
+        {
+            self.0 = Some((signature, report.clone()));
+        }
+        Ok(report)
+    }
 }
 
 fn import_with_admission(
