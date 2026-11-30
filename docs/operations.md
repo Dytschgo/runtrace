@@ -52,7 +52,7 @@ Stop the service before standalone import, purge, retention and archive commands
 | `capture` | `default_policy` accepts `redacted_only`, `metadata_only`, `full_encrypted` and `disabled`. `store_stream_chunks` remains accepted for old settings files and has no effect on projection capture. |
 | `source` | `instance_id`, `display_name`, `sqlite_path`, `poll_seconds`, `collect_on_serve` and optional `justrunit_sqlite_path`. An empty `sqlite_path` resolves to the current user's T3 database. |
 | `source.background` | `enabled`, `idle_seconds`, `max_cpu_percent` and optional `min_available_memory_mb` control Windows scheduled collection. |
-| `quota` | `checks` enables external harness checks. `notifications` enables native Windows limit warnings. |
+| `quota` | `checks` enables external harness checks. `notifications` enables native Windows limit warnings. Optional `early_notice_used_pct` sets the reminder threshold. `muted_providers` lists providers to silence. |
 | `update` | `check`, `repo`, `api_base`, `health_startup_seconds` and `health_grace_seconds`. |
 | `budget` | `estimate_margin_pct`, `forecast_safety_pct`, `max_quota_age_seconds`, `max_spend_age_seconds`, `reservation_seconds` and optional `limits`. Each limit has `period`, `resource`, `limit` and, where applicable, `provider` and `window`. A policy saved through the dashboard takes precedence. [Budget contract](dashboard-contract.md#spend-budgets) |
 | `sync` | `share`, `listen`, `token` and optional `peers`. Each peer has a `name`, `url` and `token`. Use the `runtrace sync` commands to manage them. [Remote machines](remote-machines.md) |
@@ -73,6 +73,23 @@ Older files may contain `mcp.enabled`, `mcp.redacted_content_only`, `quota.norma
 | `RUNTRACE_TEST_BACKUP_WAL_PATH`, `RUNTRACE_TEST_ARCHIVE_CRASH_STAGE`, `RUNTRACE_TEST_ARCHIVE_CRASH_ROOT` | Compiled test subprocess inputs for backup and archive crash tests. |
 
 The `T3UI_` prefix remains a fallback for the `HOME`, `CONFIG`, `DB`, `SOURCE`, `NO_UPDATE_CHECK`, `NOW` and `REQUEST_USAGE_ROOT` suffixes. Standard system environment and directory discovery also apply. Agent-log discovery uses the user's home and reads `USERPROFILE` or `HOME` for quota files. External quota checks search `PATH`. Peer sharing uses `COMPUTERNAME` or `HOSTNAME` as a suggested name. On Unix, the platform directory resolver uses the home directory and `XDG_DATA_HOME` where applicable. Cargo supplies `CARGO_PKG_VERSION`, `TARGET`, `CARGO_CFG_TARGET_OS`, `CARGO_CFG_TARGET_ENV` and `CARGO_MANIFEST_DIR` during build and `CARGO_BIN_EXE_runtrace` for CLI integration tests. The build script sets `RUNTRACE_TARGET` from `TARGET`. `PROPTEST_CASES` and `SOAK_PROFILE` apply only to the property test and soak runner respectively.
+
+## Quota notifications
+
+Windows warnings show the expected local time at the limit and a band for
+faster and slower usage. Click the balloon to open the dashboard. While the
+notification icon is visible, its context menu offers **Open dashboard** and
+**Snooze 30 min**. To snooze directly, run `runtrace quota-notify --snooze claude`.
+Snooze suppresses new claims for that provider for 30 minutes. A notice the
+service already claimed for that window stays claimed after snooze or restart.
+
+Set `early_notice_used_pct` under `[quota]` to a value from 1 to 99 to get a
+reminder when a fresh reading reaches that percentage used. The reminder is
+off by default. Each window can get one early reminder and one forecast warning.
+If both are due at the same check, the forecast warning takes precedence.
+Set `muted_providers = ["claude", "codex"]` to silence both notice types for
+those providers. Provider identifiers come from `/api/v1/quota/current` and
+match case-insensitively. Set `notifications = false` to disable native notices.
 
 ## Backup, restore and purge
 

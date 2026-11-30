@@ -51,6 +51,11 @@ python -B scripts/hcd/score.py round0-1 round0-2 round0-3 --output round0-summar
 
 Each default run sends 520 HTTP GETs across the dashboard's 26 `/api/v1` read routes with four HTTP workers. It samples the default seven-day range, historical and all-time ranges, scopes, preview and full-redacted content, detail lookups and list offsets. The dashboard update status GET is included. Health endpoints serve as evidence, and the update installation POST is outside the read workload.
 
+Use `--usage-aggregates --phases 3` for a quick mixed trial that also samples
+`usage/harnesses`, `usage/threads` and `usage/series`. The aggregate scopes
+cycle through seven-day, all-time and filtered historical reads. Compare
+per-operation latency and body size in `raw.json`.
+
 An additional worker calls each tool discovered through JSON-RPC `tools/list` 20 times. HTTP and MCP run together in 20 phases. The product's standard MCP connection uses the same config and proxies to the isolated service while the service owns the database. The runner records opaque JSON-RPC errors as MCP failures because the proxy does not expose the underlying HTTP status. New tools receive arguments from their advertised schemas until a tool-specific workload is added.
 
 The source writer appends a thread, completed run and two messages every two seconds. The service polls every five seconds with its background idle check disabled so collection can run under load. The experiment disables update checks, external quota checks and quota notifications, points agent homes at scratch, and seeds an empty power-history cache for the run. Readiness samples record successful collector cycles and changed-row counts while load is active. The runner terminates its own service and MCP processes at the end.

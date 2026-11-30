@@ -164,6 +164,7 @@ where
     let apply_path = config_path.clone();
     let port = c.server.port;
     let budgets = budget_api::routes(s.try_clone()?, &c, budget_quota)?;
+    let quota_actions = quota_notify::routes(s.try_clone()?);
     let app = Router::new()
         .route(
             "/api/v1/update",
@@ -234,6 +235,7 @@ where
         .route("/api/v1/{*path}", get(api))
         .with_state(Arc::new(queries::Queries::new(s)?))
         .merge(budgets)
+        .merge(quota_actions)
         ;
     // The dashboard built into the program; a build without one serves the folder in the settings instead.
     let app = if assets::embedded() {

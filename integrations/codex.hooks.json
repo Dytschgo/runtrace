@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python /absolute/path/to/integrations/budget_hook.py --agent codex --provider codex --tokens 4000 --quota-pct 0.15",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

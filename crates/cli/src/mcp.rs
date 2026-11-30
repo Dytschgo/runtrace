@@ -36,7 +36,7 @@ const BUDGET_TOOLS: &[(&str, &str, &str)] = &[
     (
         "can_i_spend",
         "can-i-spend",
-        "Check current quota and budgets, and reserve an allowed estimate. Requires a running Runtrace service.",
+        "Before an expensive step, supply your provider, session ID and estimated spend. Proceed only if allowed; on denial tell the user why and stop or request a smaller step. After allowed work, call report_spend with the reservation ID and actual usage, or release_spend if work never started. Requires a running Runtrace service.",
     ),
     (
         "report_spend",
@@ -61,7 +61,7 @@ fn budget_schema(name: &str) -> Value {
     match name {
         "can_i_spend" => {
             json!({"type":"object","additionalProperties":false,"required":["provider","estimate"],"properties":{
-                "provider":text,"estimate":amount,"model":text,"thread_id":text,"session_id":text,"purpose":text
+                "provider":text,"agent":text,"estimate":amount,"model":text,"thread_id":text,"session_id":text,"purpose":text
             }})
         }
         "report_spend" => {

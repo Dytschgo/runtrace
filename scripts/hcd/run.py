@@ -20,7 +20,7 @@ from common import (RUN_PORTS, SOURCE, config, executable, inside, iso, isolated
                     store_path, utcnow, write_json)
 from generate import DATABASE, connect
 import live_source
-from workload import BUDGET_ESTIMATE, BUDGET_PROVIDER, DASHBOARD, plan
+from workload import BUDGET_ESTIMATE, BUDGET_PROVIDER, DASHBOARD, USAGE_AGGREGATES, plan
 
 
 ANCHORS = {"M2": 2000.0, "M3": 3000.0}
@@ -342,7 +342,8 @@ def run(args, root, source, directory, fixture):
 
             with (ThreadPoolExecutor(max_workers=HTTP_WORKERS) as http_workers,
                   ThreadPoolExecutor(max_workers=1) as mcp_worker):
-                for phase, (dashboard, agent) in enumerate(plan(fixture, tools, args.phases, args.seed), 1):
+                for phase, (dashboard, agent) in enumerate(
+                        plan(fixture, tools, args.phases, args.seed, args.usage_aggregates), 1):
                     tools_future = mcp_worker.submit(run_tools, agent)
                     http_futures = [http_workers.submit(request, item) for item in dashboard]
                     phase_rows = [future.result() for future in http_futures] + tools_future.result()
@@ -374,7 +375,8 @@ def run(args, root, source, directory, fixture):
                        "host_logical_cpus": os.cpu_count(),
                        "http_workers": HTTP_WORKERS, "mcp_workers": 1,
                        "client_timeout_seconds": CLIENT_TIMEOUT, "run_limit_minutes": args.minutes,
-                       "seed": args.seed, "phases": args.phases, "http_routes": list(DASHBOARD),
+                       "seed": args.seed, "phases": args.phases,
+                       "http_routes": list(DASHBOARD + (USAGE_AGGREGATES if args.usage_aggregates else ())),
                        "tools": [tool["name"] for tool in tools], "launch_at": launched_at,
                        "workload_started_at": started_at, "workload_finished_at": finished_at,
                        "workload_seconds": (dt.datetime.fromisoformat(finished_at) - dt.datetime.fromisoformat(started_at)).total_seconds(),
@@ -395,6 +397,8 @@ def main():
     parser.add_argument("--threads", type=int, default=100_000)
     parser.add_argument("--fixture", type=Path, help="Use a prepared fixture directory inside this task's scratch root")
     parser.add_argument("--exe", type=Path)
+    parser.add_argument("--usage-aggregates", action="store_true",
+                        help="Add the three usage aggregate GETs to each phase")
     args = parser.parse_args()
     if args.phases < 1 or not 0 < args.minutes <= 45:
         parser.error("Use at least one phase and a run limit of at most 45 minutes")

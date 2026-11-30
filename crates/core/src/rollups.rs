@@ -93,7 +93,7 @@ pub(crate) fn rebuild_status(conn: &duckdb::Connection) -> Result<()> {
         summarize(&source, "true", None, true),
         summarize_thread_costs(&source, "true", true),
     ))?;
-    Ok(())
+    crate::analytics::usage::rebuild(conn)
 }
 
 fn status_source(predicate: &str) -> String {
@@ -167,6 +167,7 @@ pub(crate) fn finish_refresh(conn: &duckdb::Connection, repriced: &str) -> Resul
             true
         ),
     ))?;
+    crate::analytics::usage::refresh(conn)?;
     search_index::refresh(conn)
 }
 

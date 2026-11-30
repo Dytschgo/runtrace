@@ -7,7 +7,7 @@ use duckdb::{Connection, params};
 
 const VERSION: &str = "analytics:read_model";
 const STREAM: &str = "analytics:import_stream";
-const LAYOUT: &str = "8";
+const LAYOUT: &str = "9";
 const RECORD_INDEXES: [(&str, &str); 3] = [
     ("analytics_record_id", "analytics_records(id)"),
     ("analytics_thread_id", "analytics_records(thread_id)"),
@@ -32,12 +32,17 @@ pub(crate) fn import_stream_current(s: &Store) -> bool {
 }
 
 fn stream_version() -> String {
-    format!("{LAYOUT}:{}:postings", cost::version())
+    // Unpublished batch tables still have the same layout. The added usage
+    // rollups are built at publication, including when an old stream resumes.
+    format!("8:{}:postings", cost::version())
 }
 
 pub(crate) fn initialize(s: &Store) -> Result<()> {
     let tx = s.conn.unchecked_transaction()?;
     match s.setting(VERSION).as_deref() {
+        Some(version) if version == format!("8:{}", cost::version()) => {
+            analytics::usage::rebuild(&s.conn)?;
+        }
         Some(version) if version == format!("7:{}", cost::version()) => {
             rollups::rebuild_status(&s.conn)?;
             search_index::rebuild(&s.conn)?;

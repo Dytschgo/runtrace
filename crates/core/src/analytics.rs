@@ -1,5 +1,6 @@
 mod pricing;
 mod quota;
+pub(crate) mod usage;
 use pricing::{add_cost_totals, indexed_cost_scope, thread_cost};
 use quota::{current_quota, live_quota, quota_windows};
 pub(crate) use quota::{current_quota_rows, live_quota_rows};
@@ -35,6 +36,11 @@ pub struct Filter {
     pub kind: Option<String>,
     /// "lean" returns provider turns with only the fields the dashboard reads, about half the bytes of the stored document.
     pub shape: Option<String>,
+    /// Usage-series grouping and fixed, aligned bucket size in minutes.
+    pub group_by: Option<String>,
+    pub bucket_minutes: Option<u32>,
+    pub bucket_offset_minutes: Option<i32>,
+    pub series_metric: Option<String>,
 }
 impl Filter {
     pub fn validate(&self) -> Result<()> {
@@ -308,6 +314,9 @@ pub fn api_request(
     if let Err(error) = f.validate() {
         return Err(invalid_filters(&error.to_string()));
     }
+    if let Err(error) = usage::validate(&name, &f) {
+        return Err(invalid_filters(&error.to_string()));
+    }
     if f.cursor.is_some() && !supports_cursor(&name) {
         return Err(invalid_filters("cursor is only supported on record lists"));
     }
@@ -365,6 +374,9 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
     };
     let since = instant(&f.since);
     let until = instant(&f.until);
+    if usage::handles(name) {
+        return usage::query(s, name, f, since, until);
+    }
     let tables: &[&str] = match name {
         "quota/notifications" => &[],
         "quota/current" | "quota/live" | "quota/samples" => &["quota_samples"],

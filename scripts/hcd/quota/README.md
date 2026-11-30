@@ -27,6 +27,9 @@ The runner reads the two frozen exports and prints aggregate JSON, including the
 
 ## M6 limit warnings
 
+The replay excludes the opt-in early usage notice, per-provider mutes and snooze.
+It measures the forecast warning rule with its default eligibility and deduplication.
+
 - Replay every sample within each evaluated group in timestamp order. Use the sample time as the clock for the real `quota_alerts::dispatch` function, also used by the CLI notifier. Replay with notifications enabled and a successful in-process delivery callback. The callback captures the first dispatch time. The native rule can issue one forecast warning per window.
 - A group reaches its limit at its first observed usage of at least 100%. A success requires the first warning at least five minutes before that observation. The success share divides successes by limit windows. Count one false alarm for each warned window with no such observation.
 - The replay span is the time from the earliest held-out window start to the latest held-out reset. Divide by seven days to get replayed weeks. More than one false alarm per week forces a score of 1. Otherwise interpolate from 1 at 50% success to 10 at 95%, clamped to 1–10. The result flags whether at least 10 held-out windows reached their limit.

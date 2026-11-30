@@ -1,6 +1,6 @@
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     routing::{get, post},
 };
@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use t3ui_core::{
-    budget::{Budget, Check, Finish, Policy, QuotaCache},
+    budget::{Budget, Check, Finish, MAX_RECENT_DECISIONS, Policy, QuotaCache},
     config::Config,
     storage::Store,
 };
@@ -37,10 +37,30 @@ pub fn routes(store: Store, config: &Config, quota_cache: QuotaCache) -> anyhow:
     tokio::spawn(admissions(ledger.clone(), receiver));
     Ok(Router::new()
         .route("/api/v1/budget", get(policy).put(set_policy))
+        .route("/api/v1/budget/status", get(status))
         .route("/api/v1/budget/can-i-spend", post(check))
         .route("/api/v1/budget/report-spend", post(report))
         .route("/api/v1/budget/release", post(release))
         .with_state(Shared { ledger, checks }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusQuery {
+    thread_id: Option<String>,
+    session_id: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn status(State(state): State<Shared>, Query(query): Query<StatusQuery>) -> Reply {
+    let limit = query.limit.unwrap_or(20);
+    if limit > MAX_RECENT_DECISIONS {
+        return invalid(format!("limit must be at most {MAX_RECENT_DECISIONS}"));
+    }
+    run(state.ledger, move |budget| {
+        budget.status(query.thread_id, query.session_id, limit)
+    })
+    .await
 }
 
 async fn policy(State(state): State<Shared>) -> Reply {

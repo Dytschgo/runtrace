@@ -323,10 +323,19 @@ pub struct Forecast {
     pub at_3h: Point,
     pub at_reset: Point,
     pub limit_hit_at: Option<DateTime<Utc>>,
+    pub limit_hit_band: Option<LimitHitBand>,
     pub limit_hit_supported: bool,
     pub current_used_percentage: f64,
+    pub if_pace_continues_at_reset_used_percentage: Option<f64>,
     method: &'static str,
     coverage: Coverage,
+}
+
+#[derive(Debug, serde::Deserialize, Serialize)]
+pub struct LimitHitBand {
+    pub earliest_at: DateTime<Utc>,
+    /// None when the slower scenario does not hit the limit before reset.
+    pub latest_at: Option<DateTime<Utc>>,
 }
 
 impl Projection<'_> {
@@ -394,12 +403,16 @@ impl Projection<'_> {
     }
 
     pub fn used_at(&self, target: i64) -> f64 {
+        self.used_at_pace(target, 1.0)
+    }
+
+    fn used_at_pace(&self, target: i64, pace: f64) -> f64 {
         let horizon = target.clamp(self.now, self.reset) - self.now;
         if horizon == 0 {
             return self.current;
         }
         let prior = self.prior_increments(horizon);
-        (self.current + self.expected_increase(horizon, &prior)).min(100.0)
+        (self.current + self.expected_increase(horizon, &prior) * pace).min(100.0)
     }
 
     pub(crate) fn point(&self, target: i64) -> Point {
@@ -423,21 +436,29 @@ impl Projection<'_> {
         }
     }
 
-    pub fn summary(&self) -> Forecast {
-        let limit_hit_at = if self.current < 100.0 && self.used_at(self.reset - 1) >= 100.0 {
-            let (mut lo, mut hi) = (self.now, self.reset - 1);
-            while hi - lo > 1 {
-                let mid = lo + (hi - lo) / 2;
-                if self.used_at(mid) >= 100.0 {
-                    hi = mid;
-                } else {
-                    lo = mid;
-                }
+    fn limit_at_pace(&self, pace: f64) -> Option<DateTime<Utc>> {
+        if self.current >= 100.0 || self.used_at_pace(self.reset - 1, pace) < 100.0 {
+            return None;
+        }
+        let (mut lo, mut hi) = (self.now, self.reset - 1);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if self.used_at_pace(mid, pace) >= 100.0 {
+                hi = mid;
+            } else {
+                lo = mid;
             }
-            instant(hi)
-        } else {
-            None
-        };
+        }
+        instant(hi)
+    }
+
+    pub fn summary(&self) -> Forecast {
+        let limit_hit_at = self.limit_at_pace(1.0);
+        // Show what a 25% change in projected burn would do to crossing time.
+        let limit_hit_band = limit_hit_at.map(|eta| LimitHitBand {
+            earliest_at: self.limit_at_pace(1.25).unwrap_or(eta),
+            latest_at: self.limit_at_pace(0.75),
+        });
         let sustained_eta = (100.0 - self.current) / self.warning_rate;
         let supported = self.warning_rate > 0.0
             && sustained_eta <= WARNING_HORIZON_MS as f64
@@ -448,8 +469,12 @@ impl Projection<'_> {
             at_3h: self.point(self.now + 3 * HOUR_MS),
             at_reset: self.point(self.reset),
             limit_hit_at,
+            limit_hit_band,
             limit_hit_supported: supported,
             current_used_percentage: self.current,
+            if_pace_continues_at_reset_used_percentage: (self.prefix.len() >= 2).then(|| {
+                (self.current + self.recent_rate * (self.reset - self.now) as f64).min(100.0)
+            }),
             method: "recent_pace_and_window_history",
             coverage: Coverage {
                 samples: self.prefix.len(),
