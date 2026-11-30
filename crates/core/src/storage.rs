@@ -199,6 +199,7 @@ impl Store {
             analytics_ready: std::cell::Cell::new(false),
             record_batch: Default::default(),
         };
+        crate::search_index::import::open(&store.conn)?;
         crate::cold::anchor_relative_segments(c, &store)?;
         crate::cold::recover_archive(c, &store)?;
         crate::cold::backfill_record_bounds(&store.conn)?;

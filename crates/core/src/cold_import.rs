@@ -2,6 +2,7 @@
 use super::{Publication, TABLES, segment_name};
 use crate::{
     privacy::hash,
+    search_index::import::Document as SearchDocument,
     storage::{Incoming, RECORD_COLUMNS, RecordValues, Store, content_digest, id, now},
 };
 use anyhow::{Result, bail, ensure};
@@ -213,9 +214,10 @@ impl<'a> ImportParquet<'a> {
         instance: &str,
         rows: &[PreparedRecord],
         stream_analytics: bool,
-    ) -> Result<PreparedParquet> {
+    ) -> Result<(PreparedParquet, Vec<SearchDocument>)> {
         let mut records = Columns::new(&self.records)?;
         let mut events = Columns::new(&self.events)?;
+        let mut documents = Vec::new();
         let mut analytics = stream_analytics
             .then(|| conn.appender("import_records"))
             .transpose()?;
@@ -259,16 +261,24 @@ impl<'a> ImportParquet<'a> {
                 records.push(values)
             },
             |values| events.push(values),
+            |key, date, text| {
+                if stream_analytics {
+                    documents.push(SearchDocument::new(key, date, text));
+                }
+            },
         )?;
         if let Some(appender) = &mut analytics {
             appender.flush()?;
         }
-        Ok(PreparedParquet {
-            records,
-            events,
-            records_schema: self.records.clone(),
-            events_schema: self.events.clone(),
-        })
+        Ok((
+            PreparedParquet {
+                records,
+                events,
+                records_schema: self.records.clone(),
+                events_schema: self.events.clone(),
+            },
+            documents,
+        ))
     }
 }
 
@@ -348,6 +358,7 @@ pub(super) fn write_hot(
         &mut parquet.lowercase.borrow_mut(),
         |_, values| Ok(records.append_row(values)?),
         |values| Ok(events.append_row(values)?),
+        |_, _, _| {},
     )?;
     records.flush()?;
     events.flush()?;
@@ -420,6 +431,7 @@ fn project_rows(
     lowercase: &mut HashMap<char, char>,
     mut write_record: impl FnMut(&serde_json::Value, &[&dyn ToSql]) -> Result<()>,
     mut write_event: impl FnMut(&[&dyn ToSql]) -> Result<()>,
+    mut write_search: impl FnMut(&str, &str, String),
 ) -> Result<()> {
     let captured = now();
     let mut search = |text: &str| -> Result<String> {
@@ -480,6 +492,9 @@ fn project_rows(
             search_text: search_text.as_deref(),
         }
         .with_params(|values| write_record(&row.data, values))?;
+        if let Some(search_text) = search_text {
+            write_search(key, &row.date, search_text);
+        }
         write_event(params![
             event,
             key,

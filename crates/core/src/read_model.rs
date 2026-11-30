@@ -28,7 +28,11 @@ pub(crate) fn current(s: &Store) -> bool {
 }
 
 pub(crate) fn import_stream_current(s: &Store) -> bool {
-    s.setting(STREAM).as_deref() == Some(&format!("{LAYOUT}:{}", cost::version()))
+    s.setting(STREAM).as_deref() == Some(&stream_version())
+}
+
+fn stream_version() -> String {
+    format!("{LAYOUT}:{}:postings", cost::version())
 }
 
 pub(crate) fn initialize(s: &Store) -> Result<()> {
@@ -60,7 +64,7 @@ pub(crate) fn begin_import(s: &Store, empty: bool) -> Result<bool> {
         return Ok(false);
     }
     let conn = &s.conn;
-    let version = format!("{LAYOUT}:{}", cost::version());
+    let version = stream_version();
     let has_evidence: bool =
         conn.query_row("SELECT EXISTS(FROM request_cost_evidence)", [], |row| {
             row.get(0)
@@ -86,6 +90,8 @@ pub(crate) fn begin_import(s: &Store, empty: bool) -> Result<bool> {
         projection("records"),
         priced("false"),
     ))?;
+    search_index::import::clear(conn)?;
+    search_index::create_postings(conn)?;
     rollups::begin_import(&tx)?;
     s.set(STREAM, &version)?;
     tx.commit()?;
@@ -106,15 +112,21 @@ pub(crate) fn stage_import(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn append_import(conn: &Connection, has_turns: bool, has_threads: bool) -> Result<()> {
+pub(crate) fn append_import(
+    conn: &Connection,
+    segment: i64,
+    has_turns: bool,
+    has_threads: bool,
+) -> Result<()> {
     let started = std::time::Instant::now();
     conn.execute_batch(&format!(
         "CREATE TEMP TABLE import_projected AS {};
-         DROP TABLE import_records;
-         INSERT INTO analytics_records BY NAME SELECT * FROM import_projected",
+         DROP TABLE import_records",
         projection("import_records"),
     ))
     .context("Project streamed analytics and search signatures")?;
+    search_index::import::append_documents(conn, segment)?;
+    conn.execute_batch("INSERT INTO analytics_records BY NAME SELECT * FROM import_projected")?;
     let projected = started.elapsed();
     if has_turns {
         conn.execute_batch(&format!(
@@ -161,11 +173,11 @@ pub(crate) fn initialize_import(s: &mut Store, c: &Config) -> Result<()> {
     if !import_stream_current(s) {
         materialize_import(s, c)?;
         refresh_import_quota(s)?;
+        let started = std::time::Instant::now();
+        s.reopen_import_writer(c)?;
+        search_index::rebuild_import(&s.conn).context("Build search postings")?;
+        trace_import_step("search_postings", started);
     }
-    let started = std::time::Instant::now();
-    s.reopen_import_writer(c)?;
-    search_index::rebuild_import(&s.conn).context("Build search postings")?;
-    trace_import_step("search_postings", started);
     // Reopen between ART builds so each starts with the full memory budget.
     for index in RECORD_INDEXES
         .into_iter()

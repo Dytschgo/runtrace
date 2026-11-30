@@ -5,8 +5,10 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import struct
 import subprocess
 import time
+import zlib
 
 import duckdb
 from m1_compare_import import describe
@@ -20,9 +22,18 @@ def tool_payload(index, occurred, updated, output):
     ))
 
 
-def create_source(path, count):
+def create_source(path, count, indexed_tools=0):
     older = "2026-01-01T00:00:00Z"
     recent = "2026-11-28T00:00:00Z"
+
+    def tool_rows():
+        for i in range(count):
+            date = recent if i < indexed_tools or i == count - 1 else older
+            output = "synthetic text " * 60
+            if i < indexed_tools:
+                output += " ".join(f"word{i:04}part{j:02}" for j in range(32))
+            yield f"item-{i}", date, tool_payload(i, date, date, output)
+
     with sqlite3.connect(path) as db:
         db.executescript("""
             CREATE TABLE projection_projects(project_id TEXT PRIMARY KEY, title TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
@@ -39,10 +50,7 @@ def create_source(path, count):
         db.executemany("""
             INSERT INTO orchestration_v2_projection_turn_items
             VALUES (?,'t','r',?,'command_execution','completed',?)
-        """, [
-            (f"item-{i}", date, tool_payload(i, date, date, "synthetic text " * 60))
-            for i in range(count) for date in [recent if i == count - 1 else older]
-        ])
+        """, tool_rows())
 
 
 def run_import(command, env, case, label, timeout=180):
@@ -58,20 +66,33 @@ def run_import(command, env, case, label, timeout=180):
 
 def kill_import(command, env, case, target, *, attempt=1, timeout=120):
     previous = {path.name.removesuffix(".tmp") for path in (case / "archive").glob("cold-*")}
-    with (case / f"killed-{attempt:02}.stderr.log").open("w") as stderr:
+    log = case / f"killed-{attempt:02}.stderr.log"
+    if target == "postings":
+        env = dict(env, RUST_LOG="runtrace_import_profile=trace")
+    with log.open("w") as stderr, log.open(encoding="utf-8", errors="replace") as progress:
         proc = subprocess.Popen(command, env=env, cwd=case, stdout=subprocess.DEVNULL, stderr=stderr)
         deadline = time.perf_counter() + timeout
         observed = None
+        posting_stage = None
         try:
             while proc.poll() is None and time.perf_counter() < deadline:
                 files = {path.name for path in (case / "archive").glob("cold-*")
                          if path.name.removesuffix(".tmp") not in previous}
                 staged = sum(name.endswith(".tmp") for name in files)
                 published = len(files) - staged
+                if target == "postings":
+                    for line in progress:
+                        if "initial_posting_build_started" in line:
+                            posting_stage = "build"
+                        elif "initial_posting_append_started" in line:
+                            posting_stage = "append"
+                        elif "initial_posting_runs" in line or "initial_posting_append" in line:
+                            posting_stage = None
                 hit = {
                     "staged": staged or published,
                     "published": published,
                     "later_batch": published >= 3,
+                    "postings": posting_stage is not None,
                 }[target]
                 if hit:
                     observed = (staged, published)
@@ -82,7 +103,7 @@ def kill_import(command, env, case, target, *, attempt=1, timeout=120):
             if proc.poll() is None:
                 proc.kill()
             proc.wait()
-    return observed
+    return (*observed, posting_stage)
 
 
 def setup(case, source, template, exe):
@@ -103,9 +124,10 @@ def full_history(args, out, template, env):
     results = {"cases": []}
     result_path = out / "results.json"
     for i in range(args.kills):
-        target = ("staged", "published", "later_batch")[i % 3]
-        staged, published = kill_import(command, env, case, target, attempt=i + 1, timeout=args.timeout)
-        results["cases"].append(dict(kill_target=target, staged_files=staged, published_files=published))
+        target = kill_target(args, i)
+        staged, published, posting_stage = kill_import(command, env, case, target, attempt=i + 1, timeout=args.timeout)
+        results["cases"].append(dict(kill_target=target, posting_stage=posting_stage,
+                                    staged_files=staged, published_files=published))
         result_path.write_text(json.dumps(results, indent=2))
     changed, seconds = run_import(command, env, case, "resume", timeout=args.timeout)
     results.update(resume_changed=changed, resume_seconds=seconds)
@@ -167,6 +189,68 @@ def verify(case, expected, expected_events, *, allow_record_replacements=False):
         return len(paths)
 
 
+def register_posting_reader(db):
+    def decode(blob):
+        size, = struct.unpack_from("<I", blob)
+        data = zlib.decompress(blob[4:])
+        assert len(data) == size
+        groups = []
+        offset = 0
+        while offset < size:
+            term_bytes, count = struct.unpack_from("<IH", data, offset)
+            offset += 6
+            token = data[offset:offset + term_bytes].decode("ascii")
+            offset += term_bytes
+            ordinals = struct.unpack_from(f"<{count}H", data, offset)
+            offset += count * 2
+            groups.append({"token": token, "ordinals": list(ordinals)})
+        return groups
+
+    group = duckdb.struct_type({"token": duckdb.sqltypes.VARCHAR,
+                               "ordinals": duckdb.list_type(duckdb.sqltypes.USMALLINT)})
+    db.create_function("m1_decode_postings", decode, [duckdb.sqltypes.BLOB], duckdb.list_type(group))
+
+
+def posting_memberships_sql(segment_filter="true"):
+    return f"""
+        SELECT bucket,token,instance_id,project_id,model,provider_family,kind,doc.at_us,doc.id
+        FROM (SELECT * EXCLUDE(documents),unnest(documents) doc FROM analytics_search_postings)
+        UNION ALL
+        SELECT p.bucket,p.token,d.instance_id,d.project_id,d.model,d.provider_family,d.kind,d.at_us,d.id
+        FROM (
+            SELECT bucket,segment,entry.token AS token,unnest(entry.ordinals) AS ordinal
+            FROM (SELECT bucket,segment,unnest(m1_decode_postings(postings)) AS entry
+                  FROM analytics_import_search_postings WHERE {segment_filter})
+        ) p
+        JOIN (SELECT * FROM analytics_import_search_documents WHERE {segment_filter}) d
+        USING (segment,ordinal)
+    """
+
+
+def verify_postings(db):
+    register_posting_reader(db)
+    expected = """
+        SELECT bucket,token,instance_id,project_id,model,provider_family,kind,at_us,id
+        FROM (SELECT *,unnest(list_distinct(regexp_extract_all(search_text,'[a-z0-9]+'))) token
+              FROM analytics_records)
+    """
+    diff, rows = db.execute(f"""
+        WITH expected AS ({expected}), actual AS ({posting_memberships_sql()})
+        SELECT (SELECT count(*) FROM ((FROM expected EXCEPT ALL FROM actual)
+                                     UNION ALL (FROM actual EXCEPT ALL FROM expected))),
+               (SELECT count(*) FROM actual)
+    """).fetchone()
+    assert rows > 0 and diff == 0, "Posting memberships differ after recovery"
+    return rows
+
+
+def kill_target(args, index):
+    targets = ("staged", "published", "later_batch")
+    if args.during_postings:
+        targets += ("postings",)
+    return targets[index % len(targets)]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", required=True, type=Path)
@@ -176,6 +260,7 @@ def main():
     parser.add_argument("--expect", type=Path, help="completed store to compare with the resumed full history")
     parser.add_argument("--readers", type=int, help="explicit frozen-source reader override")
     parser.add_argument("--timeout", type=float, default=900, help="full-history timeout per attempt")
+    parser.add_argument("--during-postings", action="store_true", help="also kill during a streamed posting run")
     args = parser.parse_args()
     if bool(args.source) != bool(args.expect) or args.kills < 1:
         parser.error("supply --source and --expect together; --kills must be positive")
@@ -192,13 +277,15 @@ def main():
     source = out / "synthetic.sqlite"
     count = 5000
     expected = count + 4
-    create_source(source, count)
+    # Keep enough content inside the retention window to catch the posting
+    # worker while it is active, without holding it open with a test delay.
+    create_source(source, count, indexed_tools=1024 if args.during_postings else 0)
     results = []
     for i in range(args.kills):
         case = out / f"case-{i + 1:02}"
         command = setup(case, source, template, args.exe)
-        target = ("staged", "published", "later_batch")[i % 3]
-        staged, published = kill_import(command, env, case, target)
+        target = kill_target(args, i)
+        staged, published, posting_stage = kill_import(command, env, case, target)
         changed, seconds = run_import(command, env, case, "resume")
         assert 0 < changed <= expected
         if target == "later_batch":
@@ -208,8 +295,10 @@ def main():
             assert db.execute(
                 "SELECT count(*) FROM analytics_records WHERE kind='tool' AND source_id=?",
                 [f"item-{count - 1}"],
-            ).fetchone()[0] == 1
+            ).fetchall()[0][0] == 1
+            posting_memberships = verify_postings(db) if args.during_postings else None
         results.append(dict(kill_target=target, staged_files=staged, published_files=published,
+                            posting_stage=posting_stage, posting_memberships=posting_memberships,
                             committed_before_kill=expected - changed, resume_seconds=seconds,
                             verified_files=files))
         (out / "results.json").write_text(json.dumps({"cases": results}, indent=2))
@@ -224,6 +313,9 @@ def main():
     changed, edit_seconds = run_import(command, env, case, "edit")
     assert changed == 1
     verify(case, expected, expected + 1, allow_record_replacements=True)
+    if args.during_postings:
+        with duckdb.connect(str(case / "usage.duckdb"), read_only=True) as db:
+            verify_postings(db)
     (out / "results.json").write_text(json.dumps({
         "cases": results, "noop_seconds": noop_seconds,
         "edit_seconds": edit_seconds, "changed_after_edit": changed,
