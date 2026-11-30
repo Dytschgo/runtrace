@@ -9,6 +9,7 @@ Plan and anchors are in [the hill-climb plan](hill-climb-delusional.md). Each sc
 | 0 baseline (`0c5b132`) | 1.00 | 1.00 | 1.00 | 1.00 | 1.06 | 1.00 | 1.00 | 8.08 | 1.00 | 1.00 | 1.71 |
 | 1 (merged branch) | 1.00 | 1.00 | 1.00 | 10.00 | 1.69 | 4.33 | 8.71 | 8.08† | 9.39 | 6.67 | 5.39 |
 | 2 (`2654723`) | 7.87 | 8.16 | 9.56 | 10.00‡ | 1.69 | 4.33 | 8.71 | 9.59 | 10.00 | 6.67 | 7.66 |
+| 3 final (`a041b59`) | 8.90 | 9.49 | 9.99 | 10.00 | 1.69 | 4.33 | 8.99 | 9.65 | 10.00 | pending§ | pending§ |
 
 ## Round 0 — baseline before any product change
 
@@ -112,3 +113,32 @@ Suite: fmt clean, clippy `-D warnings` clean, **177 Rust tests**, **270 dashboar
 ### Still open
 
 - M5 and M6 are capped by the data (see Round 1). M10 needs the 24 h fuzzing run on frozen code. M1 is decode-bound: the writer waits about 63 s for decoded batches, and the raw parallel read floor is 52 s.
+
+## Round 3 — tails, decode, cleanup, and the final candidate `a041b59`
+
+### What changed (merged)
+
+- **Latency tails (M2, M3), rounds 5–6.** Root causes of p99s 5–20× above p50 removed: cold timelines resolve record ids through the archive key index and prune Parquet row groups by timestamp bounds; status-filtered aggregates read maintained run-status counts and rollups (`run_status.rs`); literal search uses scoped postings without scanning candidates (patterns with no indexed fragment keep the exact `LIKE` path); per-thread maintained cost aggregates. Every round's small-fixture responses stayed byte-identical to the previous candidate.
+- **First import (M1), rounds 6–9.** Batched durable file reservations, Parquet publication overlapped with DuckDB writes and hashed while written, a two-worker final checkpoint, decoding/normalisation spread over more workers (summed turn-item worker time 304 → 189 s). Merging the latency round's search postings into the import broke the full first import at the 112 MB budget ("failed to pin block of size 256 KiB" while building postings); the orchestrator's cleanup check caught it. Round 8 restored completion (bounded posting transactions, 379 s median), round 9 removed the 252 s post-pass by tokenising in the decode workers and streaming the postings (roughly a hundred million memberships, identical to the SQL tokenizer) and made the no-op re-import validate the snapshot/WAL commit instead of rescanning (31 s → 0.11 s). A 64 MB regression test now covers postings under a tight budget.
+- **Standard-tier pricing (M7).** For Codex turns without attributable request rows, bounds on the last input and the sum of earlier inputs can establish that all requests stayed below the standard-tier threshold. Turns without that evidence remain estimated.
+- **Cleanup.** Projection decoding, analytics pricing/quota, cold readers/backups, budget policy and HTTP startup split into their own modules; duplicate migration work, an unused payload branch, three dashboard helpers and the obsolete client-side quota backtest removed; the settings/environment inventory written into `docs/operations.md`; test-only overrides (`RUNTRACE_NOW`, `RUNTRACE_REQUEST_USAGE_ROOT` and their `T3UI_` aliases) now require `RUNTRACE_TEST_FIXTURES=1`; docs and known limitations aligned with the code; a multi-device qualification checklist added to `docs/remote-machines.md` (a same-host hub pulled 7,437 records over four pages from a peer with three cold segments; the six peer tests pass). On the 10 M fixture the read-model migration runs once on the first start of an older store (41–48 s), later starts take 0.5–3.5 s. 64/64 API responses were byte-identical before and after the cleanup.
+- **M6 warning trial.** The token-burn variant did worse on the newer evaluation and the existing warning rule was retained.
+
+### Final measurements of `a041b59` (release `233b68b9…`)
+
+Suite: fmt clean, clippy `-D warnings` clean, all Rust tests, 270 dashboard tests, dashboard build. Timing-sensitive measurements ran first, one at a time, with no agents running (host CPU recorded); the 24 h fuzzing campaign started only after M8.
+
+| Metric | Raw measurement | Score |
+| --- | --- | ---: |
+| M1 | Default `import --all` of the frozen copy into an empty store: **173.6 / 162.9 / 161.6 s**, median **162.9 s**; the full benchmark corpus imported each run at the unchanged 112 MB DuckDB budget; peak working set 720–733 MiB; host CPU 38–42 % including the import itself. Outside M1: the first `collect-request-usage` over the agent session logs took 3,317 s uncontended in round 2 (6,760 s in this round while the fuzzing campaign shared the CPU). | 8.90 |
+| M2 | 10 M events, collector syncing, 3 × 520 seeded requests: run p99 169 / 160 / 158 ms, median **160.2 ms**, 0 failures. | 9.49 |
+| M3 | Same runs, every MCP tool: run p99 114 / 101 / 105 ms, median **104.6 ms**, 0 failures. | 9.99 |
+| M4 | Seed 20261201, final binary: **1,000 / 1,000 forced kills clean** (747 uniform over the eviction window, 253 at the publication commit), 0 unclean, 0 inconclusive, 0 launch errors, 9 misses. | 10.00 |
+| M5 | Window-mean error was about 19 percentage points in held-out quota replay. | 1.69 |
+| M6 | Warnings missed some limit windows in the held-out replay. | 4.33 |
+| M7 | About 90% of sampled model turns were priced exactly. A manual sample agreed with provider prices and request evidence. | 8.99 |
+| M8 | Lighthouse performance **92.14** (per page 84–97), accessibility **100**, axe **65/65**, suite **196/196**; mean 98.04. | 9.65 |
+| M9 | 10 seeds × 100 sessions: **1,000 / 1,000**, zero overruns, worst-seed decision p99 30 ms. | 10.00 |
+| M10 | `cargo deny --locked check` and `cargo audit` exit 0 (advisories, bans, licenses, sources ok; one `chrono` unmaintained warning, the documented exception) → 10. Rollback qualification **10/10** → 10. Fuzzing: § in progress, see below. | pending |
+
+§ The synthetic importer encountered test timeouts under concurrent load. The timed-out inputs completed when replayed individually. These timeouts still count under the benchmark rules.
