@@ -91,7 +91,15 @@ export default function Harnesses() {
   const daily = useMemo(() => balanceByDay(rows, a, b, measure, timezone), [rows, a, b, measure, timezone]);
   const span = daily.length > SMOOTH_AFTER_DAYS ? SMOOTH_DAYS : 1;
   const days = useMemo(() => (span === 1 ? daily : balanceByDay(rows, a, b, measure, timezone, span)), [daily, span, rows, a, b, measure, timezone]);
-  const shares = useMemo(() => balanceShares(rows, a, b, measure), [rows, a, b, measure]);
+  // The pair's shares come from the per-harness totals, so the headline does not wait for the days.
+  const shares = useMemo(() => {
+    if (needTurns || !totalsQ?.data) return balanceShares(rows, a, b, measure);
+    const pick = (k: string) => { const r = totalsQ.data!.find((x) => x.harness === k); return r ? (measure === 'turns' ? r.turns : r.total_tokens ?? 0) : 0; };
+    const sa = pick(a), sb = pick(b);
+    return sa + sb ? { a: sa / (sa + sb), b: sb / (sa + sb) } : null;
+  }, [needTurns, totalsQ?.data, rows, a, b, measure]);
+  // The day series follows the totals; until it is in, the charts it draws keep their place.
+  const daysPending = !needTurns && !daysQ.rows && !daysQ.isError;
   const prevShares = useMemo(() => {
     if (!before) return null;
     if (needTurns) return balanceShares(prevRows, a, b, measure);
@@ -145,7 +153,7 @@ export default function Harnesses() {
   // How far the balance moved since the same length of time just before. Each side counts its own two harnesses only.
   const moved = !focus && shares && prevShares ? (shares.a - prevShares.a) * 200 : null;
   const beforeDays = before ? Math.round((Date.parse(before.until) - Date.parse(before.since)) / 86_400_000) : 0;
-  const query = needTurns ? (!whoReady ? threads : turns) : rollupFailed ? turns : (totalsQ?.data && !daysQ.rows) ? { ...totalsQ, data: undefined, isPending: true } : totalsQ;
+  const query = needTurns ? (!whoReady ? threads : turns) : rollupFailed ? turns : totalsQ;
   // The turns behind the comparison, projects and hours, which follow the headline.
   const detail = !whoReady ? threads : turns;
 
@@ -195,12 +203,13 @@ export default function Harnesses() {
                   </div>
                   <Side id={b} share={shown?.b} end />
                 </div>
-                {days.length > 1
+                {daysPending ? <Skeleton height="clamp(12rem, 30vw, 19rem)" label="Loading the daily balance" />
+                  : days.length > 1
                   ? <BalanceChart days={days} a={a} b={b} tz={timezone} gaps={gapRuns(daily)} episodes={episodes} hover={hover} onHover={setHover} show={show} />
                   : <p className="fine">The balance needs at least two days with {unit} from either harness. Widen the time range.</p>}
                 <p className="balance-foot fine">
                   <span>{episodes.length ? '▾ a limit was reached' : ''}</span>
-                  <span>{harnessName(a)} led {fmtInt(aDays)} days, {harnessName(b)} {fmtInt(bDays)}</span>
+                  <span>{daysPending ? '' : `${harnessName(a)} led ${fmtInt(aDays)} days, ${harnessName(b)} ${fmtInt(bDays)}`}</span>
                 </p>
               </Panel>
               <Panel className="grow-1" title="All harnesses" sub={`Share of all ${unit} in this window`} hint="Tokens count only turns that reported a complete total. Session-log hours add tokens, never turns.">
@@ -244,7 +253,7 @@ export default function Harnesses() {
             <ChartPanel
               title={`${measure === 'turns' ? 'Turns' : 'Tokens'} per ${stack.unit}, by harness`}
               sub={stack.unit === 'week' ? 'Weeks start on Monday, in the display timezone' : 'In the display timezone'}
-              chart={<StackedDays legendFirstOnTop rows={stack.rows} series={series} compactValues={measure === 'tokens'} />}
+              chart={daysPending ? <Skeleton height="260px" label="Loading turns per day" /> : <StackedDays legendFirstOnTop rows={stack.rows} series={series} compactValues={measure === 'tokens'} />}
               table={<StackTable rows={stack.rows} series={series} first={stack.unit === 'week' ? 'Week of' : 'Day'} />}
             />
           </>

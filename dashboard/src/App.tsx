@@ -1,4 +1,4 @@
-import { Component, lazy, startTransition, Suspense, useEffect, useState, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
+import { Component, lazy, Suspense, type ComponentType, type ErrorInfo, type ReactNode } from 'react';
 import { Shell } from './components/Shell';
 import { ErrorState, Skeleton } from './components/ui';
 import { useUrl, type PageName } from './lib/url';
@@ -36,26 +36,15 @@ class PageBoundary extends Component<{ children: ReactNode; resetKey: string }, 
   }
 }
 
-/**
- * The shell (navigation, filters, skip link) is drawn at once; the opened page follows as a transition, which React
- * draws in slices, so the first screen never blocks the main thread in one long task.
- */
-function usePageReady() {
-  const [ready, setReady] = useState(false);
-  useEffect(() => { startTransition(() => setReady(true)); }, []);
-  return ready;
-}
-
 export function App() {
   const { page } = useUrl();
   const Page = pages[page];
-  const ready = usePageReady();
   return (
     <PageBoundary resetKey={`shell-${page}`}>
       <Shell>
         <PageBoundary resetKey={page}>
           <Suspense fallback={<Skeleton height="24rem" label={`Loading ${page}`} />}>
-            {ready ? <Page /> : <Skeleton height="24rem" label={`Loading ${page}`} />}
+            <Page />
           </Suspense>
         </PageBoundary>
       </Shell>

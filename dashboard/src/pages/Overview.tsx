@@ -1,5 +1,5 @@
 import { sourceKey } from '../lib/entities';
-import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { startTransition, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ArrowUpRight, Download, GitCompareArrows, ZoomOut } from 'lucide-react';
 import { ActivityHeatmap } from '../components/heatmap';
 import { Counter } from '../components/motion';
@@ -25,8 +25,18 @@ import { ChangeArrow, GapCell, GroupLine, signedPct, TokenTypes } from './overvi
 import { DelegationPanel, KeyTotals, recentThreads, RecentThreadsPanel, ToolsPanel, type ThreadActivity } from './overview/panels';
 import { GROUPS, isGroup, isMetric, isRes, periodBefore, RES_OPTIONS, RES_WORDS } from './overview/trace';
 
-/** The landing page: tokens over time by model, provider or project, with the totals and panels that follow the same window. */
+/**
+ * The landing page mounts as a transition: the shell is drawn at once and this page, the heaviest first render, follows
+ * in slices, so opening the dashboard never blocks the main thread in one long task.
+ */
 export default function Overview() {
+  const [ready, setReady] = useState(false);
+  useEffect(() => { startTransition(() => setReady(true)); }, []);
+  return ready ? <OverviewPage /> : <Skeleton height="24rem" label="Loading Overview" />;
+}
+
+/** Tokens over time by model, provider or project, with the totals and panels that follow the same window. */
+function OverviewPage() {
   // A long list fades at its foot while more rows wait below, so a cut-off row reads as more to scroll, not a glitch.
   const fadeRef = useRef<HTMLUListElement>(null);
   const [listOpen, setListOpen] = useState(false);
