@@ -15,6 +15,7 @@ import { useSettings } from '../lib/settings';
 import { applyPatch, CHORDS, focusRequest, PAGES, pushSearch, useUrl, type PageName } from '../lib/url';
 import { Logo } from './Logo';
 import { UpdateNotice } from './UpdateNotice';
+import { CostProgressNotice } from './CostProgressNotice';
 import { TimeSlider } from './TimeSlider';
 import { AppLink, Segmented, SelectField } from './ui';
 
@@ -345,6 +346,7 @@ export function Shell({ children }: { children: ReactNode }) {
           </div>
         )}
         {/* It floats over the foot of the window rather than pushing the page down when it arrives after the page drew. */}
+        <div className="notice-stack">
         {!health.isError && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
           <strong>{readiness.isError ? 'Collection status is unavailable.' : notice?.title}</strong>
           <span>{readiness.isError ? 'The service is reachable, but its collector status could not be read.' : notice?.detail}</span>
@@ -353,6 +355,9 @@ export function Shell({ children }: { children: ReactNode }) {
           <button type="button" className="link-btn" onClick={() => readiness.refetch()}>Check again</button>
           <button type="button" className="icon-btn collector-close" aria-label="Hide this notice" title="Hide this notice" onClick={() => setDismissed(noticeKey)}><X size={14} aria-hidden="true" /></button>
         </div>}
+        {/* Only where cost or token figures depend on the scan: Cost, the Overview and a thread's "why was this expensive". */}
+        {!health.isError && <CostProgressNotice enabled={page === 'Cost' || page === 'Overview' || (page === 'Threads' && !!threadId)} />}
+        </div>
         <div className="page" key={page}>{children}</div>
       </main>
       {/* Outside main, so it is the page's footer landmark rather than part of the content. */}

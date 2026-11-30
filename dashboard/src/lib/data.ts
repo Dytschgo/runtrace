@@ -1,10 +1,11 @@
 import { sourceKey } from './entities';
 import { hasTurnUsage } from './entities';
-import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { tokensByKey, type ThreadTokens, type ToolCoverage, type ToolStat, type ToolSummary } from './analytics';
 import { getEntities, getJson, scanHourly, scanPages } from './api';
 import type { CollectorHealth } from './collection';
+import { costPollInterval, parseCostProgress, progressSignature, type CostProgress } from './costProgress';
 import { toAgent, toThread, toTool, toTurn, type TurnRow } from './entities';
 import { apiParams, resolveFilters, type Filters, DEFAULT_RANGE } from './filters';
 import { fromQueries, type Load, type LoadState } from './load';
@@ -466,4 +467,45 @@ export function useThreadCost(id: string, f: Pick<Filters, 'instance'>, enabled 
     enabled,
     queryFn: ({ signal }) => getJson<import('./cost').ThreadCost>(`threads/${encodeURIComponent(id)}/cost`, params, signal),
   });
+}
+
+/** True a moment after the page has loaded and gone quiet, so a request that is not needed for the first paint waits for it. */
+export function useAfterLoad(delayMs = 1_500): boolean {
+  const [go, setGo] = useState(false);
+  useEffect(() => {
+    if (go) return;
+    let timer = 0;
+    const start = () => { timer = window.setTimeout(() => setGo(true), delayMs); };
+    if (document.readyState === 'complete') start();
+    else addEventListener('load', start, { once: true });
+    return () => { removeEventListener('load', start); window.clearTimeout(timer); };
+  }, [go, delayMs]);
+  return go;
+}
+
+/**
+ * Progress of the service's scan for exact per-request costs. Read after the page has loaded, every 15 s while it runs and
+ * not at all once it is done, while the tab is hidden, or when the service has no such route (an older service answers
+ * 400, 404 or 405, or a page that is not JSON); those read as null. `lastMoved` is when the committed files last changed.
+ */
+export function useCostProgress(enabled: boolean) {
+  const loaded = useAfterLoad();
+  const query = useQuery<CostProgress | null>({
+    queryKey: ['cost/progress'],
+    enabled: enabled && loaded,
+    retry: false,
+    staleTime: 10_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: (q) => costPollInterval(q.state.data),
+    queryFn: async ({ signal }) => {
+      const res = await fetch('/api/v1/cost/progress', { signal, headers: { Accept: 'application/json' } });
+      if (res.status === 400 || res.status === 404 || res.status === 405) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      try { return parseCostProgress(await res.json()); } catch { return null; }
+    },
+  });
+  const moved = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
+  const sig = progressSignature(query.data);
+  if (sig && moved.current.sig !== sig) moved.current = { sig, at: query.dataUpdatedAt || Date.now() };
+  return { progress: query.data ?? null, lastMoved: sig ? moved.current.at : undefined, query };
 }
