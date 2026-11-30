@@ -10,6 +10,7 @@ mod power_history;
 mod queries;
 mod quota_notify;
 mod quota_sampler;
+mod request_usage;
 mod serve;
 mod update;
 use anyhow::Result;

@@ -884,9 +884,6 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         if deferred {
             checkpoint_offline_import(s, &report, false)?;
         }
-        if !immutable {
-            collect_request_usage(c, s);
-        }
         report["duration_ms"] = json!(started.elapsed().as_millis());
         return Ok(report);
     }
@@ -928,9 +925,6 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
     if pending {
         s.enable_import_analytics(c)
             .context("Build initial dashboard analytics")?;
-    }
-    if !o.dry_run && o.immutable_source_readers.is_none() {
-        collect_request_usage(c, s);
     }
     if !streamed
         && (deferred || pending || report["changed"].as_u64().is_some_and(|count| count > 0))
@@ -1218,13 +1212,6 @@ fn import_with_admission(
         if let Some(initial) = initial {
             initial.finish(s, &report)?;
         }
-        if !o.dry_run
-            && !s.frozen_load
-            && o.immutable_source_readers.is_none()
-            && report["paused"] != true
-        {
-            collect_request_usage(c, s);
-        }
         return Ok(report);
     }
     if o.archive_batches && !o.dry_run {
@@ -1410,20 +1397,9 @@ fn import_with_admission(
         }
         initial.finish(s, &report)?;
     }
-    if !o.dry_run && o.immutable_source_readers.is_none() && !s.frozen_load {
-        collect_request_usage(c, s);
-    }
     Ok(report)
 }
 
-fn collect_request_usage(c: &Config, s: &Store) {
-    if let Err(error) = crate::session_logs::collect_request_usage(c, s) {
-        tracing::warn!(
-            operation = "request_usage",
-            error_category = error_category(&error)
-        );
-    }
-}
 pub fn error_category(error: &anyhow::Error) -> &'static str {
     let message = format!("{error:#}").to_lowercase();
     if error.downcast_ref::<serde_json::Error>().is_some() {

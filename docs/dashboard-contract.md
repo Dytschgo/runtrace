@@ -132,6 +132,25 @@ blocks. It is null when no turn has a cost. `GET /api/v1/cost/coverage`
 counts every model-turn record by status, including missing usage and model
 identities and legacy session-log blocks.
 
+Use `GET /api/v1/cost/progress` to track the local request-evidence scan.
+`GET /health/ready` includes the same object as `request_usage`. HTTP
+readiness and T3 import status are independent of the scan.
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `disabled` when scheduled collection or capture is disabled, `pending` before the first source round, `scanning` while filling evidence, `complete` after the current inventory, `paused` when capture is paused, `retrying` after a scan or write failure, or `failed` if the worker could not start. |
+| `files_done`, `files_total`, `files_failed` | Matching files with current committed cursors, matching files planned this pass, and files that could not be read this pass. |
+| `bytes_done`, `bytes_total` | On-disk sizes of the corresponding file sets, including compressed log sizes and files resumed from committed cursors. |
+| `oldest_covered_at` | UTC timestamp. While filling in, it is the end of the newest turn still waiting on a file. While complete, it is the start of the earliest attributable turn with a matching file. It is null until a file has been processed. |
+| `turns_exactly_priced` | Current local turn count priced using reconciled request rows and an exact cache-write duration where applicable. |
+| `eta_seconds` | Estimated seconds for this pass based on committed file bytes. Null until there is a sample or when the pass is paused or retrying. |
+
+Coverage describes matching agent logs. Use `cost/coverage` for counts by
+pricing status, including turns with missing logs or incomplete telemetry.
+The service revisits appended logs and newly imported turns after later
+source rounds. An offline `import` finishes after T3 collection. Use
+`collect-request-usage` for an explicit synchronous evidence scan.
+
 T3 imports resolve models from the provider-turn model or a single model
 reported with turn usage. Run and unlinked-thread selections remain available
 as requested or fallback identities. A provider session's current model can

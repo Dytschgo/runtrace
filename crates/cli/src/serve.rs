@@ -1,7 +1,7 @@
 //! HTTP service, background jobs and readiness.
 use crate::{
     assets, budget_api, collector, host_load, hosts, peers, power_history, queries, quota_notify,
-    quota_sampler, update,
+    quota_sampler, request_usage, update,
 };
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -34,6 +34,12 @@ where
         c.source.collect_on_serve,
     )));
     let ready_status = status.clone();
+    // The scanners parse and attribute on a separate connection. Only a
+    // bounded publication batch shares the import writer's admission.
+    let writer_admission = Arc::new(Mutex::new(()));
+    let request_usage = request_usage::Job::start(&c, &s, writer_admission.clone());
+    let request_usage_health = request_usage.progress.clone();
+    let request_usage_api = request_usage.progress.clone();
     let collector_poll_seconds = c.source.poll_seconds;
     let storage_identity = c.storage_identity()?;
     let budget_quota = t3ui_core::budget::QuotaCache::default();
@@ -65,6 +71,7 @@ where
         let spare = s.try_clone()?;
         let writer = s.try_clone()?;
         let collect_config = c.clone();
+        let request_usage_wake = request_usage.wake.clone();
         tokio::spawn(async move {
             use collector::Event;
             let mut writer = writer;
@@ -74,10 +81,22 @@ where
             loop {
                 let config = collect_config.clone();
                 let started = std::time::Instant::now();
+                let writer_admission = writer_admission.clone();
+                let wake = request_usage_wake.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let report = collector::run_round(&config, &writer, |sample_cpu| {
-                        host_load::busy(&config.source.background, sample_cpu)
-                    });
+                    let _permit = writer_admission
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let report = collector::run_round(
+                        &config,
+                        &writer,
+                        |sample_cpu| host_load::busy(&config.source.background, sample_cpu),
+                        || {
+                            if let Some(wake) = wake {
+                                let _ = wake.try_send(());
+                            }
+                        },
+                    );
                     (writer, report)
                 })
                 .await;
@@ -220,9 +239,10 @@ where
                 let status = ready_status.clone();
                 let identity = storage_identity.clone();
                 let quota_status = quota_status.clone();
+                let request_usage = request_usage_health.clone();
                 let sync = sync_health();
                 async move {
-                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"sync":sync});
+                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync});
                     #[cfg(feature = "update-test-fixtures")]
                     let (http, body) = update::test_faults::readiness(body).await;
                     #[cfg(not(feature = "update-test-fixtures"))]
@@ -231,6 +251,10 @@ where
                 }
             }),
         )
+        .route("/api/v1/cost/progress", get(move || {
+            let progress = request_usage_api.clone();
+            async move { axum::Json(progress.lock().unwrap().clone()) }
+        }))
         .route("/api/v1/{*path}", get(api))
         .with_state(Arc::new(queries::Queries::new(s)?))
         .merge(budgets)

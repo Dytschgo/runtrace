@@ -15,7 +15,7 @@ MEMORY_MB = 2048  # config/default.toml
 ZSTD_LEVEL = 8
 REPOSITORY = Path(__file__).resolve().parents[2]
 SOURCE = Path("profile/.t3/userdata/statev2.sqlite")
-RUN_PORTS = (*range(4410, 4420), *range(4480, 4490))
+RUN_PORTS = (*range(4410, 4420), *range(4480, 4495))
 
 
 def scratch():
@@ -70,7 +70,7 @@ def read_json(path):
 
 def config(directory, port, collect):
     if port not in RUN_PORTS:
-        raise ValueError("Use a dedicated harness port in 4410-4419 or 4480-4489")
+        raise ValueError("Use a dedicated harness port in 4410-4419 or 4480-4494")
     # TOML basic strings accept JSON's escaping for these paths.
     def setting(name):
         return json.dumps((directory / name).as_posix(), ensure_ascii=False)

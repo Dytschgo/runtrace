@@ -24,6 +24,7 @@ pub fn run_round(
     config: &Config,
     writer: &Store,
     mut busy: impl FnMut(bool) -> Option<DeferReason>,
+    source_ready: impl FnOnce(),
 ) -> anyhow::Result<Round> {
     let mut sample_cpu = true;
     let mut reason = None;
@@ -33,6 +34,9 @@ pub fn run_round(
     });
     if let Some(reason) = reason {
         return report.map(|_| Round::Deferred(reason));
+    }
+    if report.is_ok() {
+        source_ready();
     }
     let maintenance = match busy(sample_cpu) {
         Some(reason) => Ok(json!({"state":"deferred","defer_reason":reason})),
