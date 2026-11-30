@@ -7,7 +7,7 @@ use std::io;
 use t3ui_core::{
     config::Config,
     quota_alerts,
-    quota_forecast::{History, Reading},
+    quota_forecast::{History, MINUTE_MS, Reading},
     storage::Store,
 };
 
@@ -25,6 +25,7 @@ struct Replay {
     windows: Vec<Window>,
     first: usize,
     targets: Vec<Vec<(i64, i64)>>,
+    continuation_targets: Option<Vec<Vec<i64>>>,
 }
 
 fn main() -> Result<()> {
@@ -37,6 +38,12 @@ fn main() -> Result<()> {
         evaluated.len() == replay.targets.len(),
         "Invalid target count"
     );
+    if let Some(targets) = &replay.continuation_targets {
+        ensure!(
+            evaluated.len() == targets.len(),
+            "Invalid continuation target count"
+        );
+    }
     let mut history = History::default();
     for window in &replay.windows {
         history.insert(
@@ -56,8 +63,9 @@ fn main() -> Result<()> {
     let store = Store::open(&config)?;
 
     let mut predictions = Vec::with_capacity(evaluated.len());
+    let mut continuation_predictions = Vec::new();
     let mut first_warnings = Vec::with_capacity(evaluated.len());
-    for (window, targets) in evaluated.iter().zip(replay.targets) {
+    for (index, (window, targets)) in evaluated.iter().zip(replay.targets).enumerate() {
         let project = |now| history.project(&window.provider, &window.kind, window.reset, now);
         predictions.push(
             targets
@@ -65,6 +73,25 @@ fn main() -> Result<()> {
                 .map(|(now, target)| project(now).map(|projection| projection.used_at(target)))
                 .collect::<Vec<_>>(),
         );
+        if let Some(targets) = &replay.continuation_targets {
+            let start = window.reset - window.minutes * MINUTE_MS;
+            continuation_predictions.push(
+                targets[index]
+                    .iter()
+                    .map(|&now| {
+                        // The API exposes a forecast only after an observed reading.
+                        let observed = window.readings.iter().any(|r| {
+                            (start..=now).contains(&r.at) && r.used.is_finite() && r.used >= 0.0
+                        });
+                        let forecast = project(now).filter(|_| observed)?.summary();
+                        Some(json!({
+                            "used": forecast.at_1h.used_percentage,
+                            "limit_at": forecast.limit_hit_at.map(|at| at.timestamp_millis()),
+                        }))
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
         let mut first_warning = None;
         let reset = DateTime::from_timestamp_millis(window.reset).context("Invalid reset")?;
         for reading in &window.readings {
@@ -90,6 +117,7 @@ fn main() -> Result<()> {
         &json!({
             "predictions": predictions,
             "first_warnings": first_warnings,
+            "continuation_predictions": continuation_predictions,
         }),
     )?;
     Ok(())
