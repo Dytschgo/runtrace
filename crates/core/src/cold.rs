@@ -427,7 +427,7 @@ pub(crate) fn publish_import(
     };
     let result = (|| {
         let count = cold.len() as i64;
-        let batch = parquet.prepare(conn, instance, &cold, stream_analytics)?;
+        let (batch, documents) = parquet.prepare(conn, instance, &cold, stream_analytics)?;
         // Encoding and analytics now own their column batches. Publication
         // needs only the identity and attribution of each record.
         cold.iter_mut()
@@ -475,10 +475,22 @@ pub(crate) fn publish_import(
             // files are durable and their manifests commit with these rows.
             let digests = std::thread::scope(|scope| -> Result<_> {
                 let worker = scope.spawn(write_files);
+                let postings =
+                    scope.spawn(move || crate::search_index::import::Runs::build(documents));
                 let written = (|| {
-                    crate::read_model::append_import(conn, has_turns, has_threads)?;
+                    crate::read_model::append_import(
+                        conn,
+                        records_generation,
+                        has_turns,
+                        has_threads,
+                    )?;
                     append_keys()?;
-                    finish()
+                    finish()?;
+                    postings
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Initial posting worker stopped"))??
+                        .append(conn, records_generation)
+                        .context("Append streamed search postings")
                 })();
                 let waiting = std::time::Instant::now();
                 let digests = worker

@@ -13,6 +13,8 @@ use duckdb::{
 };
 use std::collections::HashSet;
 
+pub(crate) mod import;
+
 fn postings(filter: &str) -> String {
     format!(
         "SELECT bucket,instance_id,project_id,model,provider_family,kind,
@@ -31,6 +33,7 @@ fn grouped_postings(filter: &str) -> String {
 }
 
 pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
+    import::clear(conn)?;
     create_postings(conn)?;
     // Keep the token expansion bounded to one day at a time during a backfill.
     let mut groups = conn.prepare(
@@ -55,7 +58,7 @@ pub(crate) fn rebuild(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn create_postings(conn: &Connection) -> Result<()> {
+pub(crate) fn create_postings(conn: &Connection) -> Result<()> {
     conn.execute_batch(&format!(
         "CREATE OR REPLACE TABLE analytics_search_postings AS {}",
         grouped_postings("false"),
@@ -69,6 +72,7 @@ fn create_postings(conn: &Connection) -> Result<()> {
 pub(crate) fn rebuild_import(conn: &Connection) -> Result<()> {
     const SLICE_BYTES: u64 = 16 * 1024 * 1024;
     const SLICE_ROWS: i64 = 16 * 1024;
+    import::clear(conn)?;
     create_postings(conn)?;
     let mut sizes = conn.prepare(
         "SELECT rowid,strlen(search_text) FROM analytics_records
@@ -145,11 +149,26 @@ pub(crate) fn refresh(conn: &Connection) -> Result<()> {
         };
         conn.execute_batch(&format!(
             "DELETE FROM analytics_search_postings a WHERE {filter};
+             DELETE FROM analytics_import_search_postings a WHERE {filter};
+             DELETE FROM analytics_import_search_documents a WHERE {filter};
              INSERT INTO analytics_search_postings {}",
             grouped_postings(&filter),
         ))?;
     }
     Ok(())
+}
+
+fn matching_documents(range: &str, scope: &str) -> String {
+    format!(
+        "SELECT kind,unnest(documents) AS document FROM analytics_search_postings
+         WHERE ({range}) AND contains(token,?) AND {scope}
+         UNION ALL
+         SELECT d.kind,struct_pack(at_us := d.at_us,id := d.id)
+         FROM (SELECT segment,unnest(runtrace_import_matches(postings,?)) AS ordinal
+               FROM analytics_import_search_postings WHERE ({range})) indexed
+         JOIN analytics_import_search_documents d USING(segment,ordinal)
+         WHERE {scope}"
+    )
 }
 
 // An ASCII word fragment in a LIKE query must occur in one indexed token.
@@ -328,7 +347,7 @@ struct ExactPage<'a> {
 impl ExactPage<'_> {
     fn matches(&self, range: &str) -> Result<(String, Vec<&dyn duckdb::ToSql>)> {
         let f = self.filters;
-        let mut scoped = vec![format!("({range}) AND contains(token,?)")];
+        let mut scoped = Vec::new();
         let mut args = vec![&self.fragment as &dyn duckdb::ToSql];
         for (dimension, value) in [
             ("instance_id", &f.instance),
@@ -341,7 +360,11 @@ impl ExactPage<'_> {
                 args.push(value);
             }
         }
-        let scope = scoped.join(" AND ");
+        let scope = if scoped.is_empty() {
+            "true".to_string()
+        } else {
+            scoped.join(" AND ")
+        };
         let mut conditions = vec![format!(
             "(kind IN ('prompt','answer','tool','agent') AND at_us<{}) IS NOT TRUE",
             self.expiry,
@@ -357,11 +380,15 @@ impl ExactPage<'_> {
             conditions.push(format!("({key}<{at} OR ({key}={at} AND id>'{id}'))"));
         }
         let condition = conditions.join(" AND ");
-        Ok((format!(
-            "SELECT DISTINCT document.id AS id,document.at_us AS at_us FROM (
-                 SELECT kind,unnest(documents) AS document FROM analytics_search_postings WHERE {scope}
-             ) WHERE {condition}"
-        ), args))
+        let documents = matching_documents(range, &scope);
+        args.extend_from_within(..);
+        Ok((
+            format!(
+                "SELECT DISTINCT document.id AS id,document.at_us AS at_us
+             FROM ({documents}) WHERE {condition}"
+            ),
+            args,
+        ))
     }
 
     fn read(&self, conn: &Connection, range: &str, limit: u32, offset: u32) -> Result<Vec<String>> {
@@ -395,13 +422,13 @@ fn read_postings(
     fragment: &str,
     page: &mut PostingPage<'_, '_>,
 ) -> Result<()> {
+    let documents = matching_documents(range, "true");
     let mut matches = conn.prepare(&format!(
         "SELECT DISTINCT document.id,document.at_us
-         FROM (SELECT unnest(documents) AS document FROM analytics_search_postings
-               WHERE ({range}) AND contains(token,?))
+         FROM ({documents})
          ORDER BY document.at_us DESC NULLS LAST,document.id"
     ))?;
-    let mut candidates = matches.query_map([fragment], |row| row.get::<_, String>(0))?;
+    let mut candidates = matches.query_map([fragment, fragment], |row| row.get::<_, String>(0))?;
     while page.remaining > 0 {
         let batch = candidates
             .by_ref()
@@ -460,10 +487,25 @@ pub(crate) fn needle(text: &str) -> Option<String> {
 
 pub(crate) fn register(conn: &Connection) -> duckdb::Result<()> {
     conn.register_scalar_function::<Signature>("runtrace_trigrams")?;
-    conn.register_scalar_function::<Tokens>("runtrace_search_tokens")
+    conn.register_scalar_function::<Tokens>("runtrace_search_tokens")?;
+    import::register(conn)
 }
 
 struct Tokens;
+
+fn distinct_tokens<'a>(
+    text: &'a [u8],
+    distinct: &mut HashSet<&'a [u8]>,
+    mut emit: impl FnMut(&'a [u8]),
+) {
+    // Match [a-z0-9]+ and deduplicate within one document before emitting.
+    for token in text.split(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit())) {
+        if !token.is_empty() && distinct.insert(token) {
+            emit(token);
+        }
+    }
+    distinct.clear();
+}
 
 impl VScalar for Tokens {
     type State = ();
@@ -486,15 +528,9 @@ impl VScalar for Tokens {
             // duration of the call, including strings stored inline.
             let value = unsafe { &mut *source.as_mut_ptr::<duckdb_string_t>().add(row) };
             let first = tokens.len();
-            // Match [a-z0-9]+ and drop duplicate tokens before allocating
-            // DuckDB list entries. Tool output often repeats the same words.
-            tokens.extend(
-                DuckString::new(value)
-                    .as_bytes()
-                    .split(|b| !(b.is_ascii_lowercase() || b.is_ascii_digit()))
-                    .filter(|token| !token.is_empty() && distinct.insert(*token)),
-            );
-            distinct.clear();
+            distinct_tokens(DuckString::new(value).as_bytes(), &mut distinct, |token| {
+                tokens.push(token);
+            });
             lists.set_entry(row, first, tokens.len() - first);
         }
         let child = lists.child(tokens.len());

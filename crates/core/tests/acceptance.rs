@@ -3754,11 +3754,17 @@ fn review_old_relative_manifest_reanchors_against_verified_archive_directory() {
 
 #[test]
 fn frozen_import_reuses_its_completed_snapshot_only_under_the_same_policy() {
+    for readers in [None, Some(4)] {
+        verify_checkpointed_import_replay(readers);
+    }
+}
+
+fn verify_checkpointed_import_replay(readers: Option<u16>) {
     let (_tmp, mut c) = fixture();
     c.storage.memory_limit_mb = 112;
     let options = Options {
         archive_batches: true,
-        immutable_source_readers: Some(4),
+        immutable_source_readers: readers,
         ..Default::default()
     };
     let mut s = Store::open_frozen_import(&c).unwrap();

@@ -851,17 +851,31 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         "cold:frozen_snapshot:{}",
         privacy::hash(&c.source.instance_id)
     );
-    let signature = if o.immutable_source_readers.is_some() {
-        frozen_snapshot_signature(c, s)?
+    let immutable = o.immutable_source_readers.is_some();
+    let signature = if !o.dry_run
+        && o.archive_batches
+        && o.project.is_none()
+        && o.since.is_none()
+        && o.thread_limit.is_none()
+    {
+        source_snapshot_signature(c, s, immutable)?
     } else {
         None
     };
+    let progress = InitialImport::progress_key(c, o)?;
     if let Some(signature) = &signature
         && let Some(saved) = s.setting(&key)
         && let Ok(mut saved) = serde_json::from_str::<Value>(&saved)
         && saved["signature"] == signature.as_str()
         && saved["report"].is_object()
+        && s.setting(&progress).is_none()
         && !crate::read_model::import_stream_current(s)
+        && !s.conn.query_row(
+            "SELECT EXISTS(FROM settings WHERE starts_with(key,?))",
+            [pending_spill_prefix(c)],
+            |row| row.get::<_, bool>(0),
+        )?
+        && source_snapshot_signature(c, s, immutable)?.as_ref() == Some(signature)
     {
         let mut report = saved["report"].take();
         let deferred = s.frozen_indexes_deferred();
@@ -870,10 +884,12 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         if deferred {
             checkpoint_offline_import(s, &report, false)?;
         }
+        if !immutable {
+            collect_request_usage(c, s);
+        }
         report["duration_ms"] = json!(started.elapsed().as_millis());
         return Ok(report);
     }
-    let progress = InitialImport::progress_key(c, o)?;
     let mut options = o.clone();
     // The normal catch-up path leaves new rows hot for scheduled retention.
     // Replaying an older offline batch still completes its durable publication.
@@ -932,7 +948,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         );
     }
     if let Some(signature) = signature
-        && frozen_snapshot_signature(c, s)?.as_ref() == Some(&signature)
+        && source_snapshot_signature(c, s, immutable)?.as_ref() == Some(&signature)
     {
         let mut replay = report.clone();
         replay["changed"] = json!(0);
@@ -952,16 +968,55 @@ fn completed(report: &Value) -> bool {
         .all(|flag| report[flag] != true)
 }
 
-fn frozen_snapshot_signature(c: &Config, s: &Store) -> Result<Option<String>> {
+fn source_snapshot_signature(c: &Config, s: &Store, immutable: bool) -> Result<Option<String>> {
     // The optional auxiliary database is opened live even when T3 is frozen.
     if c.source.justrunit_sqlite_path.is_some() {
         return Ok(None);
     }
     let path = std::path::Path::new(&c.source.sqlite_path);
-    let mut source = std::fs::File::open(path)?;
+    // A rollback journal can expose main-file pages before their transaction
+    // commits. Only use the replay shortcut after that journal is gone.
+    let rollback_clean = || {
+        let mut journal = path.as_os_str().to_owned();
+        journal.push("-journal");
+        match std::fs::symlink_metadata(journal) {
+            Ok(meta) => meta.is_file() && meta.len() == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
+    };
+    if !immutable && !rollback_clean() {
+        return Ok(None);
+    }
+    let mut source = match std::fs::File::open(path) {
+        Ok(source) => source,
+        Err(_) if !immutable => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let metadata = source.metadata()?;
     let mut header = [0u8; 100];
-    source.read_exact(&mut header)?;
+    if let Err(error) = source.read_exact(&mut header) {
+        return if immutable {
+            Err(error.into())
+        } else {
+            Ok(None)
+        };
+    }
+    let wal = if immutable {
+        None
+    } else {
+        let Some(wal) = source_wal_digest(path) else {
+            return Ok(None);
+        };
+        let current = path.metadata()?;
+        if !rollback_clean()
+            || current.modified()? != metadata.modified()?
+            || current.len() != metadata.len()
+            || current.created().ok() != metadata.created().ok()
+        {
+            return Ok(None);
+        }
+        wal
+    };
     let runtime_metadata = path
         .parent()
         .and_then(|p| std::fs::read(p.join("server-runtime.json")).ok());
@@ -969,20 +1024,118 @@ fn frozen_snapshot_signature(c: &Config, s: &Store) -> Result<Option<String>> {
         "SELECT json_array(key,value)::VARCHAR FROM settings WHERE starts_with(key,'privacy:') ORDER BY key",
         &[],
     )?;
+    let tombstones = s.rows(
+        "SELECT json_array(scope,source_id)::VARCHAR FROM tombstones ORDER BY scope,source_id",
+        &[],
+    )?;
     // Include the source format header and capture settings so a replaced
     // snapshot or a policy change still takes the normal importer path.
     let inputs = serde_json::to_string(&(
-        1,
+        2,
+        immutable,
         &c.source,
         &c.capture,
         c.storage.content_retention_days,
+        chrono::Utc::now().date_naive(),
+        crate::storage::pinned_now(),
         metadata.len(),
         metadata.modified()?,
+        metadata.created().ok(),
         header.as_slice(),
+        wal,
         runtime_metadata,
         policies,
+        tombstones,
     ))?;
     Ok(Some(privacy::hash(&inputs)))
+}
+
+fn source_wal_digest(path: &std::path::Path) -> Option<Option<String>> {
+    use sha2::{Digest, Sha256};
+
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let before = match std::fs::symlink_metadata(&wal) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(None),
+        metadata => metadata.ok()?,
+    };
+    // Restarts can overwrite old frames at the same size. Hash the bytes and
+    // verify the latest commit has been published to the WAL index.
+    const MAX_WAL_BYTES: u64 = 16 * 1024 * 1024;
+    if !before.is_file() || before.len() > MAX_WAL_BYTES {
+        return None;
+    }
+    if before.len() == 0 {
+        return Some(None);
+    }
+    let mut file = std::fs::File::open(&wal).ok()?.take(before.len() + 1);
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    if file.read_to_end(&mut bytes).ok()? as u64 != before.len() {
+        return None;
+    }
+    let after = std::fs::symlink_metadata(&wal).ok()?;
+    if !after.is_file()
+        || after.len() != before.len()
+        || after.modified().ok()? != before.modified().ok()?
+        || after.created().ok() != before.created().ok()
+    {
+        return None;
+    }
+    let index = published_wal_header(path, &bytes)?;
+    Some(Some(hex::encode(
+        Sha256::new()
+            .chain_update(bytes)
+            .chain_update(index)
+            .finalize(),
+    )))
+}
+
+fn published_wal_header(path: &std::path::Path, wal: &[u8]) -> Option<[u8; 48]> {
+    let mut shm = path.as_os_str().to_owned();
+    shm.push("-shm");
+    // SQLite writes the two 48-byte WAL-index headers in sequence. These
+    // copies must agree, and the indexed commit must match the WAL bytes.
+    let mut headers = [0u8; 96];
+    std::fs::File::open(shm)
+        .ok()?
+        .read_exact(&mut headers)
+        .ok()?;
+    let header: [u8; 48] = headers[..48].try_into().ok()?;
+    let wal_header = wal.get(..32)?;
+    let be = |bytes: &[u8]| u32::from_be_bytes(bytes.try_into().expect("four-byte WAL field"));
+    let native =
+        |bytes: &[u8]| u32::from_ne_bytes(bytes.try_into().expect("four-byte WAL-index field"));
+    let page = be(&wal_header[8..12]) as usize;
+    if header != headers[48..]
+        || native(&header[..4]) != 3007000
+        || header[12] != 1
+        || !matches!(be(&wal_header[..4]), 0x377f0682 | 0x377f0683)
+        || !(512..=65536).contains(&page)
+        || !page.is_power_of_two()
+        || header[32..40] != wal_header[16..24]
+    {
+        return None;
+    }
+    let frames = wal[32..].chunks_exact(page + 24);
+    let committed = native(&header[16..20]) as usize;
+    if !frames.remainder().is_empty() || committed > frames.len() {
+        return None;
+    }
+    let is_commit = |frame: &[u8]| frame[8..16] == wal_header[16..24] && be(&frame[4..8]) != 0;
+    if committed > 0 {
+        let frame = frames.clone().nth(committed - 1)?;
+        if !is_commit(frame)
+            || be(&frame[16..20]) != native(&header[24..28])
+            || be(&frame[20..24]) != native(&header[28..32])
+        {
+            return None;
+        }
+    }
+    // A commit frame can reach disk before SQLite publishes it to readers.
+    if frames.skip(committed).any(is_commit) {
+        return None;
+    }
+    Some(header)
 }
 
 fn checkpoint_offline_import(s: &Store, report: &Value, parallel: bool) -> Result<()> {
@@ -1337,4 +1490,29 @@ pub fn validate_source(c: &Config, project: Option<&str>) -> Result<Value> {
     Ok(
         json!({"checked":checked,"errors":errors,"duration_ms":started.elapsed().as_millis(),"source_modified":false}),
     )
+}
+
+#[cfg(test)]
+mod replay_tests {
+    use super::*;
+
+    #[test]
+    fn replay_waits_for_a_commit_to_be_published_in_the_wal_index() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("source.sqlite");
+        let source = rusqlite::Connection::open(&path)?;
+        source.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE records(id); INSERT INTO records VALUES (1)",
+        )?;
+        let mut wal = std::fs::read(dir.path().join("source.sqlite-wal"))?;
+        let published = published_wal_header(&path, &wal).context("Read the committed WAL")?;
+        let page = u32::from_be_bytes(wal[8..12].try_into()?) as usize;
+        let last = u32::from_ne_bytes(published[16..20].try_into()?) as usize;
+        let frame = 32 + (last - 1) * (page + 24);
+        // Model the point at which a commit has reached the WAL while the
+        // reader-visible WAL index still advertises the preceding commit.
+        wal.extend_from_within(frame..frame + page + 24);
+        assert!(published_wal_header(&path, &wal).is_none());
+        Ok(())
+    }
 }
