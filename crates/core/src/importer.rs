@@ -496,11 +496,6 @@ impl<'a> InitialImport<'a> {
                 initial.seen.insert(&kind, source);
             }
         }
-        if o.archive_batches {
-            s.conn.execute_batch(
-                "DROP INDEX IF EXISTS records_kind_time; DROP INDEX IF EXISTS records_thread",
-            )?;
-        }
         s.set(&initial.progress_key, "in_progress")?;
         Ok(Some(initial))
     }
@@ -842,9 +837,14 @@ pub fn import(c: &Config, s: &Store, o: &Options) -> Result<Value> {
     let report = import_while(c, s, o, || true)?;
     if o.archive_batches && !o.dry_run && report["changed"].as_u64().is_some_and(|count| count > 0)
     {
-        checkpoint_offline_import(s, &report, false)?;
+        checkpoint_offline_import(s, false)?;
     }
     Ok(report)
+}
+
+/// An empty store or an unfinished streaming load can use the first-import budget.
+pub fn initial_import_budget(s: &Store) -> Result<bool> {
+    Ok(InitialImport::empty(s)? || crate::read_model::import_stream_current(s))
 }
 
 /// Publish an exclusive CLI import and finalize its catalog and dashboard indexes.
@@ -888,7 +888,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         s.finish_frozen_indexes(c)?;
         s.enable_import_analytics(c)?;
         if deferred {
-            checkpoint_offline_import(s, &report, false)?;
+            checkpoint_offline_import(s, false)?;
         }
         report["duration_ms"] = json!(started.elapsed().as_millis());
         return Ok(report);
@@ -923,7 +923,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
         crate::read_model::finish_import_rollups(s)?;
         // Checkpoint the completed load before the ART builders allocate
         // their buffers. Reopening for those indexes then has no load WAL to replay.
-        checkpoint_offline_import(s, &report, o.parallel_checkpoint)?;
+        checkpoint_offline_import(s, o.parallel_checkpoint)?;
     }
     let indexes_started = Instant::now();
     s.finish_frozen_indexes(c)?;
@@ -935,7 +935,7 @@ pub fn import_frozen(c: &Config, s: &mut Store, o: &Options) -> Result<Value> {
     if !streamed
         && (deferred || pending || report["changed"].as_u64().is_some_and(|count| count > 0))
     {
-        checkpoint_offline_import(s, &report, false)?;
+        checkpoint_offline_import(s, false)?;
     }
     if pending {
         s.conn
@@ -1138,7 +1138,7 @@ fn published_wal_header(path: &std::path::Path, wal: &[u8]) -> Option<[u8; 48]> 
     Some(header)
 }
 
-fn checkpoint_offline_import(s: &Store, report: &Value, parallel: bool) -> Result<()> {
+fn checkpoint_offline_import(s: &Store, parallel: bool) -> Result<()> {
     let started = Instant::now();
     let available = std::thread::available_parallelism().map_or(1, usize::from);
     let mut workers = [4, 2, 1]
@@ -1166,19 +1166,12 @@ fn checkpoint_offline_import(s: &Store, report: &Value, parallel: bool) -> Resul
         result.context("Offline import checkpoint failed")?;
         break count;
     };
-    let checkpoint = started.elapsed();
-    if report["partial_sync"] != true {
-        s.conn
-            .execute_batch(include_str!("../../../migrations/002_revision_cache.sql"))
-            .context("Restore secondary record indexes after offline import")?;
-    }
     tracing::debug!(
         target: "runtrace_import_profile",
         operation = "offline_checkpoint",
         checkpoint_threads,
         attempts,
-        checkpoint_ms = checkpoint.as_millis() as u64,
-        secondary_indexes_ms = (started.elapsed() - checkpoint).as_millis() as u64,
+        checkpoint_ms = started.elapsed().as_millis() as u64,
     );
     Ok(())
 }

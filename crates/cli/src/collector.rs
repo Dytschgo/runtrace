@@ -9,6 +9,7 @@
 //!                         │
 //!                         └──no connection left to retry with──▶ failed (final)
 //! ```
+use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -39,15 +40,14 @@ pub fn run_round(
     if let Some(reason) = reason {
         return report.map(|_| Round::Deferred(reason));
     }
-    if report.is_ok() {
-        source_ready();
-    }
+    let mut report = report.context("Read and persist the T3 source")?;
+    source_ready();
     let maintenance = match busy(sample_cpu) {
         Some(reason) => Ok(json!({"state":"deferred","defer_reason":reason})),
         None => cold::maintain_due(config, writer),
     };
-    let mut report = report?;
-    report["storage_maintenance"] = maintenance?;
+    report["storage_maintenance"] =
+        maintenance.context("Maintain cold storage after collection")?;
     Ok(Round::Finished(report))
 }
 
@@ -163,6 +163,7 @@ pub enum Event {
         at: String,
     },
     SyncFailed {
+        error: anyhow::Error,
         retry_seconds: u64,
     },
     Deferred {
@@ -225,12 +226,25 @@ impl CollectorStatus {
                     ..carried
                 }
             }
-            Event::SyncFailed { retry_seconds } => Self {
-                state: CollectorState::Retrying,
-                error_category: Some("source_sync_failed"),
-                retry_seconds: Some(retry_seconds),
-                ..carried
-            },
+            Event::SyncFailed {
+                error,
+                retry_seconds,
+            } => {
+                let category = importer::error_category(&error);
+                tracing::warn!(
+                    operation = "collect",
+                    error_category = category,
+                    error = %t3ui_core::privacy::redact(&format!("{error:#}")).0,
+                    retry_seconds,
+                    "Collector round failed"
+                );
+                Self {
+                    state: CollectorState::Retrying,
+                    error_category: Some(category),
+                    retry_seconds: Some(retry_seconds),
+                    ..carried
+                }
+            }
             Event::Deferred {
                 reason,
                 retry_seconds,
@@ -298,7 +312,11 @@ mod tests {
         assert_eq!(s.state, CollectorState::Starting);
         let s = s.after(synced(json!({"changed": 3}), "2026-11-08T10:00:00Z"));
         assert_eq!(s.state, CollectorState::Synced);
-        let s = s.after(Event::SyncFailed { retry_seconds: 120 });
+        let s = s.after(Event::SyncFailed {
+            error: anyhow::anyhow!("no such table: projection_projects"),
+            retry_seconds: 120,
+        });
+        assert_eq!(s.to_json()["error_category"], "source_schema_mismatch");
         assert_eq!(
             (s.state, s.retry_seconds),
             (CollectorState::Retrying, Some(120))

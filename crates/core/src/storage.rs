@@ -96,7 +96,12 @@ pub(crate) fn decode_rows<T>(
 
 impl Store {
     pub fn open(c: &Config) -> Result<Self> {
-        Self::open_inner(c, false)
+        Self::open_inner(c, false, false)
+    }
+
+    /// Keep the writer lease even while the service releases its native database.
+    pub fn open_exclusive(c: &Config) -> Result<Self> {
+        Self::open_inner(c, false, true)
     }
 
     /// Open an exclusive offline destination for a frozen-source backfill.
@@ -105,10 +110,10 @@ impl Store {
             c.storage.duckdb_path != ":memory:",
             "Frozen import requires a file-backed destination"
         );
-        Self::open_inner(c, true)
+        Self::open_inner(c, true, true)
     }
 
-    fn open_inner(c: &Config, frozen_load: bool) -> Result<Self> {
+    fn open_inner(c: &Config, frozen_load: bool, exclusive: bool) -> Result<Self> {
         if let Some(p) = std::path::Path::new(&c.storage.duckdb_path).parent() {
             std::fs::create_dir_all(p)?;
         }
@@ -123,11 +128,11 @@ impl Store {
                 .read(true)
                 .write(true)
                 .open(lock_path)?;
-            if frozen_load {
+            if exclusive {
                 lock.try_lock().context("Destination is already open")?;
             } else {
                 lock.try_lock_shared()
-                    .context("Destination has an active frozen import")?;
+                    .context("Destination has an exclusive writer")?;
             }
             Some(std::sync::Arc::new(lock))
         };
@@ -142,6 +147,12 @@ impl Store {
             options
         };
         let conn = Connection::open_with_flags(&c.storage.duckdb_path, options)?;
+        // Do this before any other catalog write can trigger an automatic
+        // checkpoint of the legacy indexes carried in the WAL.
+        conn.execute_batch(include_str!(
+            "../../../migrations/014_retire_record_indexes.sql"
+        ))
+        .context("Retire legacy secondary record indexes")?;
         crate::time_sql::register(&conn)?;
         crate::search_index::register(&conn)?;
         conn.execute_batch(include_str!("../../../migrations/001_initial.sql"))?;
@@ -224,7 +235,7 @@ impl Store {
         conn.execute_batch(include_str!(
             "../../../migrations/013_spend_reservations.sql"
         ))?;
-        for version in [4, 5, 6, 7, 8, 9] {
+        for version in [4, 5, 6, 7, 8, 9, 14] {
             mark_migration(conn, version)?;
         }
         if !frozen_load && store.frozen_indexes_deferred() {
@@ -232,11 +243,15 @@ impl Store {
                 .writer_lock
                 .clone()
                 .context("Deferred indexes require a file-backed destination")?;
-            lock.unlock()?;
-            lock.try_lock().context("Destination is already open")?;
+            if !exclusive {
+                lock.unlock()?;
+                lock.try_lock().context("Destination is already open")?;
+            }
             store.finish_frozen_indexes(c)?;
-            lock.unlock()?;
-            lock.try_lock_shared()?;
+            if !exclusive {
+                lock.unlock()?;
+                lock.try_lock_shared()?;
+            }
         }
         store
             .analytics_ready
@@ -266,6 +281,34 @@ impl Store {
             analytics_ready: self.analytics_ready.clone(),
             record_batch: Default::default(),
         })
+    }
+
+    /// Checkpoint before releasing the database so wake does not have to replay
+    /// the collector's WAL. The caller releases all clones first and keeps this
+    /// Store's writer lease and analytics state across the idle interval.
+    pub fn disconnect_idle(&mut self) -> Result<()> {
+        self.conn.execute_batch("CHECKPOINT")?;
+        let placeholder =
+            Connection::open_in_memory_with_flags(duckdb::Config::default().with("threads", "1")?)?;
+        self.conn = placeholder;
+        Ok(())
+    }
+
+    /// Restore only the native connection. Startup migrations and archive
+    /// recovery already ran under the same uninterrupted writer lease.
+    pub fn reconnect_idle(&mut self, c: &Config, mb: u32, threads: u32) -> Result<()> {
+        let conn = Connection::open_with_flags(
+            &c.storage.duckdb_path,
+            duckdb::Config::default()
+                .with("autoinstall_known_extensions", "false")?
+                .with("autoload_known_extensions", "false")?
+                .with("memory_limit", format!("{mb}MB"))?
+                .with("threads", threads.to_string())?,
+        )?;
+        crate::time_sql::register(&conn)?;
+        crate::search_index::register(&conn)?;
+        self.conn = conn;
+        Ok(())
     }
     pub fn analytics_revision(&self) -> AnalyticsRevision {
         self.revision.clone()

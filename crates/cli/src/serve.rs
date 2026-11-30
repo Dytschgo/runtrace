@@ -138,9 +138,10 @@ where
                                 }
                             }
                             // The wait is lengthened first, so the reported retry time is the one that follows.
-                            Err(_) => {
+                            Err(error) => {
                                 delay = backoff(delay);
                                 Event::SyncFailed {
+                                    error,
                                     retry_seconds: delay,
                                 }
                             }
@@ -148,7 +149,7 @@ where
                     }
                     Err(error) => {
                         tracing::error!(target: "runtrace", operation = "collect", error = %error, "The import task crashed; retrying with a fresh connection");
-                        match collect_memory.connect() {
+                        match collect_memory.background(|_, _, _| Ok(())) {
                             Ok(_) => {
                                 snapshot = Default::default();
                                 delay = backoff(delay);
@@ -206,7 +207,7 @@ where
     let apply_config = c.clone();
     let apply_path = config_path.clone();
     let port = c.server.port;
-    let (budgets, release_budget) = budget_api::routes(memory.connect()?, &c, budget_quota)?;
+    let (budgets, release_budget) = budget_api::routes(memory.clone(), &c, budget_quota)?;
     let quota_actions = quota_notify::routes(memory.clone(), c.quota.clone());
     let queries = Arc::new(queries::Queries::new(memory.clone())?);
     let release_queries = Arc::downgrade(&queries);
@@ -282,7 +283,7 @@ where
                     collector_poll_seconds
                 };
                 async move {
-                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb});
+                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
                     #[cfg(feature = "update-test-fixtures")]
                     let (http, body) = update::test_faults::readiness(body).await;
                     #[cfg(not(feature = "update-test-fixtures"))]

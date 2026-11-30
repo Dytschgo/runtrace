@@ -17,6 +17,7 @@ pub(crate) struct Memory {
     job_done: Condvar,
     quiet: Duration,
     active_mb: u32,
+    config: Config,
     activity: watch::Sender<Activity>,
 }
 
@@ -30,6 +31,8 @@ struct State {
     control: Store,
     idle: bool,
     limit_mb: u32,
+    disconnected: bool,
+    idle_limit_error: Option<String>,
     requests: usize,
     jobs: usize,
     quiet_since: Instant,
@@ -40,7 +43,8 @@ struct State {
 pub(crate) struct Report {
     pub memory_mode: &'static str,
     pub last_use_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub duckdb_memory_limit_mb: u32,
+    pub duckdb_memory_limit_mb: Option<u32>,
+    pub duckdb_idle_limit_error: Option<String>,
 }
 
 /// A request worker can outlive its HTTP client. Keep its lease in the worker
@@ -65,7 +69,7 @@ impl Drop for Background<'_> {
         let mut state = self.0.state.lock().unwrap();
         state.jobs -= 1;
         if state.idle && state.jobs == 0 {
-            state.park(self.0.active_mb.min(BACKGROUND_MB));
+            state.park(&self.0.config);
         }
         self.0.job_done.notify_one();
     }
@@ -78,6 +82,8 @@ impl Memory {
                 control,
                 idle: false,
                 limit_mb: config.storage.memory_limit_mb,
+                disconnected: false,
+                idle_limit_error: None,
                 requests: 0,
                 jobs: 0,
                 quiet_since: Instant::now(),
@@ -86,12 +92,15 @@ impl Memory {
             job_done: Condvar::new(),
             quiet: Duration::from_secs(u64::from(config.server.idle_release_minutes) * 60),
             active_mb: config.storage.memory_limit_mb,
+            config: config.clone(),
             activity: watch::Sender::new(Activity::default()),
         })
     }
 
     pub(crate) fn connect(&self) -> Result<Store> {
-        self.state.lock().unwrap().control.try_clone()
+        let state = self.state.lock().unwrap();
+        anyhow::ensure!(!state.disconnected, "Database is parked between operations");
+        state.control.try_clone()
     }
 
     pub(crate) fn activity(&self) -> watch::Receiver<Activity> {
@@ -103,7 +112,8 @@ impl Memory {
         Report {
             memory_mode: if state.idle { "idle" } else { "active" },
             last_use_at: state.last_use.map(Into::into),
-            duckdb_memory_limit_mb: state.limit_mb,
+            duckdb_memory_limit_mb: (!state.disconnected).then_some(state.limit_mb),
+            duckdb_idle_limit_error: state.idle_limit_error.clone(),
         }
     }
 
@@ -118,8 +128,7 @@ impl Memory {
         tokio::task::spawn_blocking(move || {
             let mut state = memory.state.lock().unwrap();
             if state.idle {
-                state.limit(memory.active_mb)?;
-                state.threads(ACTIVE_THREADS)?;
+                state.wake(&memory.config, ACTIVE_THREADS)?;
                 state.idle = false;
                 memory.activity.send_modify(|mode| {
                     mode.idle = false;
@@ -149,12 +158,14 @@ impl Memory {
         while state.idle && state.jobs != 0 {
             state = self.job_done.wait(state).unwrap();
         }
-        if state.idle
-            && let Err(error) = state.limit(self.active_mb.min(BACKGROUND_MB))
-        {
-            // Keep sampling and collecting when loaded index buffers prevent
-            // DuckDB from accepting the smaller budget.
-            tracing::warn!(operation = "idle_background_limit", limit_mb = state.limit_mb, %error);
+        if state.idle {
+            if state.disconnected {
+                // A store that refused to release its indexes gets the normal
+                // bounded working budget, then disconnects again between jobs.
+                state.wake(&self.config, 1)?;
+            } else if let Err(error) = state.limit(self.active_mb.min(BACKGROUND_MB)) {
+                tracing::warn!(operation = "idle_background_limit", limit_mb = state.limit_mb, %error);
+            }
         }
         let connection = state.control.try_clone();
         let limit = state.limit_mb;
@@ -223,12 +234,24 @@ impl Memory {
             tracing::warn!(operation = "idle_threads", %error);
         }
         state.idle = true;
-        state.park(self.active_mb.min(BACKGROUND_MB));
+        state.park(&self.config);
         self.activity.send_modify(|mode| mode.idle = true);
     }
 }
 
 impl State {
+    fn wake(&mut self, config: &Config, threads: u32) -> Result<()> {
+        let mb = config.storage.memory_limit_mb;
+        if self.disconnected {
+            self.control.reconnect_idle(config, mb, threads)?;
+            self.disconnected = false;
+            self.limit_mb = mb;
+            return Ok(());
+        }
+        self.limit(mb)?;
+        self.threads(threads)
+    }
+
     fn threads(&self, threads: u32) -> Result<()> {
         self.control
             .conn
@@ -246,16 +269,19 @@ impl State {
         Ok(())
     }
 
-    fn park(&mut self, background_mb: u32) {
+    fn park(&mut self, config: &Config) {
         self.control.analytics_revision().release_history();
-        // DuckDB can evict most blocks and still refuse a lower limit when
-        // loaded indexes remain pinned. Keep the smallest limit it accepts.
-        for mb in [PARKED_MB, 64, background_mb] {
-            if self.limit(mb.min(background_mb)).is_ok() {
-                break;
+        let target = config.storage.memory_limit_mb.min(PARKED_MB);
+        self.idle_limit_error = self.limit(target).err().map(|error| error.to_string());
+        if let Some(error) = &self.idle_limit_error {
+            tracing::warn!(operation = "idle_release", requested_mb = target, limit_mb = self.limit_mb, %error);
+            if config.storage.duckdb_path != ":memory:" {
+                match self.control.disconnect_idle() {
+                    Ok(()) => self.disconnected = true,
+                    Err(error) => tracing::warn!(operation = "idle_disconnect", %error),
+                }
             }
         }
-        tracing::debug!(operation = "idle_release", limit_mb = self.limit_mb);
         release_heap();
     }
 }
@@ -324,7 +350,7 @@ mod tests {
         .unwrap();
         config.storage.memory_limit_mb = 256;
         config.server.idle_release_minutes = minutes;
-        let store = Store::open(&config).unwrap();
+        let store = Store::open_exclusive(&config).unwrap();
         let date = "2026-11-30T12:00:00Z";
         store
             .put(
@@ -378,7 +404,7 @@ mod tests {
         memory.release_if_quiet(|| queries.release());
         let idle = memory.report();
         assert_eq!(idle.memory_mode, "idle");
-        assert_eq!(idle.duckdb_memory_limit_mb, PARKED_MB);
+        assert_eq!(idle.duckdb_memory_limit_mb, Some(PARKED_MB));
 
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut requests = tokio::task::JoinSet::new();
@@ -387,7 +413,7 @@ mod tests {
             requests.spawn(async move {
                 barrier.wait().await;
                 let usage = memory.request().await.unwrap();
-                assert_eq!(memory.report().duckdb_memory_limit_mb, 256);
+                assert_eq!(memory.report().duckdb_memory_limit_mb, Some(256));
                 read(queries, usage).await
             });
         }
@@ -399,12 +425,55 @@ mod tests {
         assert!(active.last_use_at >= idle.last_use_at);
     }
 
+    #[tokio::test]
+    async fn refused_idle_limit_is_reported_and_the_file_reopens_under_the_same_lease() {
+        let (_temp, memory) = setup(1);
+        let before = memory.connect().unwrap();
+        before
+            .conn
+            .execute_batch(
+                "SET threads=1; SET checkpoint_threshold='-1';
+             CREATE TABLE index_pressure AS SELECT md5(i::VARCHAR)||md5((i+1)::VARCHAR)
+               ||repeat('x',128) AS code FROM range(160000) t(i);
+             CREATE INDEX index_pressure_code ON index_pressure(code)",
+            )
+            .unwrap();
+        drop(before);
+
+        elapse(&memory);
+        memory.release_if_quiet(|| {});
+        let health = serde_json::to_value(memory.report()).unwrap();
+        assert_eq!(health["memory_mode"], "idle");
+        assert!(health["duckdb_memory_limit_mb"].is_null());
+        assert!(
+            health["duckdb_idle_limit_error"]
+                .as_str()
+                .unwrap()
+                .contains("could not free up enough memory")
+        );
+        assert!(
+            Store::open(&memory.config).is_err(),
+            "the parked service still owns the writer lease"
+        );
+
+        let usage = memory.request().await.unwrap();
+        let reader = memory.connect().unwrap();
+        let rows: i64 = reader
+            .conn
+            .query_row("SELECT count(*) FROM index_pressure", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 160000);
+        assert_eq!(memory.report().duckdb_memory_limit_mb, Some(256));
+        drop(reader);
+        drop(usage);
+    }
+
     #[test]
     fn disabled_release_keeps_the_active_budget() {
         let (_temp, memory) = setup(0);
         elapse(&memory);
         memory.release_if_quiet(|| panic!("Idle release was disabled"));
-        assert_eq!(memory.report().duckdb_memory_limit_mb, 256);
+        assert_eq!(memory.report().duckdb_memory_limit_mb, Some(256));
         assert_eq!(memory.report().last_use_at, None);
     }
 }

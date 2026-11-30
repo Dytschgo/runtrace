@@ -15,6 +15,8 @@ runtrace update         # back up the database, install the latest release, star
 
 `runtrace start` opens and upgrades the database before launching the background service. During the first service startup after an upgrade, the service can build the read model, rollups, redacted search and turn costs before it reports ready. Runtrace publishes the layout and price catalog version when that build commits. The next start reuses the derived tables while performing its ordinary startup and quota-window refresh. For a large store, `runtrace migrate` applies both steps offline before the launcher's 60-second readiness wait. `runtrace stop` verifies the configured database identity before stopping a process.
 
+`runtrace migrate --memory-limit-mb 8192` gives the offline rebuild a temporary 8,192 MB DuckDB budget. Without the flag, migration uses the configured storage budget. The flag leaves the TOML file intact. A first offline import defaults to at most 112 MB. An incremental offline import into a populated store uses the configured storage budget for WAL recovery and existing indexes. `import --memory-limit-mb` overrides either default.
+
 The default first import pins parallel readers to a read-only WAL snapshot even when T3 is writing. Later collection catches up with changes after the snapshot. The offline `import --all --immutable-source-readers N` override is for a frozen, fully checkpointed SQLite copy with no WAL or concurrent writer. It uses 1–16 immutable readers instead of the live WAL snapshot. Use the default for an active T3 database. The first agent session-log scan for per-request costs is separate. A recorded scan of a large history took about 55 minutes. [Performance and compression](performance-and-compression.md)
 
 ## Collection and updates
@@ -42,11 +44,11 @@ Stop the service before standalone import, purge, retention and archive commands
 
 ## Dashboard idle memory
 
-After five minutes without dashboard, API or proxied MCP activity, Runtrace closes its pooled analytics readers, drops cached query results, and reduces DuckDB's buffer budget. The collector, quota sampler and request-cost scanner continue on one working connection at a time with a reduced budget while idle. A running request keeps the service active until its work finishes. The first request after idle restores `storage.memory_limit_mb` and opens readers as needed, so it can take longer while the cache warms.
+After five minutes without dashboard, API or proxied MCP activity, Runtrace closes its pooled analytics readers, drops cached query results, and reduces DuckDB's buffer budget. When loaded indexes prevent that reduction, Runtrace checkpoints and closes the native database while holding its writer lease. The collector, quota sampler and request-cost scanner run one job at a time while idle. A job that reopens a closed database uses the configured storage budget with one DuckDB worker. A running request keeps the service active until its work finishes. The first request after idle restores `storage.memory_limit_mb` and opens readers as needed.
 
 While idle, the collector waits `source.idle_poll_seconds` between rounds, 15 minutes by default. It uses one DuckDB worker, smaller write batches and short pauses between projects and batches. On Windows the idle collector thread also runs below normal priority. Waking queues a catch-up poll and restores the normal `source.poll_seconds` schedule. The wake poll keeps the CPU and RAM admission checks and can run while there is keyboard or mouse input. Quota sampling continues at its usual cadence.
 
-`GET /health/ready` reports `memory_mode` (`active` or `idle`), `last_use_at` (UTC, or `null` before the first request), `duckdb_memory_limit_mb`, and the current collector interval in `poll_seconds`. Idle release aims for a 32 MB DuckDB buffer limit between jobs and up to 112 MB during a job, bounded by the active setting. Loaded index buffers can require a higher limit. Health probes do not reset the quiet period. A dashboard left open can keep the service active through its regular API refreshes. Set `server.idle_release_minutes = 0` to keep the active budget.
+`GET /health/ready` reports `memory_mode` (`active` or `idle`), `last_use_at` (UTC, or `null` before the first request), `duckdb_memory_limit_mb`, and the current collector interval in `poll_seconds`. The target is 32 MB between jobs and up to 112 MB for jobs on an already open idle database. If DuckDB refuses the idle limit, `duckdb_idle_limit_error` gives the reason and `duckdb_memory_limit_mb` is `null` while the database is closed. The service log records the cause of a failed collector round. Health probes do not reset the quiet period. A dashboard left open can keep the service active through its regular API refreshes. Set `server.idle_release_minutes = 0` to keep the active budget.
 
 ## Settings and environment
 
@@ -115,6 +117,82 @@ For an ordinary file backup, stop the service and copy data/, config/ and the cu
 ## Upgrade and removal
 
 A release install updates with `runtrace update` or from the dashboard. A source-built install updates by running scripts/install.ps1 again: it builds the dashboard and the release program, stops the running service, swaps the program, keeps settings and data, and starts it again. Current source schemas are inspected and source SQLite is always read-only.
+
+### Windows upgrade from 0.2.4 to 0.3.0
+
+Use a reviewed 0.3.0 executable containing the legacy index migration. Run PowerShell with the staged executable as `$candidate`. This procedure is for `D:\Code\Runtrace`, including its database WAL, archive and purge ledger. Use a disk with room for the full stopped backup and any DuckDB spill files. Keep the dashboard closed for the idle check.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$root = 'D:\Code\Runtrace'
+$exe = 'D:\Code\Runtrace\bin\runtrace.exe'
+$config = 'D:\Code\Runtrace\config\default.toml'
+$candidate = 'D:\path\to\reviewed\runtrace.exe'
+$backup = Join-Path "$root\backups" ('pre-0.3.0-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+
+function Copy-VerifiedTree($from, $to) {
+    robocopy $from $to /E /XJ /R:1 /W:1
+    if ($LASTEXITCODE -ge 8) { throw "Backup copy failed for $from" }
+    $source = @(Get-ChildItem -LiteralPath $from -File -Recurse -Force)
+    $dest = @(Get-ChildItem -LiteralPath $to -File -Recurse -Force)
+    if ($source.Count -ne $dest.Count) { throw "File count differs for $from" }
+    foreach ($file in $source) {
+        $copy = Join-Path $to ([IO.Path]::GetRelativePath($from, $file.FullName))
+        if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
+            throw "Checksum differs for $($file.Name)"
+        }
+    }
+}
+
+Get-Item -LiteralPath $candidate | Out-Null
+& $exe stop --config $config
+if ($LASTEXITCODE) { throw 'Runtrace did not stop' }
+if ((& $exe status --json --config $config | ConvertFrom-Json).state -ne 'stopped') {
+    throw 'The Runtrace port is still in use'
+}
+New-Item -ItemType Directory -Path $backup | Out-Null
+foreach ($name in 'data', 'config', 'bin') {
+    Copy-VerifiedTree "$root\$name" "$backup\$name"
+}
+Write-Host "Verified rollback backup at $backup"
+
+Copy-Item -LiteralPath $candidate -Destination $exe -Force
+$settings = Get-Content -LiteralPath $config -Raw
+$settings = $settings -replace '(?m)^memory_limit_mb\s*=.*$', 'memory_limit_mb = 2048'
+Set-Content -LiteralPath $config -Value $settings -Encoding utf8 -NoNewline
+& $exe migrate --config $config --memory-limit-mb 8192
+if ($LASTEXITCODE) { throw 'Migration failed. Use the rollback below.' }
+& $exe start --config $config
+if ($LASTEXITCODE) { throw 'Startup failed. Use the rollback below.' }
+& $exe status --json --config $config
+Invoke-RestMethod 'http://127.0.0.1:4310/health/ready' |
+    Select-Object version, ready, collector, memory_mode, duckdb_memory_limit_mb
+```
+
+Confirm the collector reaches `synced` and the dashboard loads. If Windows background admission returns `deferred`, let the machine settle and check readiness again. Rollback restores the backed-up database and keeps the latest purge ledger. Use the same PowerShell session or set `$root`, `$exe`, `$config`, `$backup`, and `Copy-VerifiedTree` as above. Move the failed installation aside before restoring so an upgraded WAL cannot be paired with the old database.
+
+```powershell
+& $exe stop --config $config
+if ($LASTEXITCODE) { throw 'Runtrace did not stop' }
+if ((& $exe status --json --config $config | ConvertFrom-Json).state -ne 'stopped') {
+    throw 'The Runtrace port is still in use'
+}
+foreach ($name in 'data', 'config', 'bin') {
+    Get-Item -LiteralPath "$backup\$name" | Out-Null
+}
+$failed = Join-Path "$root\backups" ('failed-0.3.0-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+New-Item -ItemType Directory -Path $failed | Out-Null
+foreach ($name in 'data', 'config', 'bin') {
+    Move-Item -LiteralPath "$root\$name" -Destination "$failed\$name"
+    Copy-VerifiedTree "$backup\$name" "$root\$name"
+}
+if (Test-Path -LiteralPath "$failed\data\purges.jsonl") {
+    Copy-Item -LiteralPath "$failed\data\purges.jsonl" -Destination "$root\data\purges.jsonl" -Force
+}
+& $exe start --config $config
+if ($LASTEXITCODE) { throw "Rollback files were restored but startup failed. See $failed and $backup" }
+& $exe status --json --config $config
+```
 
 Uninstall by stopping the runtime, removing D:/Code/Runtrace and any external backups/exports, then removing the optional OS credential entry t3-usage-intelligence/content-key-v1 if encrypted capture was enabled. Remove the source checkout separately if desired. Original T3 history is unaffected.
 

@@ -10,39 +10,55 @@ use std::sync::{Arc, Mutex};
 use t3ui_core::{
     budget::{Budget, Check, Finish, MAX_RECENT_DECISIONS, Policy, QuotaCache},
     config::Config,
-    storage::Store,
 };
 use tokio::sync::{mpsc, oneshot};
 
-use crate::memory::RequestUse;
+use crate::memory::{Memory, RequestUse};
 
-type Ledger = Arc<Mutex<Budget>>;
+struct Ledger {
+    budget: Mutex<Budget>,
+    memory: Arc<Memory>,
+}
+
+impl Ledger {
+    fn with<T>(&self, run: impl FnOnce(&mut Budget) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut budget = self
+            .budget
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?;
+        budget.connect(|| self.memory.connect())?;
+        run(&mut budget)
+    }
+}
 type Reply = (StatusCode, Json<Value>);
 type Admission = (Check, oneshot::Sender<Value>, RequestUse);
 
 #[derive(Clone)]
 struct Shared {
-    ledger: Ledger,
+    ledger: Arc<Ledger>,
     checks: mpsc::Sender<Admission>,
 }
 
 pub fn routes(
-    store: Store,
+    memory: Arc<Memory>,
     config: &Config,
     quota_cache: QuotaCache,
 ) -> anyhow::Result<(Router, impl Fn() + use<>)> {
     let mut budget = Budget::new(
-        store,
+        memory.connect()?,
         config.budget.clone(),
         config.source.instance_id.clone(),
     )?;
     if config.source.collect_on_serve {
         budget = budget.with_quota_cache(quota_cache);
     }
-    let ledger = Arc::new(Mutex::new(budget));
+    let ledger = Arc::new(Ledger {
+        budget: Mutex::new(budget),
+        memory,
+    });
     let (checks, receiver) = mpsc::channel(128);
     tokio::spawn(admissions(ledger.clone(), receiver));
-    let idle_ledger = ledger.clone();
+    let idle_ledger = Arc::downgrade(&ledger);
     let router = Router::new()
         .route("/api/v1/budget", get(policy).put(set_policy))
         .route("/api/v1/budget/status", get(status))
@@ -51,10 +67,13 @@ pub fn routes(
         .route("/api/v1/budget/release", post(release))
         .with_state(Shared { ledger, checks });
     Ok((router, move || {
-        idle_ledger
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .release_caches();
+        if let Some(ledger) = idle_ledger.upgrade() {
+            ledger
+                .budget
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .release_caches();
+        }
     }))
 }
 
@@ -120,7 +139,7 @@ async fn check(
     }
 }
 
-async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<Admission>) {
+async fn admissions(ledger: Arc<Ledger>, mut pending: mpsc::Receiver<Admission>) {
     while let Some(first) = pending.recv().await {
         let mut batch = vec![first];
         // Batch requests already reaching the queue without a timer tick.
@@ -135,10 +154,7 @@ async fn admissions(ledger: Ledger, mut pending: mpsc::Receiver<Admission>) {
             .unzip();
         let ledger = ledger.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let decisions = ledger
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?
-                .check_batch(checks)?;
+            let decisions = ledger.with(|budget| budget.check_batch(checks))?;
             for ((reply, _usage), decision) in replies.into_iter().zip(decisions) {
                 let _ = reply.send(decision);
             }
@@ -187,16 +203,13 @@ async fn release(
     .await
 }
 
-async fn finish(state: Ledger, usage: RequestUse, request: Finish) -> Reply {
+async fn finish(state: Arc<Ledger>, usage: RequestUse, request: Finish) -> Reply {
     if let Err(error) = request.validate() {
         return invalid(error);
     }
     let result = tokio::task::spawn_blocking(move || {
         let _usage = usage;
-        state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?
-            .finish(request)
+        state.with(|budget| budget.finish(request))
     })
     .await;
     match result {
@@ -227,16 +240,13 @@ fn unavailable() -> Reply {
 }
 
 async fn run(
-    state: Ledger,
+    state: Arc<Ledger>,
     usage: RequestUse,
     f: impl FnOnce(&mut Budget) -> anyhow::Result<Value> + Send + 'static,
 ) -> Reply {
     let result = tokio::task::spawn_blocking(move || {
         let _usage = usage;
-        let mut budget = state
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Budget lock unavailable"))?;
-        f(&mut budget)
+        state.with(f)
     })
     .await;
     match result {

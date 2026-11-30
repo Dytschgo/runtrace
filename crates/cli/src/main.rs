@@ -15,7 +15,7 @@ mod quota_sampler;
 mod request_usage;
 mod serve;
 mod update;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use serve::{refresh_quota, serve};
@@ -80,7 +80,11 @@ enum Command {
     /// Check the database, the T3 source, the keychain and the built-in dashboard.
     Doctor,
     /// Bring the database up to date, with progress. `start` does this by itself.
-    Migrate,
+    Migrate {
+        /// Temporary offline DuckDB budget in MB. The service keeps its configured budget.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(64..=8192))]
+        memory_limit_mb: Option<u32>,
+    },
     /// One-time import of token usage that exists only in T3's previous database and the agents' session logs.
     ImportSessionLogs {
         #[arg(long)]
@@ -215,7 +219,11 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive("runtrace=warn".parse().expect("valid log directive"))
+                .from_env_lossy(),
+        )
         .init();
     let cli = Cli::parse();
     if let Command::Integrations { action } = cli.command {
@@ -362,15 +370,30 @@ async fn main() -> Result<()> {
         return tokio::task::spawn_blocking(move || mcp::serve_remote(&c)).await?;
     }
     let opened = std::time::Instant::now();
+    if let Command::Migrate {
+        memory_limit_mb: Some(limit),
+    } = &cli.command
+    {
+        c.storage.memory_limit_mb = *limit;
+    }
     if let Command::Import {
         memory_limit_mb,
         verify,
         ..
     } = &cli.command
     {
-        let default_limit = if *verify { 128 } else { 112 };
-        c.storage.memory_limit_mb =
-            memory_limit_mb.unwrap_or(c.storage.memory_limit_mb.min(default_limit));
+        c.storage.memory_limit_mb = memory_limit_mb.unwrap_or_else(|| {
+            let configured = c.storage.memory_limit_mb;
+            if *verify {
+                configured.min(128)
+            } else if !std::path::Path::new(&c.storage.duckdb_path).exists() {
+                configured.min(112)
+            } else {
+                // A populated store may need to replay its WAL and hold
+                // identity indexes before the incremental import can start.
+                configured
+            }
+        });
     }
     #[cfg(feature = "update-test-fixtures")]
     if matches!(cli.command, Command::Serve | Command::Fixture { .. }) {
@@ -391,6 +414,8 @@ async fn main() -> Result<()> {
         );
     let mut s = if exclusive_import {
         Store::open_frozen_import(&c)?
+    } else if matches!(cli.command, Command::Serve | Command::Migrate { .. }) {
+        Store::open_exclusive(&c)?
     } else {
         Store::open(&c)?
     };
@@ -398,7 +423,7 @@ async fn main() -> Result<()> {
     if matches!(cli.command, Command::Serve) {
         update::test_faults::after_open(&c, &s)?;
     }
-    if matches!(cli.command, Command::Serve | Command::Migrate) {
+    if matches!(cli.command, Command::Serve | Command::Migrate { .. }) {
         s.enable_analytics()?;
     }
     if let Command::Import { threads, .. } = &cli.command {
@@ -416,10 +441,15 @@ async fn main() -> Result<()> {
         | Command::Update { .. }
         | Command::Sync { .. }
         | Command::Autostart { .. } => unreachable!("handled above"),
-        Command::Migrate => println!(
-            "Database is up to date ({:.1} s)",
-            opened.elapsed().as_secs_f64()
-        ),
+        Command::Migrate { .. } => {
+            s.conn
+                .execute_batch("CHECKPOINT")
+                .context("Checkpoint the upgraded database")?;
+            println!(
+                "Database is up to date ({:.1} s)",
+                opened.elapsed().as_secs_f64()
+            );
+        }
         Command::Init => {
             std::fs::create_dir_all(&c.storage.archive_path)?;
             if c.capture.default_policy == "full_encrypted" {
@@ -458,6 +488,7 @@ async fn main() -> Result<()> {
             thread_limit,
             immutable_source_readers,
             threads,
+            memory_limit_mb,
             ..
         } => {
             anyhow::ensure!(
@@ -470,6 +501,13 @@ async fn main() -> Result<()> {
                     analytics::query(&s, "data-quality", &Filter::default())?
                 )
             } else {
+                if memory_limit_mb.is_none()
+                    && c.storage.memory_limit_mb > 112
+                    && importer::initial_import_budget(&s)?
+                {
+                    s.conn.execute_batch("SET memory_limit='112MB'")?;
+                    c.storage.memory_limit_mb = 112;
+                }
                 if let Some(ref d) = since {
                     Filter {
                         since: Some(d.clone()),
@@ -509,10 +547,11 @@ async fn main() -> Result<()> {
                         tracing::info!(operation="collect",instance_id=c.source.instance_id,report=%report);
                         delay = c.source.poll_seconds
                     }
-                    Err(_) => {
+                    Err(error) => {
                         tracing::warn!(
                             operation = "collect",
-                            error_category = "source_sync_failed",
+                            error_category = importer::error_category(&error),
+                            error = %t3ui_core::privacy::redact(&format!("{error:#}")).0,
                             retry_seconds = delay
                         );
                         delay = (delay * 2).min(3600)

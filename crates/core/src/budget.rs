@@ -100,8 +100,7 @@ impl Finish {
 
 /// A single service-owned instance serializes all decisions and ledger writes.
 pub struct Budget {
-    store: Store,
-    reader: Store,
+    connections: Option<(Store, Store)>,
     fallback: Policy,
     instance: String,
     saved_policy: Option<Policy>,
@@ -261,8 +260,7 @@ impl Entry {
 impl Budget {
     pub fn new(store: Store, fallback: Policy, instance: String) -> Result<Self> {
         Ok(Self {
-            reader: store.try_clone()?,
-            store,
+            connections: Some((store.try_clone()?, store)),
             fallback,
             instance,
             saved_policy: None,
@@ -286,8 +284,31 @@ impl Budget {
         self.readings = HashMap::new();
         self.recorded = HashMap::new();
         self.checkpoint = None;
-        self.store.conn.flush_prepared_statement_cache();
-        self.reader.conn.flush_prepared_statement_cache();
+        self.connections = None;
+    }
+
+    pub fn connect(&mut self, open: impl FnOnce() -> Result<Store>) -> Result<()> {
+        if self.connections.is_none() {
+            let store = open()?;
+            self.connections = Some((store.try_clone()?, store));
+        }
+        Ok(())
+    }
+
+    fn reader(&self) -> &Store {
+        &self
+            .connections
+            .as_ref()
+            .expect("budget connection was opened")
+            .0
+    }
+
+    fn store(&self) -> &Store {
+        &self
+            .connections
+            .as_ref()
+            .expect("budget connection was opened")
+            .1
     }
 
     pub fn policy(&mut self) -> Result<Policy> {
@@ -295,7 +316,7 @@ impl Budget {
             return Ok(policy.clone());
         }
         let persisted: Option<String> = self
-            .store
+            .store()
             .conn
             .query_row("SELECT value FROM settings WHERE key=?", [SETTINGS], |r| {
                 r.get(0)
@@ -312,7 +333,8 @@ impl Budget {
 
     pub fn set_policy(&mut self, policy: Policy) -> Result<Policy> {
         policy.validate()?;
-        self.store.set(SETTINGS, &serde_json::to_string(&policy)?)?;
+        self.store()
+            .set(SETTINGS, &serde_json::to_string(&policy)?)?;
         self.saved_policy = Some(policy.clone());
         self.readings.clear();
         self.recorded.clear();
@@ -372,7 +394,7 @@ impl Budget {
         let (budgets, age) = self.budget_constraints(&scope, &policy, &limits, &entries, now)?;
         let snapshot = match &self.sampled_quota {
             Some(cache) => cache.0.read().expect("quota cache lock").clone(),
-            None => Some(Arc::new(QuotaSnapshot::load(&self.reader, now, None)?)),
+            None => Some(Arc::new(QuotaSnapshot::load(self.reader(), now, None)?)),
         };
         let mut providers = BTreeSet::new();
         if let Some(snapshot) = &snapshot {
@@ -463,7 +485,7 @@ impl Budget {
                 })
                 .collect::<Result<Vec<_>>>()?;
             if !pending.is_empty() {
-                self.store
+                self.store()
                     .conn
                     .prepare_cached(
                         "INSERT INTO spend_reservations
@@ -641,7 +663,7 @@ impl Budget {
             Some(entry) => Some(entry.clone()),
             None => {
                 let payload: Option<String> = self
-                    .store
+                    .store()
                     .conn
                     .prepare_cached("SELECT payload FROM spend_reservations WHERE id=?")?
                     .query_row([&request.reservation_id], |r| r.get(0))
@@ -666,7 +688,7 @@ impl Budget {
         }
         if entry.finished_us.is_none() || attach_record {
             if let Some(record_id) = &request.record_id {
-                let used: bool = self.store.conn.query_row(
+                let used: bool = self.store().conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM spend_reservations WHERE record_id=?)",
                     [record_id],
                     |row| row.get(0),
@@ -691,7 +713,7 @@ impl Budget {
                 .get_or_insert_with(|| at.timestamp_micros());
             entry.actual = request.actual;
             entry.record_id = request.record_id;
-            self.store
+            self.store()
                 .conn
                 .prepare_cached(
                     "UPDATE spend_reservations SET finished_us=?,record_id=?,payload=? WHERE id=?",
@@ -895,7 +917,7 @@ impl Budget {
             return Ok(value.value);
         }
         let watermark: Option<String> = self
-            .store
+            .store()
             .conn
             .prepare_cached("SELECT last_successful_sync_at FROM checkpoints WHERE instance_id=?")?
             .query_row([&self.instance], |r| r.get(0))
@@ -910,7 +932,7 @@ impl Budget {
 
     fn active_entries(&mut self, now: i64) -> Result<Vec<Entry>> {
         if self.entries.is_none() {
-            let mut stmt = self.store.conn.prepare(
+            let mut stmt = self.store().conn.prepare(
                 "SELECT id,payload FROM spend_reservations WHERE finished_us IS NOT NULL OR expires_us>?",
             )?;
             let rows = stmt.query_map([now], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
@@ -998,7 +1020,7 @@ impl Budget {
                 "$.actual.tokens",
             ),
             Resource::Usd => (
-                crate::read_model::cost_ctes(&self.reader),
+                crate::read_model::cost_ctes(self.reader()),
                 "costed",
                 "(units_total * 0.0000000001::DECIMAL(11,10))::DOUBLE",
                 "cost_status IN ('estimated_tier','estimated_cache_ttl')",
@@ -1007,7 +1029,7 @@ impl Budget {
             Resource::QuotaPct => unreachable!(),
         };
         let separator = if cost_ctes.is_empty() { "" } else { "," };
-        let materialized = self.reader.analytics_ready();
+        let materialized = self.reader().analytics_ready();
         let time_column = if materialized {
             "at_us"
         } else {
@@ -1031,8 +1053,8 @@ impl Budget {
                 AND json_extract_string(s.payload,'{actual_path}') IS NOT NULL
             WHERE ? IS NULL OR provider=? OR provider IS NULL"
         );
-        let _snapshot = crate::cold::read_selected(
-            &self.reader,
+        let snapshot = crate::cold::read_selected(
+            self.reader(),
             &["records"],
             &crate::cold::RecordScope {
                 materialized,
@@ -1040,7 +1062,7 @@ impl Budget {
             },
         )?;
         let (recorded, unknown, estimated): (Option<f64>, i64, i64) =
-            self.reader.conn.prepare_cached(&sql)?.query_row(
+            self.reader().conn.prepare_cached(&sql)?.query_row(
                 params![
                     self.instance,
                     thread,
@@ -1054,6 +1076,7 @@ impl Budget {
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )?;
+        drop(snapshot);
         // Subtract only the overlap with a linked report. This retains the
         // greater measurement, or both when there is no exact link.
         let value = (unknown == 0).then_some((recorded.unwrap_or(0.0), estimated));
@@ -1191,7 +1214,7 @@ impl Budget {
         {
             return readings.value.project(provider, entries, now, seconds);
         }
-        let value = QuotaSnapshot::load(&self.reader, now, Some(provider))?;
+        let value = QuotaSnapshot::load(self.reader(), now, Some(provider))?;
         let rows = value.project(provider, entries, now, seconds)?;
         self.readings
             .retain(|_, entry| entry.fresh(read_us, QUOTA_CACHE_US));
@@ -1311,7 +1334,7 @@ mod tests {
                 ..Policy::default()
             })
             .unwrap();
-        budget.store.conn.execute(
+        budget.store().conn.execute(
             "INSERT INTO records BY NAME SELECT
              'priced-turn' AS id,'model_turn' AS kind,? AS instance_id,'source' AS source_id,'thread' AS thread_id,
              ? AS occurred_at,? AS source_updated_at,'partial' AS capture_quality,
@@ -1509,7 +1532,7 @@ mod tests {
         let now = clock();
         let (_dir, _config, budget) = fixture(now);
         let cache = QuotaCache::default();
-        cache.refresh(&budget.store).unwrap();
+        cache.refresh(budget.store()).unwrap();
         let mut budget = budget.with_quota_cache(cache);
         budget
             .set_policy(Policy {
@@ -1576,7 +1599,7 @@ mod tests {
         let stamp = now.to_rfc3339();
         let record_id = "a".repeat(64);
         budget
-            .store
+            .store()
             .conn
             .execute(
                 "INSERT INTO records BY NAME SELECT
@@ -1613,14 +1636,14 @@ mod tests {
         missing.estimate.tokens = None;
         assert_eq!(budget.check_at(missing, now).unwrap()["allowed"], false);
         budget
-            .store
+            .store()
             .conn
             .execute("UPDATE records SET total_tokens=NULL", [])
             .unwrap();
         budget.recorded.clear();
         assert_eq!(budget.check_at(spend(1), now).unwrap()["allowed"], false);
         budget
-            .store
+            .store()
             .conn
             .execute("DELETE FROM checkpoints", [])
             .unwrap();

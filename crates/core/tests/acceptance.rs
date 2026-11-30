@@ -412,6 +412,66 @@ fn legacy_migration_clock_default_is_removed_and_rust_supplies_the_instant() {
 }
 
 #[test]
+fn legacy_secondary_indexes_are_retired_with_wal_rows_and_constraints_intact() {
+    let (_tmp, mut c) = fixture();
+    c.storage.memory_limit_mb = 512;
+    let fingerprint = |conn: &duckdb::Connection| -> (i64, String) {
+        conn.query_row(
+            "SELECT count(*),sum(hash(id,thread_id,occurred_at,data)::HUGEINT)::VARCHAR FROM records",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap()
+    };
+    let before = {
+        let old = duckdb::Connection::open(&c.storage.duckdb_path).unwrap();
+        old.execute_batch(include_str!("../../../migrations/001_initial.sql"))
+            .unwrap();
+        old.execute_batch(
+            "SET threads=1; SET memory_limit='512MB'; SET checkpoint_threshold='-1';
+             INSERT INTO records SELECT md5(i::VARCHAR),'thread','local',i::VARCHAR,'p',
+               md5(i::VARCHAR)||md5((i+1)::VARCHAR)||repeat('x',128),null,
+               '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','partial','legacy','v1',
+               '2026-01-01T00:00:00Z',md5(i::VARCHAR),json_object('ordinal',i)
+             FROM range(160000) t(i);
+             CREATE INDEX records_kind_time ON records(kind,occurred_at);
+             CREATE INDEX records_thread ON records(thread_id)",
+        )
+        .unwrap();
+        assert!(old.execute_batch("SET memory_limit='32MB'").is_err());
+        old.execute_batch(
+            "CHECKPOINT;
+             UPDATE records SET thread_id='changed' WHERE source_id='1';
+             PRAGMA disable_checkpoint_on_shutdown",
+        )
+        .unwrap();
+        fingerprint(&old)
+    };
+    assert!(std::path::Path::new(&format!("{}.wal", c.storage.duckdb_path)).is_file());
+    let upgraded = Store::open(&c).unwrap();
+    upgraded.conn.execute_batch("CHECKPOINT").unwrap();
+    assert_eq!(fingerprint(&upgraded.conn), before);
+    let indexes: i64 = upgraded
+        .conn
+        .query_row(
+            "SELECT count(*) FROM duckdb_indexes() WHERE table_name='records'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 0);
+    let constraints: i64 = upgraded
+        .conn
+        .query_row(
+            "SELECT count(*) FROM duckdb_constraints() WHERE table_name='records'
+         AND constraint_type IN ('PRIMARY KEY','UNIQUE')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(constraints, 2);
+}
+
+#[test]
 fn large_tool_outputs_commit_without_exhausting_the_import_budget() {
     let (_tmp, mut c) = fixture();
     c.storage.memory_limit_mb = 128;
@@ -4079,7 +4139,7 @@ fn initial_backfill_partitions_by_retention_and_keeps_logical_results() {
         "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('records_kind_time','records_thread')",
         [], |row| row.get(0),
     ).unwrap();
-    assert_eq!(indexes, 2);
+    assert_eq!(indexes, 0);
     let hot: i64 = s
         .conn
         .query_row("SELECT count(*) FROM records WHERE kind='tool'", [], |r| {

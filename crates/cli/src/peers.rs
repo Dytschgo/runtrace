@@ -27,7 +27,10 @@ struct Sharing {
 /// Serves this computer's own history to a hub, on its own listener, behind the token. Nothing else is reachable here.
 pub async fn share(c: &Config, memory: Arc<Memory>) -> Result<()> {
     use axum::{Router, routing::get};
-    let machine = sync::machine_id(&memory.connect()?)?;
+    let machine = {
+        let _use = memory.request().await?;
+        sync::machine_id(&memory.connect()?)?
+    };
     let state = Arc::new(Sharing {
         memory,
         store_admission: Mutex::new(()),
