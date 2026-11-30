@@ -4,6 +4,7 @@ mod collector;
 mod control;
 mod host_load;
 mod hosts;
+mod integrations;
 mod mcp;
 mod peers;
 mod power_history;
@@ -92,7 +93,11 @@ enum Command {
     /// Refresh per-request billing evidence from local agent session logs.
     CollectRequestUsage,
     /// Send due native quota warnings from the latest stored readings.
-    QuotaNotify,
+    QuotaNotify {
+        /// Suppress new warnings for this provider for 30 minutes.
+        #[arg(long)]
+        snooze: Option<String>,
+    },
     /// One-time import from a Runtrace 1.x database.
     ImportLegacy {
         #[arg(long)]
@@ -141,6 +146,11 @@ enum Command {
     },
     /// Serve analytics and budget tools over stdio: runtrace mcp serve.
     Mcp { action: String },
+    /// Preview or install agent MCP registrations.
+    Integrations {
+        #[command(subcommand)]
+        action: integrations::Action,
+    },
     /// Database size and compression (stats), or compare with a stopped backup (verify --against).
     Storage {
         action: String,
@@ -206,6 +216,9 @@ async fn main() -> Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
     let cli = Cli::parse();
+    if let Command::Integrations { action } = cli.command {
+        return integrations::run(action, cli.config.as_deref());
+    }
     if let Some(pinned) = t3ui_core::config::fixture_env("NOW") {
         anyhow::ensure!(
             t3ui_core::storage::pinned_now().is_some(),
@@ -222,6 +235,9 @@ async fn main() -> Result<()> {
     hosts::HostPolicy::new(&c.server)?;
     // These run beside a live service, which holds the database, so they never open it here.
     match &cli.command {
+        Command::QuotaNotify {
+            snooze: Some(provider),
+        } => return quota_notify::snooze(&c, provider),
         Command::Supervise => return control::supervise(&c, &config_path),
         Command::Start { open } => return update::start(&c, &config_path, *open),
         Command::Stop => {
@@ -422,7 +438,7 @@ async fn main() -> Result<()> {
             "{}",
             json!({"request_records_read":t3ui_core::session_logs::collect_request_usage(&c, &s)?})
         ),
-        Command::QuotaNotify => println!("{}", quota_notify::run(&c, &s)?),
+        Command::QuotaNotify { .. } => println!("{}", quota_notify::run(&c, &s)?),
         Command::ImportLegacy { source, .. } => {
             println!("{}", t3ui_core::legacy::import_v1(&c, Some(&s), &source)?);
         }
@@ -504,6 +520,7 @@ async fn main() -> Result<()> {
         }
         Command::Serve => serve(c, s, config_path).await?,
         Command::Mcp { .. } => unreachable!(),
+        Command::Integrations { .. } => unreachable!(),
         Command::ValidateSource { .. } => unreachable!(),
         Command::Storage { action, against } => {
             if action == "benchmark" {

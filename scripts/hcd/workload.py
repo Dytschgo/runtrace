@@ -14,6 +14,7 @@ DASHBOARD = (
     "data-quality", "data-quality/fields", "storage", "quota/current", "quota/live",
     "quota/windows", "quota/resets", "quota/samples", "quota/notifications", "update",
 )
+USAGE_AGGREGATES = ("usage/harnesses", "usage/threads", "usage/series")
 
 TIME_ROUTES = {
     "overview", "activity/hourly", "models", "usage/projects", "usage/machines", "usage/tools",
@@ -122,11 +123,26 @@ def tool_args(tool, phase, rng, fixture):
     return query, known
 
 
-def plan(fixture, tools, phases, seed):
+def plan(fixture, tools, phases, seed, usage_aggregates=False):
     rng = random.Random(seed)
+    routes = DASHBOARD + (USAGE_AGGREGATES if usage_aggregates else ())
     for phase in range(phases):
         dashboard = [{"metric": "M2", "operation": op, "arguments": filters(op, phase, rng, fixture)}
                      for op in DASHBOARD]
+        if usage_aggregates:
+            as_of = dt.datetime.fromisoformat(fixture["as_of"])
+            for operation in USAGE_AGGREGATES:
+                arguments = {}
+                if phase % 3 == 0:
+                    arguments["since"] = iso(as_of - dt.timedelta(days=7))
+                if phase % 3 == 2:
+                    arguments.update(
+                        since=iso(as_of - dt.timedelta(days=60)), until=iso(as_of - dt.timedelta(days=30)),
+                        instance=INSTANCE, model=MODELS[0], run_status="completed", project="project-0",
+                    )
+                if operation == "usage/series" and phase % 3 == 1:
+                    arguments["bucket_minutes"] = 10080
+                dashboard.append({"metric": "M2", "operation": operation, "arguments": arguments})
         mcp = []
         for tool in tools:
             arguments, known = tool_args(tool, phase, rng, fixture)
@@ -135,5 +151,5 @@ def plan(fixture, tools, phases, seed):
         rng.shuffle(dashboard)
         rng.shuffle(mcp)
         for sample, item in enumerate(dashboard + mcp):
-            item.update(sample_id=phase * (len(DASHBOARD) + len(tools)) + sample, phase=phase + 1)
+            item.update(sample_id=phase * (len(routes) + len(tools)) + sample, phase=phase + 1)
         yield dashboard, mcp

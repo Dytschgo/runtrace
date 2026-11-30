@@ -64,12 +64,18 @@ pub struct Quota {
     /// Native Windows warnings when the forecast supports a limit crossing before reset.
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Optional notice at an observed percentage used, before the forecast warning.
+    pub early_notice_used_pct: Option<u8>,
+    #[serde(default)]
+    pub muted_providers: Vec<String>,
 }
 impl Default for Quota {
     fn default() -> Self {
         Self {
             checks: true,
             notifications: true,
+            early_notice_used_pct: None,
+            muted_providers: vec![],
         }
     }
 }
@@ -316,6 +322,19 @@ impl Config {
         let mut c: Self = toml::from_str(text)
             .map_err(|e| anyhow::anyhow!("Settings at {} are not valid: {e}", path.display()))?;
         c.budget.validate()?;
+        ensure!(
+            c.quota
+                .early_notice_used_pct
+                .is_none_or(|pct| (1..100).contains(&pct)),
+            "quota.early_notice_used_pct must be between 1 and 99"
+        );
+        ensure!(
+            c.quota
+                .muted_providers
+                .iter()
+                .all(|provider| crate::quota_alerts::valid_provider(provider)),
+            "quota.muted_providers must contain provider identifiers"
+        );
         // A temporary restore database must still obey this installation's purges.
         if c.storage.purge_ledger_path.is_none() {
             c.storage.purge_ledger_path = std::path::Path::new(&c.storage.duckdb_path)

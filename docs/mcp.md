@@ -8,6 +8,12 @@ Run `runtrace mcp serve` for newline-delimited JSON-RPC over stdio (protocol ver
 
 The server registers 23 analytics tools, three spend tools, eight prompts, static resources and project, thread and agent resource templates. Analytics tools accept `since`, `until` (RFC 3339), `project`, `instance`, `model`, `provider`, `harness`, `id`, `q`, `offset`, `cursor` for supported lists and `limit`. Tool schemas advertise a page limit of 500. `include_content=true` is refused. Unknown arguments are rejected. Null means unavailable.
 
+The [agent integrations](../integrations/README.md) include ready-to-merge MCP
+registrations for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok Build
+and Muse Code, a project instruction block, and optional per-prompt hooks for
+Claude Code and Codex. Run `runtrace integrations install --agent codex` to
+preview the registration and add `--apply` to write it.
+
 usage_by_project and compare_projects now aggregate actual prompt/run/tool/agent/token observations by project. usage_by_machine currently groups by configured instance identity; physical-machine discovery is still partial. Model summaries include normalized per-turn token observations and latency percentiles with explicit coverage. They do not establish task quality or individual model-call counts. get_agent_tree returns observed agent records; interactive full recursive graph traversal remains unfinished. Do not interpret these aliases as implemented efficiency calculations.
 
 When the database is locked, the MCP process verifies the running service's canonical database identity against its own configuration before proxying a query.
@@ -31,7 +37,7 @@ the reference rates apply to captured telemetry.
 
 These tools use the running local service so HTTP and MCP callers share the same reservations.
 
-1. Call `can_i_spend` before starting work. For example, pass `{"provider":"codex","estimate":{"tokens":2000,"quota_pct":0.15},"session_id":"example"}`. Supply every unit required by the applicable limits. `quota_pct` is the expected change in percentage points. Use the largest estimate across the provider's applicable windows.
+1. Call `can_i_spend` before starting expensive work. For example, pass `{"provider":"codex","agent":"codex","estimate":{"tokens":2000,"quota_pct":0.15},"session_id":"example"}`. Supply every unit required by the applicable limits. `quota_pct` is the expected change in percentage points. Use the largest estimate across the provider's applicable windows.
 2. Start only when `allowed` is true, and complete the step by `expires_at`. The response includes a reservation ID, the binding constraint, budget headroom after the padded estimate, quota readings and forecast, and a smaller estimate when one can fit. Missing, stale or incomplete data denies the request.
 3. Call `report_spend` with `reservation_id` and `actual` as soon as the spend is known. Include all estimated units, even when the actual is zero. If you supplied `thread_id`, include the normalized model-turn `record_id` to reconcile the report with the imported turn. If the ID becomes available later, repeat the report with the same amounts and include the ID. Call `release_spend` with the reservation ID when the work never ran.
 

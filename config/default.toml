@@ -55,6 +55,8 @@ collect_on_serve = true
 [quota]
 # Native Windows warnings for a supported projected limit crossing, once per window.
 notifications = true
+# early_notice_used_pct = 85
+# muted_providers = ["claude"]
 # Ask Antigravity and Muse for limits when T3 has no window for them, every 5 minutes.
 checks = true
 

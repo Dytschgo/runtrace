@@ -285,7 +285,7 @@ pub(crate) fn ctes() -> &'static str {
     })
 }
 
-fn usd(value: &str) -> String {
+pub(crate) fn usd(value: &str) -> String {
     format!("({value}) * 0.0000000001::DECIMAL(11,10)")
 }
 

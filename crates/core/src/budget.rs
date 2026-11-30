@@ -13,7 +13,7 @@ use duckdb::{OptionalExt, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, VecDeque},
     sync::{Arc, RwLock},
 };
 
@@ -21,12 +21,14 @@ const SETTINGS: &str = "budget:policy";
 const QUOTA_CACHE_US: i64 = 1_000_000;
 const SPEND_CACHE_US: i64 = 3_000_000;
 const CALIBRATION_US: i64 = 24 * 60 * 60 * 1_000_000;
+pub const MAX_RECENT_DECISIONS: usize = 100;
 const PROVIDER_SQL: &str = "CASE lower(agent_provider) WHEN 'openai' THEN 'codex' WHEN 'anthropic' THEN 'claude' WHEN 'claudeagent' THEN 'claude' ELSE lower(agent_provider) END";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Check {
     pub provider: String,
+    pub agent: Option<String>,
     pub model: Option<String>,
     pub estimate: Amount,
     pub thread_id: Option<String>,
@@ -38,6 +40,7 @@ impl Check {
     pub fn validate(&self) -> Result<()> {
         ensure!(identifier(&self.provider), "Invalid provider");
         for value in [
+            &self.agent,
             &self.model,
             &self.thread_id,
             &self.session_id,
@@ -107,6 +110,7 @@ pub struct Budget {
     readings: HashMap<String, Cached<QuotaSnapshot>>,
     recorded: HashMap<SpendScope, Cached<Option<(f64, i64)>>>,
     checkpoint: Option<Cached<Option<DateTime<Utc>>>>,
+    recent_decisions: VecDeque<Value>,
 }
 
 /// Publish quota readings and their history together after a sampling pass.
@@ -219,6 +223,8 @@ struct SpendScope {
 #[derive(Clone, Deserialize, Serialize)]
 struct Entry {
     provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent: Option<String>,
     #[serde(default)]
     model: Option<String>,
     thread_id: Option<String>,
@@ -265,6 +271,7 @@ impl Budget {
             readings: HashMap::new(),
             recorded: HashMap::new(),
             checkpoint: None,
+            recent_decisions: VecDeque::new(),
         })
     }
 
@@ -308,14 +315,142 @@ impl Budget {
         self.reserve(requests.into_iter().map(|request| (request, clock())))
     }
 
+    pub fn status(
+        &mut self,
+        thread_id: Option<String>,
+        session_id: Option<String>,
+        limit: usize,
+    ) -> Result<Value> {
+        self.status_at(thread_id, session_id, limit, clock())
+    }
+
+    fn status_at(
+        &mut self,
+        thread_id: Option<String>,
+        session_id: Option<String>,
+        limit: usize,
+        now: DateTime<Utc>,
+    ) -> Result<Value> {
+        let now_us = now.timestamp_micros();
+        let policy = self.policy()?;
+        let entries = self.active_entries(now_us)?;
+        let mut reservations = self.entries.as_ref().expect("loaded ledger").iter()
+            .filter(|(_, e)| e.finished_us.is_none() && e.expires_us > now_us)
+            .map(|(id, e)| json!({
+                "reservation_id": id, "provider": e.provider, "agent": e.agent.as_ref().unwrap_or(&e.provider),
+                "thread_id": e.thread_id, "session_id": e.session_id, "model": e.model,
+                "estimate": e.estimate, "expires_at": DateTime::<Utc>::from_timestamp_micros(e.expires_us),
+                "held": {"tokens":e.hold(Resource::Tokens), "usd":e.hold(Resource::Usd), "quota_pct":e.hold(Resource::QuotaPct)},
+            }))
+            .collect::<Vec<_>>();
+        reservations.sort_unstable_by(|a, b| {
+            a["reservation_id"]
+                .as_str()
+                .cmp(&b["reservation_id"].as_str())
+        });
+
+        let scope = Check {
+            thread_id,
+            session_id,
+            provider: String::new(),
+            agent: None,
+            model: None,
+            estimate: Amount::default(),
+            purpose: None,
+        };
+        let limits = policy.limits.iter().collect::<Vec<_>>();
+        let (budgets, age) = self.budget_constraints(&scope, &policy, &limits, &entries, now)?;
+        let snapshot = match &self.sampled_quota {
+            Some(cache) => cache.0.read().expect("quota cache lock").clone(),
+            None => Some(Arc::new(QuotaSnapshot::load(&self.reader, now, None)?)),
+        };
+        let mut providers = BTreeSet::new();
+        if let Some(snapshot) = &snapshot {
+            providers.extend(snapshot.readings.keys().cloned());
+        }
+        providers.extend(
+            limits
+                .iter()
+                .filter_map(|limit| limit.provider.as_deref().map(provider_key)),
+        );
+        providers.extend(
+            entries
+                .iter()
+                .filter(|entry| entry.finished_us.is_none())
+                .map(|entry| entry.provider.clone()),
+        );
+        let mut quota_windows = Vec::new();
+        for provider in providers {
+            let rows = match &snapshot {
+                Some(snapshot) => {
+                    snapshot.project(&provider, &entries, now, policy.reservation_seconds)?
+                }
+                None => vec![],
+            };
+            let limits = limits
+                .iter()
+                .copied()
+                .filter(|l| {
+                    l.provider
+                        .as_deref()
+                        .is_some_and(|p| provider_key(p) == provider)
+                })
+                .collect::<Vec<_>>();
+            let (constraints, rows) = Self::quota_constraints(
+                rows,
+                &provider,
+                &policy,
+                &limits,
+                &entries,
+                now,
+                scope.session_id.as_deref(),
+            )?;
+            for constraint in constraints {
+                let reading = rows
+                    .iter()
+                    .find(|r| r["window"].as_str() == constraint.window.as_deref());
+                let mut row = serde_json::to_value(constraint)?;
+                for key in [
+                    "used_percentage",
+                    "sampled_at",
+                    "reset_at",
+                    "age_seconds",
+                    "budget_projected_used_percentage",
+                    "budget_peer_hold_pct",
+                ] {
+                    row[key] = reading.map_or(Value::Null, |reading| reading[key].clone());
+                }
+                quota_windows.push(row);
+            }
+        }
+        Ok(json!({
+            "as_of": now, "thread_id": scope.thread_id, "session_id": scope.session_id,
+            "spend_data_age_seconds": age, "reservations": reservations,
+            "budgets": budgets, "quota_windows": quota_windows,
+            "decisions": self.recent_decisions.iter().rev().take(limit).collect::<Vec<_>>(),
+        }))
+    }
+
     fn reserve(
         &mut self,
         requests: impl Iterator<Item = (Check, DateTime<Utc>)>,
     ) -> Result<Vec<Value>> {
         let result = (|| {
             let mut pending = Vec::new();
+            let mut recent = Vec::new();
             let decisions = requests
-                .map(|(request, now)| self.evaluate_check(request, now, &mut pending))
+                .map(|(request, now)| {
+                    let mut entry = json!({
+                        "at": now, "provider": provider_key(&request.provider), "agent": request.agent.as_ref().unwrap_or(&request.provider),
+                        "thread_id": request.thread_id, "session_id": request.session_id, "estimate": request.estimate,
+                    });
+                    let decision = self.evaluate_check(request, now, &mut pending)?;
+                    for key in ["allowed", "reason", "reservation_id"] {
+                        entry[key] = decision[key].clone();
+                    }
+                    recent.push(entry);
+                    Ok(decision)
+                })
                 .collect::<Result<Vec<_>>>()?;
             if !pending.is_empty() {
                 self.store
@@ -329,6 +464,12 @@ impl Budget {
                     )?
                     .execute([serde_json::to_string(&pending)?])?;
             }
+            self.recent_decisions.extend(recent);
+            let excess = self
+                .recent_decisions
+                .len()
+                .saturating_sub(MAX_RECENT_DECISIONS);
+            self.recent_decisions.drain(..excess);
             Ok(decisions)
         })();
         if result.is_err() {
@@ -438,6 +579,7 @@ impl Budget {
             let expires = now + chrono::Duration::seconds(policy.reservation_seconds);
             let entry = Entry {
                 provider,
+                agent: request.agent,
                 model: request.model,
                 thread_id: request.thread_id,
                 session_id: request.session_id,
@@ -642,12 +784,6 @@ impl Budget {
         entries: &[Entry],
         now: DateTime<Utc>,
     ) -> Result<Evaluation> {
-        let day = now
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
-            .unwrap()
-            .and_utc()
-            .timestamp_micros();
         let limits: Vec<_> = policy
             .limits
             .iter()
@@ -657,7 +793,9 @@ impl Budget {
                     .is_none_or(|p| provider_key(p) == provider)
             })
             .collect();
-        let (mut constraints, live) = self.quota_constraints(
+        let rows = self.quota_readings(provider, entries, now, policy.reservation_seconds)?;
+        let (mut constraints, live) = Self::quota_constraints(
+            rows,
             provider,
             policy,
             &limits,
@@ -665,6 +803,31 @@ impl Budget {
             now,
             request.session_id.as_deref(),
         )?;
+        let (budgets, spend_age) =
+            self.budget_constraints(request, policy, &limits, entries, now)?;
+        constraints.extend(budgets);
+        Ok(Evaluation {
+            constraints,
+            live,
+            spend_age,
+        })
+    }
+
+    fn budget_constraints(
+        &mut self,
+        request: &Check,
+        policy: &Policy,
+        limits: &[&Limit],
+        entries: &[Entry],
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<Constraint>, Option<f64>)> {
+        let day = now
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp_micros();
+        let mut constraints = Vec::new();
         let mut spend_age = None;
         if limits
             .iter()
@@ -674,7 +837,7 @@ impl Budget {
                 .checkpoint(now.timestamp_micros())?
                 .map(|at| age(now, at));
         }
-        for &limit in &limits {
+        for &limit in limits {
             if limit.period == Period::QuotaWindow {
                 continue;
             }
@@ -712,11 +875,7 @@ impl Budget {
             }
             constraints.push(c);
         }
-        Ok(Evaluation {
-            constraints,
-            live,
-            spend_age,
-        })
+        Ok((constraints, spend_age))
     }
 
     fn checkpoint(&mut self, now: i64) -> Result<Option<DateTime<Utc>>> {
@@ -901,7 +1060,7 @@ impl Budget {
     }
 
     fn quota_constraints(
-        &mut self,
+        mut rows: Vec<Value>,
         provider: &str,
         policy: &Policy,
         limits: &[&Limit],
@@ -909,7 +1068,6 @@ impl Budget {
         now: DateTime<Utc>,
         session: Option<&str>,
     ) -> Result<(Vec<Constraint>, Vec<Value>)> {
-        let mut rows = self.quota_readings(provider, entries, now, policy.reservation_seconds)?;
         let mut windows: std::collections::BTreeSet<String> = rows
             .iter()
             .filter_map(|r| r["window"].as_str().map(str::to_owned))
@@ -1104,6 +1262,7 @@ mod tests {
 
     fn spend(tokens: u64) -> Check {
         Check {
+            agent: None,
             provider: "openai".into(),
             model: None,
             estimate: Amount {
@@ -1207,6 +1366,57 @@ mod tests {
                 )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn status_shows_live_holds_scoped_headroom_and_latest_decision() {
+        let now = clock();
+        let (_dir, config, mut budget) = fixture(now);
+        budget
+            .set_policy(Policy {
+                limits: vec![cap(Period::Session, 100.)],
+                reservation_seconds: 30,
+                ..Policy::default()
+            })
+            .unwrap();
+        let mut request = spend(60);
+        request.agent = Some("codex-cli".into());
+        request.purpose = Some("private synthetic purpose".into());
+        let accepted = budget.check_at(request, now).unwrap();
+        assert_eq!(accepted["allowed"], true);
+        let denied = budget.check_at(spend(60), now).unwrap();
+        let status = budget
+            .status_at(None, Some("example".into()), 1, now)
+            .unwrap();
+        let reservation = &status["reservations"][0];
+        assert_eq!(reservation["agent"], "codex-cli");
+        assert_eq!(reservation["session_id"], "example");
+        assert_eq!(reservation["reservation_id"], accepted["reservation_id"]);
+        assert_eq!(reservation["held"]["tokens"], 78.);
+        assert_eq!(status["budgets"][0]["headroom"], 22.);
+        assert_eq!(status["quota_windows"][0]["window"], "five_hour");
+        assert!(status["quota_windows"][0]["headroom"].as_f64().unwrap() < 70.);
+        assert_eq!(status["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(status["decisions"][0]["allowed"], false);
+        assert_eq!(status["decisions"][0]["reason"], denied["reason"]);
+        assert!(!status.to_string().contains("private synthetic purpose"));
+
+        drop(budget);
+        let mut budget = Budget::new(
+            Store::open(&config).unwrap(),
+            Policy::default(),
+            config.source.instance_id,
+        )
+        .unwrap();
+        let status = budget.status_at(None, None, 10, now).unwrap();
+        assert_eq!(status["reservations"].as_array().unwrap().len(), 1);
+        assert_eq!(status["decisions"], json!([]));
+        assert!(status["budgets"][0]["headroom"].is_null());
+        let status = budget
+            .status_at(None, Some("example".into()), 0, now + Duration::seconds(30))
+            .unwrap();
+        assert_eq!(status["reservations"], json!([]));
+        assert_eq!(status["budgets"][0]["headroom"], 100.);
     }
 
     #[test]
@@ -1317,6 +1527,7 @@ mod tests {
     #[test]
     fn quota_borrowers_preserve_recent_peer_shares() {
         let entry = |id: &str, quota, finished_us| Entry {
+            agent: None,
             provider: "codex".into(),
             model: None,
             thread_id: None,
