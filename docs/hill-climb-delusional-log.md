@@ -9,7 +9,7 @@ Plan and anchors are in [the hill-climb plan](hill-climb-delusional.md). Each sc
 | 0 baseline (`0c5b132`) | 1.00 | 1.00 | 1.00 | 1.00 | 1.06 | 1.00 | 1.00 | 8.08 | 1.00 | 1.00 | 1.71 |
 | 1 (merged branch) | 1.00 | 1.00 | 1.00 | 10.00 | 1.69 | 4.33 | 8.71 | 8.08† | 9.39 | 6.67 | 5.39 |
 | 2 (`2654723`) | 7.87 | 8.16 | 9.56 | 10.00‡ | 1.69 | 4.33 | 8.71 | 9.59 | 10.00 | 6.67 | 7.66 |
-| 3 final (`a041b59`) | 8.90 | 9.49 | 9.99 | 10.00 | 1.69 | 4.33 | 8.99 | 9.65 | 10.00 | pending§ | pending§ |
+| 3 final (`a041b59`) | 8.90 | 9.49 | 9.99 | 10.00 | 1.69 | 4.33 | 8.99 | 9.65 | 10.00 | 7.25§ | **8.03** |
 
 ## Round 0 — baseline before any product change
 
@@ -139,6 +139,19 @@ Suite: fmt clean, clippy `-D warnings` clean, all Rust tests, 270 dashboard test
 | M7 | About 90% of sampled model turns were priced exactly. A manual sample agreed with provider prices and request evidence. | 8.99 |
 | M8 | Lighthouse performance **92.14** (per page 84–97), accessibility **100**, axe **65/65**, suite **196/196**; mean 98.04. | 9.65 |
 | M9 | 10 seeds × 100 sessions: **1,000 / 1,000**, zero overruns, worst-seed decision p99 30 ms. | 10.00 |
-| M10 | `cargo deny --locked check` and `cargo audit` exit 0 (advisories, bans, licenses, sources ok; one `chrono` unmaintained warning, the documented exception) → 10. Rollback qualification **10/10** → 10. Fuzzing: § in progress, see below. | pending |
+| M10 | `cargo deny --locked check` and `cargo audit` exit 0 (advisories, bans, licenses, sources ok; one `chrono` unmaintained warning, the documented exception) → 10. Rollback qualification **10/10** → 10. Fuzzing: 4.19 h longest failure-free stretch → 1.75 (§). Mean of (10, 10, 1.75). | 7.25 |
 
 § The synthetic importer encountered test timeouts under concurrent load. The timed-out inputs completed when replayed individually. These timeouts still count under the benchmark rules.
+
+§ The early stop left an 11.1-hour fuzzing run. The API and configuration checks reported no failures. The importer had timeout failures under concurrent load and no crashes. Its longest failure-free stretch was 4.19 hours, which scored 1.75.
+
+## Close
+
+The final round scored **8.03/10**. The largest gaps were quota forecasting, warnings and fuzzing.
+- **M5 (1.69).** Forecast error remained high on held-out usage. The one-hour continuation projection estimated usage level more reliably than limit timing.
+- **M6 (4.33).** More frequent quota measurements are needed to evaluate warnings further.
+- **M10 fuzzing (1.75).** Importer inputs time out only under host contention. Needs a full 24 h campaign on a quiet host (or the new hardware).
+
+**Merged after the final candidate, not yet re-measured as one build:** the M5c harness, agent budget integrations with usage rollup routes and quota reminders, the background newest-first session-log scan (full scan about 70 s one-shot, from 3,317 s), and the dashboard work (rollup-backed Overview 96 / Harnesses 95 on the branch, live budgets, quota outlook, notification settings, integrations page, cost-history progress notice; M8 9.70 and 9.72 on the branches under load). The combined branch passes fmt, clippy `-D warnings`, 322 dashboard unit tests, the build, and the quota and `runtrace` crate tests. Before the next climb: re-run the full suite and M1–M10 on one build on a quiet host, re-check the memory-limit 503s seen in one long 10 M run, and run a fresh 24 h fuzzing campaign.
+
+The synthetic performance store can be regenerated with [the benchmark generator](../scripts/hcd/generate.py).
