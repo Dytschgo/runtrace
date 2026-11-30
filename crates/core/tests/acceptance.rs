@@ -3781,6 +3781,70 @@ fn frozen_import_reuses_its_completed_snapshot_only_under_the_same_policy() {
 }
 
 #[test]
+fn first_import_builds_dense_search_postings_under_a_tight_budget() {
+    use std::fmt::Write;
+
+    let (_tmp, mut c) = fixture();
+    c.storage.memory_limit_mb = 64;
+    let mut source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    source.execute_batch("CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,updated_at TEXT,type TEXT,status TEXT,payload_json TEXT)").unwrap();
+    let date = t3ui_core::storage::now();
+    let transaction = source.transaction().unwrap();
+    {
+        let mut insert = transaction.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','r',?,'command_execution','completed',?)").unwrap();
+        for n in 0..1400 {
+            let source_id = format!("item-{n}");
+            let mut output = String::new();
+            // Distinct tokens in one hour exercise expansion and grouping,
+            // even though the raw text and regular analytics fit the budget.
+            for word in 0..800 {
+                write!(output, "word{n:04}part{word:04} ").unwrap();
+            }
+            if matches!(n, 10 | 1300) {
+                output.push_str("quartz witness quartz quartzite");
+            }
+            let payload = json!({"id":source_id,"threadId":"t","runId":"r",
+                "type":"command_execution","status":"completed","startedAt":date,
+                "completedAt":date,"output":output});
+            insert
+                .execute(rusqlite::params![source_id, date, payload.to_string()])
+                .unwrap();
+        }
+    }
+    transaction.commit().unwrap();
+    drop(source);
+
+    let mut store = Store::open_frozen_import(&c).unwrap();
+    store
+        .conn
+        .execute_batch("SET threads=1; SET preserve_insertion_order=false")
+        .unwrap();
+    let options = Options {
+        archive_batches: true,
+        ..Options::default()
+    };
+    assert_eq!(
+        importer::import_frozen(&c, &mut store, &options).unwrap()["partial_sync"],
+        false
+    );
+    for query in ["QUARTZ", "quartz witness"] {
+        let filter = Filter {
+            project: Some("p".into()),
+            q: Some(query.into()),
+            ..Filter::default()
+        };
+        let result = analytics::query(&store, "search", &filter).unwrap();
+        let rows = result["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let ids = rows
+            .iter()
+            .map(|row| row["source_id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids, ["item-10", "item-1300"].into_iter().collect());
+    }
+}
+
+#[test]
 fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
     let (tmp, mut c) = fixture();
     let writer = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
@@ -3877,9 +3941,11 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
         importer::import_frozen(&c, &mut cli, &options).unwrap()["partial_sync"],
         false
     );
-    let api_digest = |store: &Store, route| {
+    let api_digest = |store: &Store, route, q: Option<&str>, status: Option<&str>| {
         let filter = Filter {
-            q: (route == "search").then(|| "snapshot message".into()),
+            project: q.map(|_| "p".into()),
+            q: q.map(str::to_owned),
+            status: status.map(str::to_owned),
             ..Filter::default()
         };
         let mut response = analytics::query(store, route, &filter).unwrap();
@@ -3912,19 +3978,31 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
         }
         privacy::hash(&response.to_string())
     };
-    for route in [
-        "overview",
-        "activity/hourly",
-        "cost/coverage",
-        "usage/efficiency",
-        "storage",
-        "data-quality",
-        "quota/windows",
-        "search",
+    for (route, q, status) in [
+        ("overview", None, None),
+        ("activity/hourly", None, None),
+        ("activity/hourly", None, Some("completed")),
+        ("cost/coverage", None, None),
+        ("usage/efficiency", None, None),
+        ("storage", None, None),
+        ("data-quality", None, None),
+        ("quota/windows", None, None),
+        ("timeline", None, None),
+        ("search", Some("snapsh"), None),
+        ("search", Some("snapshot message"), None),
+        ("search", Some("snapshot%message"), Some("completed")),
     ] {
-        let expected = api_digest(&incremental, route);
-        assert_eq!(api_digest(&service, route), expected, "collector {route}");
-        assert_eq!(api_digest(&cli, route), expected, "offline {route}");
+        let expected = api_digest(&incremental, route, q, status);
+        assert_eq!(
+            api_digest(&service, route, q, status),
+            expected,
+            "collector {route} {q:?}"
+        );
+        assert_eq!(
+            api_digest(&cli, route, q, status),
+            expected,
+            "offline {route} {q:?}"
+        );
     }
     assert_eq!(
         row_count(
