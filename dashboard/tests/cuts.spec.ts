@@ -95,6 +95,9 @@ test('a click on the chart pins the reading and changes nothing until a period i
   await page.getByRole('button', { name: 'Zoom out one step' }).click();
   await expect(page).toHaveURL(/range=7d/);
   await expect(page).not.toHaveURL(/since=|up=/);
+  // Each window is summed by the service, so the week is drawn again once its answer is in.
+  await page.waitForLoadState('networkidle');
+  await expect(page.locator('.trace-line').first()).toBeVisible();
   await page.mouse.click(box.x + box.width * 0.5, box.y + 200);
   await expect(page.locator('.trace-tip-pinned')).toBeVisible();
   await page.keyboard.press('Escape');
@@ -166,6 +169,9 @@ test('the biggest threads come first', async ({ page }) => {
   await page.getByRole('group', { name: 'Sort threads' }).getByRole('radio', { name: 'Biggest', exact: true }).check({ force: true });
   await expect(page).toHaveURL(/threads=tokens/);
   await expect(page.getByRole('heading', { name: 'Biggest threads' })).toBeVisible();
+  // Ranking by tokens reads every thread's sums for the window, which arrive after the switch.
+  await expect(page.locator('.trace-row-tokens span[title$="tokens"]').nth(1)).toBeVisible();
+  await page.waitForLoadState('networkidle');
   const values = await page.locator('.trace-row-tokens span[title$="tokens"]').evaluateAll((s) => s.map((x) => Number((x as HTMLElement).title.replace(/[^0-9]/g, ''))));
   expect(values.length).toBeGreaterThan(1);
   expect([...values].sort((a, b) => b - a)).toEqual(values);
@@ -449,16 +455,18 @@ test('focusing a line does not rescale the chart', async ({ page }) => {
   expect(await top()).toBe(before);
 });
 
-test('a tab left open keeps every new turn, even past one page', async ({ page }) => {
+test('a tab left open keeps every new turn, read again from the service each minute', async ({ page }) => {
   test.slow();
   let batch = 0;
-  await page.route(/model-turns\?.*limit=200/, async (route) => {
+  // The newest piece of the whole history (the one with no end) is read again every minute; each read here carries
+  // 200 more turns than the one before, as a busy agent would add.
+  await page.route(/usage\/series\?(?!.*until=)/, async (route) => {
     batch += 1;
     const res = await route.fetch();
     const body = await res.json();
-    const sample = body.data[0];
+    const sample = body.data.at(-1);
     const at = new Date(NOW).toISOString();
-    body.data = Array.from({ length: 200 }, (_, i) => ({ ...sample, id: `new-${batch}-${i}`, source_id: `new-${batch}-${i}`, occurred_at: at }));
+    body.data.push({ ...sample, bucket_ms: Date.parse(at) + 1, records: 200 * batch, turns: 200 * batch, first_at: at, last_at: at });
     await route.fulfill({ response: res, json: body });
   });
   await open(page, '?metric=turns');
@@ -517,8 +525,9 @@ test.describe('on a phone', () => {
 });
 
 test('the overview opens on the last week without waiting for the whole history', async ({ page }) => {
-  // The whole-history scan never answers here, and the page must not need it.
-  await page.route(/model-turns\?(?!.*since=)(?!.*limit=200)/, () => {});
+  // The whole history never answers here, as turns or as days, and the page must not need it.
+  await page.route(/model-turns\?(?!.*since=)(?!.*id=)/, () => {});
+  await page.route(/usage\/series\?(?!.*since=)/, () => {});
   await page.goto('/');
   await expect(page.locator('.ts-read')).toContainText('Last 7d');
   await expect(page.locator('.filterbar .segmented').getByRole('radio', { name: '7d', exact: true })).toBeChecked();

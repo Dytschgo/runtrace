@@ -1,11 +1,11 @@
-import { useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import type { Heatmap as HeatmapData } from '../lib/analytics';
 import { fmtInt } from '../lib/format';
 
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 
 /** Native table with roving arrow-key focus and a live readout, so it works without hovering. */
-export function ActivityHeatmap({ data }: { data: HeatmapData }) {
+function ActivityHeatmapView({ data }: { data: HeatmapData }) {
   const [cursor, setCursor] = useState<[number, number] | null>(null);
   const root = useRef<HTMLTableElement>(null);
   // Square root keeps quiet hours visible beside one very busy hour; the readout always gives the exact count.
@@ -74,3 +74,6 @@ export function ActivityHeatmap({ data }: { data: HeatmapData }) {
     </div>
   );
 }
+
+/* Skips a render when its props are unchanged: the Overview re-renders for every answer that arrives. */
+export const ActivityHeatmap = memo(ActivityHeatmapView);

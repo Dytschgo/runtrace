@@ -104,6 +104,7 @@ export default defineConfig({
     },
   },
   // Dev and preview proxy to a running service, so a built dashboard can be checked without replacing the deployed one.
-  server: { proxy: { '/api': process.env.RUNTRACE_API ?? 'http://127.0.0.1:4310', '/health': process.env.RUNTRACE_API ?? 'http://127.0.0.1:4310' } },
+  // The integrations page reads the checked-in snippets from ../integrations at build time.
+  server: { fs: { allow: ['..'] }, proxy: { '/api': process.env.RUNTRACE_API ?? 'http://127.0.0.1:4310', '/health': process.env.RUNTRACE_API ?? 'http://127.0.0.1:4310' } },
   test: { environment: 'jsdom', setupFiles: ['./src/test-setup.ts'], include: ['src/**/*.test.{ts,tsx}'], restoreMocks: true },
 });

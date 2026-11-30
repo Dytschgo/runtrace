@@ -183,7 +183,7 @@ where
     let apply_path = config_path.clone();
     let port = c.server.port;
     let budgets = budget_api::routes(s.try_clone()?, &c, budget_quota)?;
-    let quota_actions = quota_notify::routes(s.try_clone()?);
+    let quota_actions = quota_notify::routes(s.try_clone()?, c.quota.clone());
     let app = Router::new()
         .route(
             "/api/v1/update",

@@ -173,10 +173,10 @@ export function toCsv(headers: string[], rows: (string | number | null | undefin
  * Sends JSON to a route that changes something (the budget routes). A refusal the service explains (4xx with an error
  * message) is passed on in its own words, because the person can fix it.
  */
-export async function sendJson<T>(method: 'PUT' | 'POST', route: string, body: unknown): Promise<T> {
+export async function sendJson<T>(method: 'PUT' | 'POST' | 'DELETE', route: string, body: unknown): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(`/api/v1/${route}`, { method, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+    res = await fetch(`/api/v1/${route}`, body === undefined ? { method, headers: { Accept: 'application/json' } } : { method, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
   } catch {
     throw new ApiError('offline', 'The local analytics service is not responding.');
   }

@@ -1,6 +1,7 @@
 import { type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
 import { expect, NOW, test } from './fixture';
+import { rollup } from './rollups';
 
 // Page totals must come from the whole window, not from whatever sample happened to load. These replace API responses.
 const envelope = (data: unknown[]) => ({ data, capture_quality: 'partial', limit: 100, offset: 0, timezone: 'UTC', null_semantics: 'null means unavailable, never zero' });
@@ -13,7 +14,7 @@ for (const width of [1280, 390]) for (const known of [0, 1, 2]) test(`harness st
   const rows = [0, 1].map((i) => entity('model_turn', `neutral-turn-${i}`, new Date(NOW - 60_000).toISOString(), {
     provider: 'codex', model: 'neutral-model', status: i < known ? 'completed' : null,
   }, { thread_id: 'neutral-thread', run_id: `neutral-run-${i}` }));
-  await mockApi(page, (route, url) => route === 'model-turns' ? paged(rows, url) : undefined);
+  await mockApi(page, (route, url) => route === 'model-turns' ? paged(rows, url) : rollup(route, url, rows));
   await page.goto('/?page=Harnesses&range=all');
   await expect(page.getByRole('heading', { name: 'How they compare' })).toBeVisible();
   await expect(page.locator('.balance-side .harness-label')).toHaveText(['Codex', 'Claude Code']);
@@ -193,7 +194,8 @@ test('a quota window with 20% or less left is marked on every page, and its fore
   const iso = (t: number) => new Date(t).toISOString();
   const pt = (h: number, used: number, lower: number, upper: number) => ({ at: iso(now + h * 3_600_000), used_percentage: used, lower_used_percentage: lower, upper_used_percentage: upper });
   // The service forecasts the 5-hour window at 85% to fill 45 minutes from now, backed by sustained use.
-  const forecast = { as_of: iso(now), current_used_percentage: 85, at_1h: pt(1, 100, 95, 100), at_3h: pt(3, 100, 100, 100), at_reset: pt(3, 100, 100, 100), limit_hit_at: iso(now + 45 * 60_000), limit_hit_supported: true, method: 'recent_pace_and_window_history', coverage: { samples: 5, first_sample_at: iso(now - 3_600_000), last_sample_at: iso(now - 60_000), historical_windows: 2 } };
+  // A faster pace would fill it 10 minutes sooner, a slower one 15 minutes later, so the time is about 15:22, ±15 min.
+  const forecast = { as_of: iso(now), current_used_percentage: 85, at_1h: pt(1, 100, 95, 100), at_3h: pt(3, 100, 100, 100), at_reset: pt(3, 100, 100, 100), limit_hit_at: iso(now + 45 * 60_000), limit_hit_band: { earliest_at: iso(now + 35 * 60_000), latest_at: iso(now + 60 * 60_000) }, limit_hit_supported: true, if_pace_continues_at_reset_used_percentage: 100, method: 'recent_pace_and_window_history', coverage: { samples: 5, first_sample_at: iso(now - 3_600_000), last_sample_at: iso(now - 60_000), historical_windows: 2 } };
   const quota = { provider: 'claude', window: 'five_hour', used_percentage: 85, remaining_percentage: 15, reset_at: reset, reset_passed: false, window_minutes: 300, sampled_at: new Date(now - 60_000).toISOString(), source: 'claude_usage_cache', plan: null, forecast };
   await mockApi(page, (name) => {
     if (name === 'quota/current') return envelope([quota]);
@@ -207,7 +209,13 @@ test('a quota window with 20% or less left is marked on every page, and its fore
   await expect(card.locator('.quota-window[data-low]')).toHaveCount(1);
   await expect(card.locator('.quota-line b')).toHaveText('15% left');
   // 13:37 Zurich time plus 45 minutes.
-  await expect(card.locator('.quota-pace')).toContainText('At this pace you hit the limit at 15:22');
+  await expect(card.locator('.quota-pace')).toContainText('At this pace you hit the limit at about 15:22 (±15 min)');
+  // The same window leads "If you keep going like this", worded as approximate, with its band and labelled a forecast.
+  const ahead = page.locator('.keep-row').first();
+  await expect(ahead).toHaveAttribute('data-kind', 'hit');
+  await expect(ahead).toContainText('Claude Code · 5-hour');
+  await expect(ahead.locator('.keep-text')).toContainText('At this pace you hit the limit at about 15:22 (±15 min)');
+  await expect(ahead.locator('.keep-text')).toContainText('forecast');
   await expect(card.locator('.quota-pace')).toHaveAttribute('data-soon', 'true');
   await expect(card.locator('.quota-pace')).toHaveAttribute('title', /from 5 readings and 2 past windows.*not a guarantee/);
 });

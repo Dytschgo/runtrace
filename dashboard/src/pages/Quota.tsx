@@ -1,11 +1,12 @@
 import { useMemo, useState } from 'react';
 import { CircleCheck, CircleGauge, OctagonAlert, RotateCcw, TrendingDown, TriangleAlert } from 'lucide-react';
+import { BudgetCard } from '../components/LiveBudget';
 import { Async, EmptyState, PageHeader, Panel, QualityBadge, Skeleton, Unknown } from '../components/ui';
 import { useFilters, useMinute, useQuota, useQuotaSamples } from '../lib/data';
 import { fmtDateTime, fmtShortDateTime, fmtDuration, fmtPct, fmtRelative, isKnown } from '../lib/format';
 import { harnessColor, harnessFamily, harnessName, quotaHarness } from '../lib/harness';
 import { providerIcon } from '../lib/icons';
-import { freshness, leftBand, leftOf, MAX_QUOTA_GAP, QUOTA_LOW, quotaCards, quotaTrack, warns, windowLabel, type Forecast, type QuotaCard, type QuotaReading, type SilentHarness } from '../lib/quota';
+import { freshness, keepGoing, leftBand, leftOf, MAX_QUOTA_GAP, QUOTA_LOW, quotaCards, quotaTrack, warns, windowLabel, type Forecast, type ForecastPoint, type KeepGoing, type QuotaCard, type QuotaReading, type SilentHarness } from '../lib/quota';
 import { useSettings } from '../lib/settings';
 
 type Row = Record<string, unknown>;
@@ -128,11 +129,70 @@ function Live({ current, live, tz, now }: { current: Row[]; live: Row[]; tz: str
       </div>
       {silent.length ? <Silent rows={silent} /> : null}
       {!live.length && <p className="fine quota-missing">No live check was found on this machine, so only what Codex and Claude Code record themselves is shown.</p>}
+      <div className="split split-even quota-ahead">
+        <KeepGoingPanel cards={cards} now={now} clock={clock} />
+        <BudgetCard />
+      </div>
     </>
   );
 }
 
 const bandText = (p: { left: number; low: number; high: number }) => `${pct(p.left)} left (${pct(p.low)}–${pct(p.high)})`;
+/** How far a faster or slower pace moves a limit time: ±N minutes, or open-ended when the slower pace lasts to the reset. */
+const giveText = (k: KeepGoing) => (k.kind !== 'hit' ? '' : k.give !== null ? ` (±${Math.round(k.give / 60_000)} min)` : k.earliest !== null ? ', or later at a slower pace' : '');
+const usedText = (v: number) => pct(Math.min(100, Math.max(0, v)));
+
+/**
+ * "If you keep going like this": per running window, where the service's forecast puts it at the reset, with the band,
+ * and when it backs a crossing, about when the limit is hit. A time is shown as approximate with how far it could move.
+ */
+function KeepGoingPanel({ cards, now, clock }: { cards: QuotaCard[]; now: number; clock: (t: number) => string }) {
+  const rows = cards.flatMap((card) => card.windows
+    .filter((w) => w.used !== null && !(w.resetAt !== null && w.resetAt <= now) && !(w.used === 0 && w.resetAt === null))
+    .map((w) => ({ key: `${card.key}|${w.window}`, card, w, k: keepGoing(w.forecast, w.used, now) })));
+  // Windows heading for the limit first, then the fullest.
+  const order = (k: KeepGoing) => (k.kind === 'reached' ? 0 : k.kind === 'hit' ? 1 : k.kind === 'maybe' ? 2 : k.kind === 'lasts' ? 3 : 4);
+  rows.sort((a, b) => order(a.k) - order(b.k) || (b.w.used ?? 0) - (a.w.used ?? 0));
+  return (
+    <Panel title="If you keep going like this" className="keep-panel" hint="Each window's recent pace carried to its reset, from the service's forecast. The range is a heuristic band of faster and slower paces, not a guarantee. Measured so far, the one-hour projection lands within 5 points about 60–68% of the time, and the exact limit time is often off, so times are approximate.">
+      {rows.length === 0 ? <p className="fine">No running window has a reading to project.</p> : (
+        <ul className="keep-list">
+          {rows.map(({ key, card, w, k }) => <KeepRow key={key} name={`${harnessName(card.harness)} · ${windowLabel(w.window, w.label)}`} used={w.used ?? 0} resetAt={w.resetAt} k={k} f={w.forecast} now={now} clock={clock} />)}
+        </ul>
+      )}
+    </Panel>
+  );
+}
+
+function KeepRow({ name, used, resetAt, k, f, now, clock }: { name: string; used: number; resetAt: number | null; k: KeepGoing; f: Forecast | null; now: number; clock: (t: number) => string }) {
+  const p: ForecastPoint | null = k.kind === 'hit' || k.kind === 'maybe' || k.kind === 'lasts' ? k.projected : null;
+  // Where the bar ends: the pace carried to the reset when there is one, else the forecast at the reset.
+  const at = k.kind === 'lasts' && k.pace !== null ? k.pace : p?.used ?? null;
+  const reach = k.kind === 'hit' || k.kind === 'reached' ? 100 : at;
+  const lowHigh = p ? [Math.min(p.lower, p.upper), Math.max(p.lower, p.upper)] : null;
+  const label = `${name}: ${usedText(used)} used now${reach !== null && k.kind !== 'reached' ? `, about ${usedText(reach)} at the reset if the pace holds` : ''}${lowHigh ? ` (range ${usedText(lowHigh[0])} to ${usedText(lowHigh[1])})` : ''}`;
+  const in1h = f?.at1h && (resetAt === null || f.at1h.at < resetAt) ? f.at1h : null;
+  return (
+    <li className="keep-row" data-kind={k.kind}>
+      <div className="keep-head"><b>{name}</b><span className="fine">{usedText(used)} used now{resetAt !== null && <> · resets {clock(resetAt)}</>}</span></div>
+      <div className="keep-bar" role="img" aria-label={label}>
+        <span className="keep-now" style={{ inlineSize: `${Math.min(100, Math.max(0, used))}%` }} />
+        {reach !== null && reach > used && <span className="keep-proj" style={{ insetInlineStart: `${Math.min(100, Math.max(0, used))}%`, inlineSize: `${Math.min(100, reach) - Math.min(100, Math.max(0, used))}%` }} />}
+        {lowHigh && <i className="keep-band" style={{ insetInlineStart: `${Math.min(100, lowHigh[0])}%`, inlineSize: `${Math.max(0.8, Math.min(100, lowHigh[1]) - Math.min(100, lowHigh[0]))}%` }} />}
+      </div>
+      <p className="keep-text">
+        {k.kind === 'none' ? <Unknown label="No forecast" why="The service has too few recent readings of this window to project it, so nothing is said about the reset." />
+          : k.kind === 'reached' ? <>The limit is reached{resetAt !== null ? <>; it resets at {clock(resetAt)}</> : null}.</>
+          : k.kind === 'hit' ? <><TriangleAlert size={12} aria-hidden="true" />At this pace you hit the limit at about <b>{clock(k.at)}</b>{giveText(k)}{resetAt !== null && <>, roughly {fmtDuration(resetAt - k.at)} before the reset</>}.</>
+          : k.kind === 'maybe' ? <>Could reach the limit around {clock(k.at)}, but recent use is too uneven to warn.</>
+          : at !== null ? <>About <b>{usedText(at)}</b> used at the reset{lowHigh ? <> <span className="quota-band-text">(range {usedText(lowHigh[0])}–{usedText(lowHigh[1])})</span></> : null}, so it lasts until the reset.</>
+          : <>Lasts until the reset at the recent pace.</>}
+        {k.kind !== 'none' && <span className="quota-pace-basis"> · forecast</span>}
+      </p>
+      {in1h && k.kind !== 'none' && k.kind !== 'reached' && <p className="fine keep-1h">In an hour about {usedText(in1h.used)} used ({usedText(Math.min(in1h.lower, in1h.upper))}–{usedText(Math.max(in1h.lower, in1h.upper))}).</p>}
+    </li>
+  );
+}
 
 /**
  * The service's forecast for one window, in one line: a warning it stands behind, what would be left at the reset with
@@ -147,7 +207,7 @@ function ForecastLine({ f, now, clock, resetAt, tz }: { f: Forecast | null; now:
     return (
       <p className="fine quota-pace" data-soon="true" title={basis}>
         <TriangleAlert size={12} aria-hidden="true" />
-        <span>At this pace you hit the limit at <span className="quota-pace-time">{clock(f.limitHitAt)}</span>{resetAt !== null && <>, {fmtDuration(resetAt - f.limitHitAt)} before the reset</>}</span>
+        <span>At this pace you hit the limit at about <span className="quota-pace-time">{clock(f.limitHitAt)}</span>{giveText(keepGoing(f, null, now))}{resetAt !== null && <>, {fmtDuration(resetAt - f.limitHitAt)} before the reset</>}</span>
         <span className="quota-pace-basis"> · forecast</span>
       </p>
     );

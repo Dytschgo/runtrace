@@ -76,6 +76,15 @@ survives restarts. Existing window claims remain in effect. See the
 [Windows notification settings](operations.md#quota-notifications) for the
 early reminder and mute settings.
 
+`GET /api/v1/quota/notifications/settings` returns the options in effect:
+`notifications`, `early_notice_used_pct` (1–99 or null), `muted_providers`,
+`source` (`config` or `saved`), `snooze_minutes` and `snoozed`, the providers
+still snoozed with UTC `snoozed_until`. `PUT` with the first three fields saves
+them in the local database (400 on an out-of-range percentage or an invalid
+provider) and returns the same report. Saved options take precedence over
+`[quota]` in config.toml, as a saved budget policy does. `DELETE` removes them
+and returns to the configuration.
+
 ## Spend budgets
 
 `GET /api/v1/budget` returns the effective policy. `PUT /api/v1/budget` replaces it with a validated JSON policy persisted in the local database. A `[budget]` TOML table and repeated `[[budget.limits]]` entries provide startup defaults. Once saved through the API, the stored policy takes precedence. An empty `limits` array uses the built-in quota ceilings alone.

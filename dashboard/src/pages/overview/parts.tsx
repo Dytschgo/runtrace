@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { ArrowDownRight, ArrowUpRight, Cpu, Folder, Minus } from 'lucide-react';
 import { Counter } from '../../components/motion';
 import { CoverageBar, plural, Tokens, Unknown, Hint } from '../../components/ui';
@@ -49,7 +49,7 @@ export function GroupLine({ line, total, top, by, unit, draft, focused, seriesKe
 const TYPE_TONES = ['oklch(0.62 0 none)', 'oklch(0.27 0 none)', 'oklch(0.8 0 none)', 'oklch(1 0 none)'];
 
 /** Where the tokens went. Cache reads and writes sit inside input, so the bar shows input without them. A missing field stays hatched. */
-export function TokenTypes({ s, partsOnly = 0 }: { s: TokenSummary; partsOnly?: number }) {
+function TokenTypesView({ s, partsOnly = 0 }: { s: TokenSummary; partsOnly?: number }) {
   // Turns that reported nothing are not in these sums, so each is at least this much.
   const shortOf = (field: keyof NonNullable<TokenSummary['short']>) => (s.short ? !!s.short[field] : s.turns !== null && s.withUsage !== null && s.withUsage < s.turns);
   const atLeast = (field: keyof NonNullable<TokenSummary['short']>) => (shortOf(field) ? <span className="lower-bound" title="Some turns reported no value here"><span aria-hidden="true">≥</span><span className="sr-only">at least </span></span> : null);
@@ -91,3 +91,6 @@ export function TokenTypes({ s, partsOnly = 0 }: { s: TokenSummary; partsOnly?: 
 export function GapCell({ label, why }: { label: string; why: string }) {
   return <span className="unknown gap-cell" title={why}>{label}<span className="sr-only">. {why}</span></span>;
 }
+
+/* Skips a render when its props are unchanged: the Overview re-renders for every answer that arrives. */
+export const TokenTypes = memo(TokenTypesView);

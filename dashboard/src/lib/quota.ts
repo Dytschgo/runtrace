@@ -48,6 +48,10 @@ export interface Forecast {
   limitHitAt: number | null;
   /** Whether fresh, sustained use backs a warning within two hours and before the reset. */
   supported: boolean;
+  /** The crossing at a faster (earliest) and slower (latest) pace; latest is null when the slower pace lasts to the reset. */
+  limitBand: { earliest: number; latest: number | null } | null;
+  /** The smoothed recent pace carried through the reset, as percent used (capped at 100), or null without a pace. */
+  ifPace: number | null;
   samples: number | null;
   historicalWindows: number | null;
 }
@@ -72,6 +76,12 @@ export function readForecast(v: unknown): Forecast | null {
     at1h: point(r.at_1h), at3h: point(r.at_3h), atReset: point(r.at_reset),
     limitHitAt: time(r.limit_hit_at),
     supported: r.limit_hit_supported === true,
+    limitBand: (() => {
+      const b = (r.limit_hit_band && typeof r.limit_hit_band === 'object' ? r.limit_hit_band : null) as Record<string, unknown> | null;
+      const earliest = b ? time(b.earliest_at) : null;
+      return earliest === null ? null : { earliest, latest: b ? time(b.latest_at) : null };
+    })(),
+    ifPace: num(r.if_pace_continues_at_reset_used_percentage),
     samples: num(coverage.samples),
     historicalWindows: num(coverage.historical_windows),
   };
@@ -82,6 +92,37 @@ export const leftBand = (p: ForecastPoint) => ({ left: leftOf(p.used), low: left
 
 /** A warning the service stands behind: the limit is hit before the reset, still ahead, and backed by sustained use. */
 export const warns = (f: Forecast | null, now: number): f is Forecast & { limitHitAt: number } => !!f && f.supported && f.limitHitAt !== null && f.limitHitAt > now;
+
+/**
+ * "If you keep going like this", for one running window, as data the Quota page words. A limit time is never a promise:
+ * it comes with how far a faster or slower pace would move it, rounded to five minutes. A measurement of the forecast
+ * found the one-hour level within five points 60–68% of the time while the exact crossing time was often off.
+ */
+export type KeepGoing =
+  | { kind: 'none' }
+  | { kind: 'reached'; used: number }
+  | { kind: 'hit'; used: number; at: number; give: number | null; earliest: number | null; latest: number | null; projected: ForecastPoint | null }
+  | { kind: 'maybe'; used: number; at: number; projected: ForecastPoint | null }
+  | { kind: 'lasts'; used: number; projected: ForecastPoint | null; pace: number | null };
+
+const FIVE = 5 * MINUTE;
+export function keepGoing(f: Forecast | null, used: number | null, now: number): KeepGoing {
+  if (!f) return { kind: 'none' };
+  const current = Math.max(used ?? f.current, f.current);
+  if (current >= 100) return { kind: 'reached', used: 100 };
+  const projected = f.atReset;
+  if (warns(f, now)) {
+    const at = f.limitHitAt;
+    const earliest = f.limitBand?.earliest ?? null;
+    const latest = f.limitBand?.latest ?? null;
+    // How far either pace moves the time; open-ended when the slower pace never reaches the limit before the reset.
+    const spread = latest === null ? (earliest === null ? null : at - earliest) : Math.max(at - (earliest ?? at), latest - at);
+    const give = spread === null ? null : Math.max(FIVE, Math.ceil(spread / FIVE) * FIVE);
+    return { kind: 'hit', used: current, at, give: latest === null ? null : give, earliest, latest, projected };
+  }
+  if (f.limitHitAt !== null && f.limitHitAt > now) return { kind: 'maybe', used: current, at: f.limitHitAt, projected };
+  return { kind: 'lasts', used: current, projected, pace: f.ifPace };
+}
 
 type Row = Record<string, unknown>;
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);

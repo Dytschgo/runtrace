@@ -3,6 +3,7 @@ import { localParts, zonedDayStart, type LocalParts } from './format';
 import { harnessColor, harnessFamily, harnessName } from './harness';
 import { FAMILIES, modelProvider, OTHER_COLOR, type Provider } from './modelColors';
 import { nextDay } from './timeWindow';
+import { fastParts } from './zone';
 
 export type GroupBy = 'model' | 'provider' | 'harness' | 'project';
 export type Metric = 'total' | 'input' | 'cached' | 'cacheWrite' | 'output' | 'reasoning' | 'turns';
@@ -33,7 +34,7 @@ export function metricValue(t: TurnRow, metric: Metric): number | null {
     case 'cacheWrite': return t.cacheWrite ?? null;
     case 'output': return t.output;
     case 'reasoning': return t.reasoning;
-    case 'turns': return t.log ? 0 : 1;
+    case 'turns': return t.log ? 0 : t.n ?? 1;
   }
 }
 
@@ -59,7 +60,8 @@ const PROVIDER_DRIVERS: Record<string, Provider> = { codex: 'openai', claudeAgen
 export const PROVIDER_NAMES: Record<Provider, string> = { openai: 'OpenAI', anthropic: 'Anthropic', xai: 'xAI', meta: 'Meta', google: 'Google', qwen: 'Qwen', other: 'Other' };
 
 /** The model name decides when it is recorded. Otherwise the agent that ran the turn does, so a turn with no recorded model still has an owner. */
-export function turnProvider(t: Pick<TurnRow, 'model' | 'provider'>): Provider | null {
+export function turnProvider(t: Pick<TurnRow, 'model' | 'provider' | 'family'>): Provider | null {
+  if (t.family !== undefined) return t.family;
   if (t.model) return modelProvider(t.model);
   return t.provider ? PROVIDER_DRIVERS[t.provider] ?? 'other' : null;
 }
@@ -100,7 +102,9 @@ export interface Trace {
   silentGroups: Map<number, Set<string>>;
 }
 
-const hasAnyTokens = (t: TurnRow) => [t.total, t.input, t.cached, t.cacheWrite, t.output, t.reasoning].some((v) => typeof v === 'number');
+const countTurns = (rows: TurnRow[]) => rows.reduce((s, t) => s + (t.log ? 0 : t.n ?? 1), 0);
+const countRecords = (rows: TurnRow[]) => rows.reduce((s, t) => s + (t.n ?? 1), 0);
+const hasAnyTokens = (t: TurnRow) => t.anyTokens ?? [t.total, t.input, t.cached, t.cacheWrite, t.output, t.reasoning].some((v) => typeof v === 'number');
 
 const groupOf = (t: TurnRow, by: GroupBy, modelColors: Map<string, string>, projectName: TraceInput['projectName']): GroupInfo => {
   if (by === 'model') {
@@ -159,7 +163,7 @@ export function buildTrace({ turns, by, metric, res, tz, since, until, modelColo
   const partsAt = (ms: number) => {
     const key = Math.floor(ms / (15 * MIN));
     let p = hourDate.get(key);
-    if (!p) { p = localParts(new Date(ms), tz); hourDate.set(key, p); }
+    if (!p) { p = Number.isFinite(ms) ? fastParts(ms, tz) : localParts(new Date(ms), tz); hourDate.set(key, p); }
     return p;
   };
   const dayStart = cache.days;
@@ -205,8 +209,9 @@ export function buildTrace({ turns, by, metric, res, tz, since, until, modelColo
     const entry = totals.get(key) ?? { value: 0, turns: 0, reported: 0, partial: false };
     const v = metricValue(t, metric);
     // An hour read from a session log adds its tokens, but it is not a turn, so it never counts as one.
-    if (!t.log) entry.turns += 1;
-    if (v !== null) { entry.value += v; measuredAny = true; if (!t.log) entry.reported += 1; }
+    const weight = t.n ?? 1;
+    if (!t.log) entry.turns += weight;
+    if (v !== null) { entry.value += v; measuredAny = true; if (!t.log) entry.reported += weight; }
     if (hasAnyTokens(t)) entry.partial = true;
     totals.set(key, entry);
   }
@@ -238,7 +243,7 @@ export function buildTrace({ turns, by, metric, res, tz, since, until, modelColo
   if (totalsOnly) {
     const lines = ranked.map(([key, e]) => ({ key, value: e.value, turns: e.turns, reported: e.reported, partial: e.partial, info: infos.get(key)! }));
     const reported = lines.reduce((s, l) => s + l.reported, 0);
-    return { rows: [], series: [], lines, total: measuredAny ? lines.reduce((s, l) => s + l.value, 0) : null, reported, turns: inWindow.filter((t) => !t.log).length, records: inWindow.length, gaps: new Map(), partials: new Map(), unreported: new Map(), silentGroups: new Map() };
+    return { rows: [], series: [], lines, total: measuredAny ? lines.reduce((s, l) => s + l.value, 0) : null, reported, turns: countTurns(inWindow), records: countRecords(inWindow), gaps: new Map(), partials: new Map(), unreported: new Map(), silentGroups: new Map() };
   }
   const drawn = ranked.filter(([, e]) => e.value > 0).slice(0, limit).map(([key]) => key);
   const drawnSet = new Set(drawn);
@@ -323,5 +328,5 @@ export function buildTrace({ turns, by, metric, res, tz, since, until, modelColo
 
   const lines = ranked.map(([key, e]) => ({ key, value: e.value, turns: e.turns, reported: e.reported, partial: e.partial, info: infos.get(key)! }));
   const reported = lines.reduce((s, l) => s + l.reported, 0);
-  return { rows, series, lines, total: measuredAny ? lines.reduce((s, l) => s + l.value, 0) : null, reported, turns: inWindow.filter((t) => !t.log).length, records: inWindow.length, gaps, partials, unreported, silentGroups };
+  return { rows, series, lines, total: measuredAny ? lines.reduce((s, l) => s + l.value, 0) : null, reported, turns: countTurns(inWindow), records: countRecords(inWindow), gaps, partials, unreported, silentGroups };
 }
