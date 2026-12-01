@@ -16,7 +16,7 @@ use std::time::Duration;
 use t3ui_core::{cold, config::Config, importer, storage::Store};
 use tokio::{sync::watch, time::Instant};
 
-use crate::{host_load::DeferReason, memory::Activity};
+use crate::{host_load::DeferReason, job_deadline::Deadline, memory::Activity};
 
 pub enum Round {
     Finished(Value),
@@ -28,27 +28,47 @@ pub fn run_round(
     writer: &Store,
     snapshot: &mut importer::CollectorSnapshot,
     idle: bool,
-    mut busy: impl FnMut(bool) -> Option<DeferReason>,
-    source_ready: impl FnOnce(),
+    mut busy: impl FnMut() -> Option<DeferReason>,
+    source_ready: impl FnOnce(&Value),
 ) -> anyhow::Result<Round> {
-    let mut sample_cpu = true;
     let mut reason = None;
+    let source_secs = if idle && snapshot.caught_up() {
+        180
+    } else {
+        3600
+    };
+    let deadline = Deadline::new(writer, "collect_source", Duration::from_secs(source_secs))?;
     let report = snapshot.collect_while(config, writer, idle, || {
-        reason = busy(std::mem::take(&mut sample_cpu));
-        reason.is_none()
+        reason = busy();
+        !deadline.expired() && reason.is_none()
     });
+    deadline.check()?;
+    drop(deadline);
     if let Some(reason) = reason {
         return report.map(|_| Round::Deferred(reason));
     }
     let mut report = report.context("Read and persist the T3 source")?;
-    source_ready();
-    let maintenance = match busy(sample_cpu) {
+    source_ready(&report);
+    let maintenance = match busy() {
         Some(reason) => Ok(json!({"state":"deferred","defer_reason":reason})),
-        None => cold::maintain_due(config, writer),
+        None => (|| {
+            let deadline = Deadline::new(writer, "archive_maintenance", Duration::from_secs(300))?;
+            let status = cold::maintain_due(config, writer);
+            deadline.check()?;
+            status
+        })(),
     };
-    report["storage_maintenance"] =
-        maintenance.context("Maintain cold storage after collection")?;
+    report["storage_maintenance"] = maintenance_report(maintenance);
     Ok(Round::Finished(report))
+}
+
+fn maintenance_report(outcome: anyhow::Result<Value>) -> Value {
+    outcome.unwrap_or_else(|error| {
+        let error_category = importer::error_category(&error);
+        let detail = crate::job_deadline::error_detail(&error);
+        tracing::warn!(operation = "archive_maintenance", error_category, error = %detail);
+        json!({"state":"failed","error_category":error_category,"error":detail})
+    })
 }
 
 /// Wait from the last finished round. A new wake schedules catch-up ahead of
@@ -146,6 +166,8 @@ pub struct CollectorStatus {
     pub last_successful_sync_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<&'static str>,
     #[serde(skip)]
     started: Option<std::time::Instant>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -193,6 +215,7 @@ impl CollectorStatus {
             },
             last_successful_sync_at: None,
             started_at: None,
+            phase: None,
             started: None,
             duration_ms: None,
             report: None,
@@ -206,12 +229,21 @@ impl CollectorStatus {
     pub fn running(&mut self) {
         self.state = CollectorState::Running;
         self.started_at = Some(t3ui_core::storage::now());
+        self.phase = Some("source_sync");
         self.started = Some(std::time::Instant::now());
         self.duration_ms = None;
         self.defer_reason = None;
         self.retry_seconds = None;
         self.error_category = None;
         self.error = None;
+    }
+
+    pub fn source_finished(&mut self, report: &Value) {
+        self.phase = Some("archive_maintenance");
+        if report["paused"] != true {
+            self.last_successful_sync_at = Some(t3ui_core::storage::now());
+        }
+        self.report = Some(report.clone());
     }
 
     /// The state after an event. The last sync time survives incomplete rounds.
@@ -430,6 +462,28 @@ mod tests {
         assert_eq!(health["state"], "running");
         assert!(health["elapsed_ms"].is_number());
         assert!(health["defer_reason"].is_null());
+    }
+
+    #[test]
+    fn archive_failure_keeps_the_completed_source_sync_visible() {
+        let mut status = CollectorStatus::initial(true);
+        status.running();
+        let mut report = json!({"projects_synced":40,"changed":5});
+        status.source_finished(&report);
+        assert_eq!(status.to_json()["phase"], "archive_maintenance");
+        assert!(status.to_json()["last_successful_sync_at"].is_string());
+        report["storage_maintenance"] = maintenance_report(Err(anyhow::anyhow!(
+            "Background job exceeded its time limit"
+        )));
+        let health = status
+            .after(synced(report, "2026-11-08T12:00:00Z"))
+            .to_json();
+        assert_eq!(health["state"], "synced");
+        assert_eq!(health["report"]["projects_synced"], 40);
+        assert_eq!(
+            health["report"]["storage_maintenance"]["error_category"],
+            "background_job_timeout"
+        );
     }
 
     #[test]

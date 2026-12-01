@@ -9,7 +9,6 @@ pub enum DeferReason {
     CpuBusy,
     MemoryPressure,
     LoadUnavailable,
-    TimeBudget,
 }
 
 #[cfg(any(windows, test))]

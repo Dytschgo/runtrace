@@ -1,7 +1,6 @@
 //! HTTP service, background jobs and readiness.
 use crate::{
     assets, budget_api, collector, host_load, hosts,
-    job_deadline::Deadline,
     memory::{Memory, RequestUse},
     peers, power_history, queries, quota_notify, quota_sampler, request_usage, update,
 };
@@ -118,41 +117,26 @@ where
                                 .unwrap_or_else(|poison| poison.into_inner());
                             round_status.lock().unwrap().running();
                             collector::at_priority(idle, || {
-                                let seconds = if idle && snapshot.caught_up() {
-                                    180
-                                } else {
-                                    3600
-                                };
-                                let deadline = Deadline::new(
-                                    writer,
-                                    "collect",
-                                    std::time::Duration::from_secs(seconds),
-                                )?;
-                                let report = collector::run_round(
+                                collector::run_round(
                                     &config,
                                     writer,
                                     &mut snapshot,
                                     idle,
-                                    |_| {
-                                        if deadline.expired() {
-                                            Some(host_load::DeferReason::TimeBudget)
-                                        } else {
-                                            // The admitted writer has already allocated its share.
-                                            host_load::busy(
-                                                &host_limits,
-                                                false,
-                                                Some(host_load::WORKING_HEADROOM_MB),
-                                            )
-                                        }
-                                    },
                                     || {
+                                        // The admitted writer has already allocated its share.
+                                        host_load::busy(
+                                            &host_limits,
+                                            false,
+                                            Some(host_load::WORKING_HEADROOM_MB),
+                                        )
+                                    },
+                                    |report| {
+                                        round_status.lock().unwrap().source_finished(report);
                                         if let Some(wake) = wake {
                                             let _ = wake.try_send(());
                                         }
                                     },
-                                );
-                                deadline.check()?;
-                                report
+                                )
                             })
                         })
                     };
