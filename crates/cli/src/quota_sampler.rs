@@ -6,12 +6,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use t3ui_core::{config::Config, storage::Store};
 
-use crate::memory::Memory;
+use crate::{job_deadline::Deadline, memory::Memory};
+
+const REFRESH_LIMIT: Duration = Duration::from_secs(75);
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     Disabled,
+    Waiting,
     Running,
     Ready,
     Retrying,
@@ -25,7 +28,23 @@ pub struct Status {
     pub last_successful_refresh_at: Option<String>,
     pub duration_ms: Option<u128>,
     pub error_category: Option<&'static str>,
+    pub error: Option<String>,
+    pub phase: Option<&'static str>,
+    pub started_at: Option<String>,
+    pub log_scan_budget_reached: bool,
+    #[serde(skip)]
+    started: Option<Instant>,
     pub poll_seconds: u64,
+}
+
+impl Status {
+    pub fn to_json(&self) -> Value {
+        let mut report = serde_json::json!(self);
+        if let Some(started) = self.started {
+            report["elapsed_ms"] = serde_json::json!(started.elapsed().as_millis());
+        }
+        report
+    }
 }
 
 /// One serial sampling loop on connections independent of the import writer.
@@ -36,19 +55,24 @@ pub fn spawn<F>(
     refresh: F,
 ) -> (Arc<Mutex<Status>>, Option<tokio::task::JoinHandle<()>>)
 where
-    F: Fn(&Config, &Store) -> Result<Value> + Send + Sync + 'static,
+    F: Fn(&Config, &Store, &dyn Fn(&'static str)) -> Result<Value> + Send + Sync + 'static,
 {
     let poll_seconds = config.source.poll_seconds.clamp(1, 60);
     let enabled = config.source.collect_on_serve;
     let status = Arc::new(Mutex::new(Status {
         state: if enabled {
-            State::Running
+            State::Waiting
         } else {
             State::Disabled
         },
         last_successful_refresh_at: None,
         duration_ms: None,
         error_category: None,
+        error: None,
+        phase: None,
+        started_at: None,
+        log_scan_budget_reached: false,
+        started: None,
         poll_seconds,
     }));
     if !enabled {
@@ -58,29 +82,61 @@ where
     let refresh = Arc::new(refresh);
     let task = tokio::spawn(async move {
         loop {
-            shared_status.lock().unwrap().state = State::Running;
-            let began = Instant::now();
+            {
+                let mut status = shared_status.lock().unwrap();
+                status.state = State::Waiting;
+                status.phase = None;
+                status.started_at = None;
+            }
             let refresh_config = config.clone();
             let refresh = refresh.clone();
             let memory = memory.clone();
+            let status = shared_status.clone();
             let result = tokio::task::spawn_blocking(move || {
-                memory.background(|store, _, _| refresh(&refresh_config, store))
+                memory.sample(|store, _, _| {
+                    {
+                        let mut current = status.lock().unwrap();
+                        current.state = State::Running;
+                        current.started = Some(Instant::now());
+                        current.started_at = Some(t3ui_core::storage::now());
+                        current.phase = Some("starting");
+                    }
+                    let deadline = Deadline::new(store, "quota_refresh", REFRESH_LIMIT)?;
+                    let report = refresh(&refresh_config, store, &|phase| {
+                        status.lock().unwrap().phase = Some(phase);
+                    });
+                    deadline.check()?;
+                    report
+                })
             })
             .await
             .unwrap_or_else(|error| Err(error.into()));
             {
                 let mut current = shared_status.lock().unwrap();
-                current.duration_ms = Some(began.elapsed().as_millis());
+                current.duration_ms = current.started.take().map(|at| at.elapsed().as_millis());
                 match result {
-                    Ok(_) => {
+                    Ok(report) => {
                         current.state = State::Ready;
                         current.last_successful_refresh_at = Some(t3ui_core::storage::now());
                         current.error_category = None;
+                        current.error = None;
+                        current.log_scan_budget_reached = report["log_scan_budget_reached"] == true;
                     }
                     Err(error) => {
                         current.state = State::Retrying;
-                        current.error_category = Some("quota_refresh_failed");
-                        tracing::warn!(operation = "quota_refresh", error = %error);
+                        current.error_category = Some(
+                            if current
+                                .duration_ms
+                                .is_some_and(|ms| ms >= REFRESH_LIMIT.as_millis())
+                            {
+                                "quota_refresh_timeout"
+                            } else {
+                                "quota_refresh_failed"
+                            },
+                        );
+                        let error = crate::job_deadline::error_detail(&error);
+                        tracing::warn!(operation = "quota_refresh", phase = current.phase, duration_ms = current.duration_ms.map(|ms| ms as u64), %error);
+                        current.error = Some(error);
                     }
                 }
             }
@@ -161,7 +217,7 @@ mod tests {
             [&baseline, &reset],
         ).unwrap();
         let memory = Memory::new(&config, store.try_clone().unwrap());
-        let (status, task) = spawn(config, memory, move |_, sample| {
+        let (status, task) = spawn(config, memory, move |_, sample, _| {
             let now = clock();
             std::fs::write(cache.join("neutral.json"), json!({"driver":"synthetic","instanceId":"neutral","enabled":true,"usageLimits":{"checkedAt":now.to_rfc3339(),"windows":[{"id":"five_hour","usedPercent":amount.load(Ordering::SeqCst),"resetsAt":reset,"windowDurationMins":300}]}}).to_string())?;
             quota_sources::collect_from(sample, &home, Some(&cache))?;
@@ -220,7 +276,7 @@ mod tests {
         let attempts = Arc::new(AtomicUsize::new(0));
         let calls = attempts.clone();
         let memory = Memory::new(&config, store.try_clone().unwrap());
-        let (status, task) = spawn(config, memory, move |_, sample| {
+        let (status, task) = spawn(config, memory, move |_, sample, _| {
             let attempt = calls.fetch_add(1, Ordering::SeqCst);
             sample.conn.execute_batch("BEGIN")?;
             sample.set("quota:test-uncommitted", "pending")?;
@@ -262,7 +318,7 @@ mod tests {
                 config,
                 writer,
                 std::path::PathBuf::from("unused-test-config.toml"),
-                |config, sample| {
+                |config, sample, _| {
                     sample.set(
                         quota_sources::LIVE,
                         &json!({"read_at":t3ui_core::storage::now(),"harnesses":[]}).to_string(),

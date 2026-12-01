@@ -74,8 +74,7 @@ pub(crate) fn rebuild_record_counters(s: &Store) -> Result<()> {
          CREATE TABLE analytics_storage AS {} ORDER BY bucket,instance_id,project_id,kind;
          DROP TABLE IF EXISTS analytics_thread_hours;
          DROP TABLE IF EXISTS analytics_thread_costs;
-         CREATE TABLE analytics_thread_costs AS {} ORDER BY thread_id,instance_id;
-         CREATE INDEX analytics_thread_cost_id ON analytics_thread_costs(thread_id)",
+         CREATE TABLE analytics_thread_costs AS {} ORDER BY thread_id,instance_id",
         summarize_threads("true", "true"),
         summarize_storage("analytics_records", "true"),
         summarize_thread_costs(PRICED_RECORDS, "true", false),
@@ -88,8 +87,7 @@ pub(crate) fn rebuild_status(conn: &duckdb::Connection) -> Result<()> {
     let source = status_source("true");
     conn.execute_batch(&format!(
         "CREATE OR REPLACE TABLE analytics_status_hours AS {} ORDER BY kind,bucket,project_id;
-         CREATE OR REPLACE TABLE analytics_status_thread_costs AS {} ORDER BY thread_id,instance_id;
-         CREATE INDEX analytics_status_thread_cost_id ON analytics_status_thread_costs(thread_id)",
+         CREATE OR REPLACE TABLE analytics_status_thread_costs AS {} ORDER BY thread_id,instance_id",
         summarize(&source, "true", None, true),
         summarize_thread_costs(&source, "true", true),
     ))?;

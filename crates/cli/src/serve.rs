@@ -1,6 +1,7 @@
 //! HTTP service, background jobs and readiness.
 use crate::{
     assets, budget_api, collector, host_load, hosts,
+    job_deadline::Deadline,
     memory::{Memory, RequestUse},
     peers, power_history, queries, quota_notify, quota_sampler, request_usage, update,
 };
@@ -15,7 +16,7 @@ use t3ui_core::{
 
 type Shared = Arc<queries::Queries>;
 pub(crate) async fn serve(c: Config, s: Store, config_path: std::path::PathBuf) -> Result<()> {
-    serve_with_quota_refresh(c, s, config_path, refresh_quota).await
+    serve_with_quota_refresh(c, s, config_path, refresh_quota_with_phase).await
 }
 
 pub(crate) async fn serve_with_quota_refresh<F>(
@@ -25,7 +26,7 @@ pub(crate) async fn serve_with_quota_refresh<F>(
     refresh: F,
 ) -> Result<()>
 where
-    F: Fn(&Config, &Store) -> Result<Value> + Send + Sync + 'static,
+    F: Fn(&Config, &Store, &dyn Fn(&'static str)) -> Result<Value> + Send + Sync + 'static,
 {
     use axum::{Router, routing::get};
     let addr = format!("{}:{}", c.server.host, c.server.port);
@@ -48,8 +49,9 @@ where
     let budget_quota = t3ui_core::budget::QuotaCache::default();
     let quota_for_budget = budget_quota.clone();
     let (quota_status, _quota_task) =
-        quota_sampler::spawn(c.clone(), memory.clone(), move |config, store| {
-            let report = refresh(config, store)?;
+        quota_sampler::spawn(c.clone(), memory.clone(), move |config, store, phase| {
+            let report = refresh(config, store, phase)?;
+            phase("budget_cache");
             quota_for_budget.refresh(store)?;
             Ok(report)
         });
@@ -76,45 +78,78 @@ where
         tokio::spawn(async move {
             use collector::Event;
             let mut snapshot = t3ui_core::importer::CollectorSnapshot::default();
-            let mut delay = collect_config.source.poll_seconds;
             let poll = collect_config.source.poll_seconds;
+            let mut delay = poll.min(60);
             let mut activity = collect_memory.activity();
             let mut seen_wakes = activity.borrow().wakes;
             let mut catching_up = false;
+            let mut pressure_since = None::<std::time::Instant>;
             let backoff = |d: u64| (d * 2).min(3600);
             loop {
                 let mut config = collect_config.clone();
-                let mut host_limits = config.source.background.clone();
+                let configured_mb = config.storage.memory_limit_mb;
+                let mut host_limits = host_load::collection_limits(
+                    &config.source.background,
+                    configured_mb,
+                    pressure_since.is_some_and(|at| at.elapsed().as_secs() >= 120),
+                );
                 if catching_up {
                     // A request woke memory mode. Keep the CPU and RAM checks
                     // but allow this catch-up during keyboard or mouse use.
                     host_limits.idle_seconds = 0;
                 }
+                let ongoing_limits =
+                    host_load::collection_limits(&host_limits, configured_mb, true);
                 let started = std::time::Instant::now();
                 let writer_admission = writer_admission.clone();
                 let wake = request_usage_wake.clone();
                 let round_memory = collect_memory.clone();
+                let round_status = status.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let result = round_memory.background(|writer, limit, idle| {
-                        config.storage.memory_limit_mb = limit;
-                        let _permit = writer_admission
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner());
-                        collector::at_priority(idle, || {
-                            collector::run_round(
-                                &config,
-                                writer,
-                                &mut snapshot,
-                                idle,
-                                |sample_cpu| host_load::busy(&host_limits, sample_cpu),
-                                || {
-                                    if let Some(wake) = wake {
-                                        let _ = wake.try_send(());
-                                    }
-                                },
-                            )
+                    let admission = host_load::busy(&host_limits, true);
+                    let result = if let Some(reason) = admission {
+                        Ok(collector::Round::Deferred(reason))
+                    } else {
+                        round_memory.collect(|writer, limit, idle| {
+                            config.storage.memory_limit_mb = limit;
+                            let _permit = writer_admission
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            round_status.lock().unwrap().running();
+                            collector::at_priority(idle, || {
+                                let seconds = if idle && snapshot.caught_up() {
+                                    180
+                                } else {
+                                    3600
+                                };
+                                let deadline = Deadline::new(
+                                    writer,
+                                    "collect",
+                                    std::time::Duration::from_secs(seconds),
+                                )?;
+                                let report = collector::run_round(
+                                    &config,
+                                    writer,
+                                    &mut snapshot,
+                                    idle,
+                                    |_| {
+                                        if deadline.expired() {
+                                            Some(host_load::DeferReason::TimeBudget)
+                                        } else {
+                                            host_load::busy(&ongoing_limits, false)
+                                        }
+                                    },
+                                    || {
+                                        if let Some(wake) = wake {
+                                            let _ = wake.try_send(());
+                                        }
+                                    },
+                                );
+                                deadline.check()?;
+                                report
+                            })
                         })
-                    });
+                    };
                     (snapshot, result)
                 })
                 .await;
@@ -123,7 +158,12 @@ where
                         snapshot = returned;
                         match report {
                             Ok(collector::Round::Finished(report)) => {
-                                delay = poll;
+                                pressure_since = None;
+                                delay = if snapshot.caught_up() {
+                                    poll
+                                } else {
+                                    poll.min(60)
+                                };
                                 Event::Synced {
                                     report,
                                     duration_ms: started.elapsed().as_millis(),
@@ -131,7 +171,10 @@ where
                                 }
                             }
                             Ok(collector::Round::Deferred(reason)) => {
-                                delay = poll;
+                                if reason == host_load::DeferReason::MemoryPressure {
+                                    pressure_since.get_or_insert_with(std::time::Instant::now);
+                                }
+                                delay = poll.min(u64::from(idle_poll_seconds)).min(60);
                                 Event::Deferred {
                                     reason,
                                     retry_seconds: delay,
@@ -165,17 +208,21 @@ where
                         }
                     }
                 };
+                let idle_wait = match &event {
+                    Event::Synced { report, .. }
+                        if report["paused"] != true && report["partial_sync"] != true =>
+                    {
+                        idle_poll_seconds
+                    }
+                    _ => delay.try_into().unwrap_or(u32::MAX),
+                };
                 {
                     let mut st = status.lock().unwrap();
                     *st = st.after(event);
                 }
-                catching_up = collector::wait_for_poll(
-                    &mut activity,
-                    &mut seen_wakes,
-                    delay,
-                    idle_poll_seconds,
-                )
-                .await;
+                catching_up =
+                    collector::wait_for_poll(&mut activity, &mut seen_wakes, delay, idle_wait)
+                        .await;
             }
         });
     }
@@ -283,7 +330,7 @@ where
                     collector_poll_seconds
                 };
                 async move {
-                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
+                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":quota_status.lock().unwrap().to_json(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
                     #[cfg(feature = "update-test-fixtures")]
                     let (http, body) = update::test_faults::readiness(body).await;
                     #[cfg(not(feature = "update-test-fixtures"))]
@@ -374,14 +421,20 @@ where
 }
 
 pub(crate) fn refresh_quota(c: &Config, s: &Store) -> Result<Value> {
+    refresh_quota_with_phase(c, s, &|_| {})
+}
+
+fn refresh_quota_with_phase(c: &Config, s: &Store, phase: &dyn Fn(&'static str)) -> Result<Value> {
+    phase("power_history");
     power_history::refresh(s)?;
     let caches = t3ui_core::quota_sources::t3_caches(&c.source.sqlite_path);
-    if c.quota.checks
-        && let Err(error) = t3ui_core::quota_checks::run_due(s, caches.as_deref())
-    {
-        tracing::warn!(target: "runtrace", operation="quota_checks",error=%error);
+    if c.quota.checks {
+        phase("provider_checks");
+        t3ui_core::quota_checks::run_due(s, caches.as_deref())?;
     }
+    phase("local_readings");
     let mut report = t3ui_core::quota_sources::collect(s, caches.as_deref())?;
+    phase("notifications");
     report["notifications"] = quota_notify::run(c, s)?;
     Ok(report)
 }

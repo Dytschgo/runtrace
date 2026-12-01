@@ -14,10 +14,6 @@ const RECORD_INDEXES: [(&str, &str); 3] = [
     ("analytics_source_id", "analytics_records(source_id)"),
 ];
 const COST_INDEX: (&str, &str) = ("analytics_cost_id", "analytics_costs(id)");
-const THREAD_COST_INDEX: (&str, &str) = (
-    "analytics_thread_cost_id",
-    "analytics_thread_costs(thread_id)",
-);
 
 fn index_sql((name, target): (&str, &str)) -> String {
     format!("CREATE INDEX IF NOT EXISTS {name} ON {target}")
@@ -184,10 +180,7 @@ pub(crate) fn initialize_import(s: &mut Store, c: &Config) -> Result<()> {
         trace_import_step("search_postings", started);
     }
     // Reopen between ART builds so each starts with the full memory budget.
-    for index in RECORD_INDEXES
-        .into_iter()
-        .chain([COST_INDEX, THREAD_COST_INDEX])
-    {
+    for index in RECORD_INDEXES.into_iter().chain([COST_INDEX]) {
         let started = std::time::Instant::now();
         s.reopen_import_writer(c)?;
         s.conn

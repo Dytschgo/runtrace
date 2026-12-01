@@ -124,6 +124,7 @@ pub(crate) fn at_priority<T>(_idle: bool, run: impl FnOnce() -> T) -> T {
 pub enum CollectorState {
     Disabled,
     Starting,
+    Running,
     Synced,
     /// The sync finished, but some projects could not be read.
     Partial,
@@ -144,11 +145,17 @@ pub struct CollectorStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_successful_sync_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip)]
+    started: Option<std::time::Instant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_category: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,12 +192,26 @@ impl CollectorStatus {
                 CollectorState::Disabled
             },
             last_successful_sync_at: None,
+            started_at: None,
+            started: None,
             duration_ms: None,
             report: None,
             error_category: None,
+            error: None,
             retry_seconds: None,
             defer_reason: None,
         }
+    }
+
+    pub fn running(&mut self) {
+        self.state = CollectorState::Running;
+        self.started_at = Some(t3ui_core::storage::now());
+        self.started = Some(std::time::Instant::now());
+        self.duration_ms = None;
+        self.defer_reason = None;
+        self.retry_seconds = None;
+        self.error_category = None;
+        self.error = None;
     }
 
     /// The state after an event. The last sync time survives incomplete rounds.
@@ -213,6 +234,14 @@ impl CollectorStatus {
                 } else {
                     CollectorState::Synced
                 };
+                if state == CollectorState::Partial {
+                    tracing::warn!(
+                        operation = "collect",
+                        completed_projects = report["projects_synced"].as_u64(),
+                        discovered_projects = report["projects_discovered"].as_u64(),
+                        "Collector finished with project errors"
+                    );
+                }
                 Self {
                     state,
                     // A paused round read nothing, so the last sync time stays what it was.
@@ -231,16 +260,19 @@ impl CollectorStatus {
                 retry_seconds,
             } => {
                 let category = importer::error_category(&error);
+                let detail = crate::job_deadline::error_detail(&error);
                 tracing::warn!(
                     operation = "collect",
                     error_category = category,
-                    error = %t3ui_core::privacy::redact(&format!("{error:#}")).0,
+                    error = %detail,
                     retry_seconds,
                     "Collector round failed"
                 );
                 Self {
                     state: CollectorState::Retrying,
                     error_category: Some(category),
+                    error: Some(detail),
+                    duration_ms: self.started.map(|at| at.elapsed().as_millis()),
                     retry_seconds: Some(retry_seconds),
                     ..carried
                 }
@@ -269,7 +301,11 @@ impl CollectorStatus {
     }
 
     pub fn to_json(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
+        let mut report = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(started) = self.started {
+            report["elapsed_ms"] = json!(started.elapsed().as_millis());
+        }
+        report
     }
 }
 
@@ -381,6 +417,19 @@ mod tests {
         assert_eq!(resumed.state, CollectorState::Synced);
         assert_eq!(resumed.last_successful_sync_at.as_deref(), Some(next));
         assert!(resumed.defer_reason.is_none());
+    }
+
+    #[test]
+    fn admitted_collection_replaces_the_previous_pressure_state() {
+        let mut status = CollectorStatus::initial(true).after(Event::Deferred {
+            reason: DeferReason::MemoryPressure,
+            retry_seconds: 60,
+        });
+        status.running();
+        let health = status.to_json();
+        assert_eq!(health["state"], "running");
+        assert!(health["elapsed_ms"].is_number());
+        assert!(health["defer_reason"].is_null());
     }
 
     #[test]

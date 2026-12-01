@@ -19,6 +19,7 @@ export function collectionNotice(collector: CollectorHealth | undefined, pollSec
       return { ...base, title: 'Background sync is waiting.', detail };
     }
     case 'starting': return { ...base, title: 'Collection is starting.', detail: 'The first complete sync has not finished.' };
+    case 'running': return { ...base, title: 'Collection is running.', detail: 'Stored history is available during the sync.' };
     case 'partial': return { ...base, title: 'Collection is partial.', detail: 'Some source projects could not be read.' };
     case 'retrying': return { ...base, title: 'Collection is retrying.', detail: 'The last attempt failed; stored history remains available.' };
     case 'failed': return { ...base, title: 'Collection has stopped.', detail: 'The collector cannot continue until the service restarts.' };

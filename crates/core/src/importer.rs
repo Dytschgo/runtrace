@@ -32,6 +32,8 @@ pub struct Options {
     pub parallel_checkpoint: bool,
     /// A scheduled idle sync uses smaller transactions and yields between batches.
     pub idle_pacing: bool,
+    /// A collector's first pass can batch more incremental writes.
+    pub collector_catch_up: bool,
 }
 pub fn lineage(id: &str, threads: &HashMap<String, Value>) -> (String, usize, bool) {
     let mut cur = id.to_string();
@@ -106,9 +108,11 @@ struct ImportBatch {
 }
 
 impl ImportBatch {
-    fn full(&self, initial: bool, idle: bool) -> bool {
-        let (rows, bytes) = if idle {
+    fn full(&self, initial: bool, options: &Options) -> bool {
+        let (rows, bytes) = if options.idle_pacing {
             (256, 1024 * 1024)
+        } else if options.collector_catch_up {
+            (2048, 8 * 1024 * 1024)
         } else {
             (if initial { 4096 } else { 1000 }, 4 * 1024 * 1024)
         };
@@ -1194,9 +1198,16 @@ pub fn collect_while(c: &Config, s: &Store, ready: impl FnMut() -> bool) -> Resu
 /// A live collector can skip a full projection pass when the SQLite snapshot
 /// and capture policy match its last successful pass in this process.
 #[derive(Default)]
-pub struct CollectorSnapshot(Option<(String, Value)>);
+pub struct CollectorSnapshot {
+    previous: Option<(String, Value)>,
+    caught_up: bool,
+}
 
 impl CollectorSnapshot {
+    pub fn caught_up(&self) -> bool {
+        self.caught_up
+    }
+
     pub fn collect_while(
         &mut self,
         c: &Config,
@@ -1212,7 +1223,7 @@ impl CollectorSnapshot {
         }
         let started = Instant::now();
         let signature = source_snapshot_signature(c, s, false).ok().flatten();
-        if let (Some(signature), Some((previous, report))) = (&signature, &self.0)
+        if let (Some(signature), Some((previous, report))) = (&signature, &self.previous)
             && signature == previous
         {
             let mut report = report.clone();
@@ -1237,11 +1248,13 @@ impl CollectorSnapshot {
             )?;
             return Ok(report);
         }
-        self.0 = None;
+        self.previous = None;
         // The first admission already succeeded before reading the signature.
         let mut admitted = true;
+        let idle = idle && self.caught_up;
         let options = Options {
             idle_pacing: idle,
+            collector_catch_up: !self.caught_up && c.storage.memory_limit_mb >= 1024,
             ..Options::default()
         };
         let report = import_with_admission(c, s, &options, true, || {
@@ -1253,6 +1266,7 @@ impl CollectorSnapshot {
             }
             ready()
         })?;
+        self.caught_up |= completed(&report);
         if completed(&report)
             && let Some(signature) = signature
             && source_snapshot_signature(c, s, false)
@@ -1261,7 +1275,7 @@ impl CollectorSnapshot {
                 .as_ref()
                 == Some(&signature)
         {
-            self.0 = Some((signature, report.clone()));
+            self.previous = Some((signature, report.clone()));
         }
         Ok(report)
     }
@@ -1477,7 +1491,9 @@ fn import_with_admission(
 
 pub fn error_category(error: &anyhow::Error) -> &'static str {
     let message = format!("{error:#}").to_lowercase();
-    if error.downcast_ref::<serde_json::Error>().is_some() {
+    if message.contains("background job exceeded its time limit") {
+        "background_job_timeout"
+    } else if error.downcast_ref::<serde_json::Error>().is_some() {
         "source_json_invalid"
     } else if message.contains("out of memory") || message.contains("memory limit") {
         "database_memory_limit"

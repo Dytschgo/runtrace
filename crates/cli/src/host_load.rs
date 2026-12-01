@@ -9,6 +9,41 @@ pub enum DeferReason {
     CpuBusy,
     MemoryPressure,
     LoadUnavailable,
+    TimeBudget,
+}
+
+/// After a sustained deferral, the default physical-memory target can shrink
+/// to the writer's budget plus headroom. An explicit operator floor remains
+/// in force. Inside a pass, this also keeps the writer from tripping the soft
+/// target with allocations already admitted at the start of the pass.
+pub fn collection_limits(
+    config: &BackgroundSync,
+    memory_mb: u32,
+    use_headroom: bool,
+) -> BackgroundSync {
+    let mut limits = config.clone();
+    if use_headroom && limits.min_available_memory_mb.is_none() {
+        limits.min_available_memory_mb = Some(memory_mb.saturating_add(512).max(2048));
+    }
+    limits
+}
+
+#[test]
+fn recovery_lowers_the_default_memory_target_but_keeps_an_explicit_floor() {
+    let mut config = BackgroundSync::default();
+    assert_eq!(
+        collection_limits(&config, 2048, false).min_available_memory_mb,
+        None
+    );
+    assert_eq!(
+        collection_limits(&config, 2048, true).min_available_memory_mb,
+        Some(2560)
+    );
+    config.min_available_memory_mb = Some(12288);
+    assert_eq!(
+        collection_limits(&config, 2048, true).min_available_memory_mb,
+        Some(12288)
+    );
 }
 
 #[cfg(windows)]

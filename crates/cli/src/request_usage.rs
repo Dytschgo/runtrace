@@ -14,7 +14,7 @@ use t3ui_core::{
     session_logs::{self, RequestUsageProgress, RequestUsageState},
 };
 
-use crate::memory::Memory;
+use crate::{job_deadline::Deadline, memory::Memory};
 
 pub(crate) type Progress = Arc<Mutex<RequestUsageProgress>>;
 
@@ -65,12 +65,25 @@ impl Job {
                 session_logs::lower_request_usage_thread_priority();
                 while requested.recv().is_ok() && running() {
                     let result = memory.background(|store, _, idle| {
-                        session_logs::scan_request_usage(
+                        let deadline = idle
+                            .then(|| {
+                                Deadline::new(
+                                    store,
+                                    "request_usage",
+                                    std::time::Duration::from_secs(20),
+                                )
+                            })
+                            .transpose()?;
+                        let result = session_logs::scan_request_usage(
                             &config,
                             store,
                             &writer,
                             idle,
-                            || running() && (idle || !memory.yield_for_idle()),
+                            || {
+                                running()
+                                    && !deadline.as_ref().is_some_and(Deadline::expired)
+                                    && (idle || !memory.yield_for_idle())
+                            },
                             |update| {
                                 let mut latest = progress.lock().unwrap();
                                 if update.state == RequestUsageState::Paused
@@ -82,14 +95,21 @@ impl Job {
                                     *latest = update.clone();
                                 }
                             },
-                        )
+                        );
+                        if let Some(deadline) = deadline {
+                            deadline.check()?;
+                        }
+                        result
                     });
                     if let Err(error) = result {
                         let mut latest = progress.lock().unwrap();
                         latest.state = RequestUsageState::Retrying;
                         latest.eta_seconds = None;
+                        let category = importer::error_category(&error);
+                        latest.error_category = Some(category);
                         tracing::warn!(target: "runtrace", operation = "request_usage",
-                            error_category = importer::error_category(&error));
+                            error_category = category,
+                            error = %crate::job_deadline::error_detail(&error));
                     }
                 }
             },

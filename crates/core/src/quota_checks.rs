@@ -19,6 +19,7 @@ pub const CHECKS: &str = "quota:checks";
 /// How often each harness is asked, like T3's own checks.
 const EVERY_MS: i64 = 5 * 60_000;
 const TIMEOUT: Duration = Duration::from_secs(60);
+const OUTPUT_BYTES: u64 = 1024 * 1024;
 
 /// A harness Runtrace can ask itself, and the program it asks.
 struct Check {
@@ -161,17 +162,24 @@ fn antigravity(bin: &Path) -> Result<Option<Value>> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut stdout = child.stdout.take().context("no output")?;
+    let stdout = child.stdout.take().context("no output")?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut s = String::new();
-        let _ = stdout.read_to_string(&mut s);
-        let _ = tx.send(s);
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(OUTPUT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = tx.send(result);
     });
     let out = rx.recv_timeout(TIMEOUT);
     stop(&mut child);
-    let out = out.map_err(|_| anyhow!("Antigravity did not answer within a minute"))?;
-    let j: Value = serde_json::from_str(out.trim()).context("Antigravity's answer was not JSON")?;
+    let out = out.map_err(|_| anyhow!("Antigravity did not answer within a minute"))??;
+    anyhow::ensure!(
+        out.len() as u64 <= OUTPUT_BYTES,
+        "Antigravity's answer exceeded the output limit"
+    );
+    let j: Value = serde_json::from_slice(&out).context("Antigravity's answer was not JSON")?;
     let windows = antigravity_usage(&j);
     Ok(Some(if windows.is_empty() {
         json!({"windows": [], "unavailable": {"reason": "probeFailed", "message": format!("Antigravity reported no limits ({})", j["status"].as_str().unwrap_or("no status"))}})
@@ -236,9 +244,12 @@ fn muse(bin: &Path) -> Result<Option<Value>> {
         .spawn()?;
     let mut stdin = child.stdin.take().context("no input")?;
     let stdout = child.stdout.take().context("no output")?;
-    let (tx, rx) = mpsc::channel::<Value>();
+    let (tx, rx) = mpsc::sync_channel::<Value>(2);
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        for line in BufReader::new(stdout.take(OUTPUT_BYTES))
+            .lines()
+            .map_while(Result::ok)
+        {
             if let Ok(v) = serde_json::from_str::<Value>(&line)
                 && v.get("id").is_some()
                 && tx.send(v).is_err()
@@ -374,6 +385,8 @@ pub fn run_due(s: &Store, t3_caches: Option<&Path>) -> Result<()> {
                 None => continue,
             },
             Err(e) => {
+                tracing::warn!(target: "runtrace", operation = "quota_provider_check", harness = c.harness,
+                    error = %crate::privacy::redact(&format!("{e:#}")).0);
                 json!({"windows": [], "unavailable": {"reason": "probeFailed", "message": e.to_string()}})
             }
         };

@@ -40,6 +40,8 @@ pub struct RequestUsageProgress {
     pub oldest_covered_at: Option<chrono::DateTime<chrono::Utc>>,
     pub turns_exactly_priced: u64,
     pub eta_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<&'static str>,
 }
 
 const ROOTS: [(&str, Provider); 8] = [

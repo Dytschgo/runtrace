@@ -123,19 +123,31 @@ fn insert_slice(insert: &mut duckdb::Statement<'_>, first: i64, last: i64) -> Re
     }
 }
 
+// Keep this projection in step with postings(), including the scope and sort
+// columns that exact searches read directly from the index.
+const CHANGED_DOCUMENTS: &str =
+    "SELECT bucket,instance_id,project_id,model,provider_family,kind,at_us,id,search_text
+     FROM analytics_records
+     WHERE search_text IS NOT NULL AND id IN (SELECT id FROM analytics_changes)";
+
 pub(crate) fn stage(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "CREATE OR REPLACE TEMP TABLE analytics_dirty_search AS SELECT DISTINCT bucket
-           FROM analytics_records WHERE search_text IS NOT NULL AND id IN (SELECT id FROM analytics_changes)",
-    )?;
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE analytics_search_before AS {CHANGED_DOCUMENTS}",
+    ))?;
     Ok(())
 }
 
 pub(crate) fn refresh(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "INSERT INTO analytics_dirty_search SELECT DISTINCT bucket
-         FROM analytics_records WHERE search_text IS NOT NULL AND id IN (SELECT id FROM analytics_changes)",
-    )?;
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE analytics_dirty_search AS
+         WITH updated AS ({CHANGED_DOCUMENTS})
+         SELECT DISTINCT bucket FROM (
+             (SELECT * FROM analytics_search_before EXCEPT SELECT * FROM updated)
+             UNION ALL
+             (SELECT * FROM updated EXCEPT SELECT * FROM analytics_search_before)
+         );
+         DROP TABLE analytics_search_before",
+    ))?;
     let mut stmt = conn.prepare("SELECT DISTINCT bucket FROM analytics_dirty_search")?;
     let buckets = stmt
         .query_map([], |row| row.get::<_, Option<i64>>(0))?

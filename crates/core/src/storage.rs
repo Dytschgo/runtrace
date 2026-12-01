@@ -153,6 +153,10 @@ impl Store {
             "../../../migrations/014_retire_record_indexes.sql"
         ))
         .context("Retire legacy secondary record indexes")?;
+        conn.execute_batch(include_str!(
+            "../../../migrations/015_retire_thread_cost_indexes.sql"
+        ))
+        .context("Retire thread cost indexes before checkpoint")?;
         crate::time_sql::register(&conn)?;
         crate::search_index::register(&conn)?;
         conn.execute_batch(include_str!("../../../migrations/001_initial.sql"))?;

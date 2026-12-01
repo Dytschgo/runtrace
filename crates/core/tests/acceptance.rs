@@ -472,6 +472,44 @@ fn legacy_secondary_indexes_are_retired_with_wal_rows_and_constraints_intact() {
 }
 
 #[test]
+fn thread_cost_index_retirement_preserves_rollups_with_pending_wal() {
+    let (_tmp, config) = fixture();
+    let store = Store::open(&config).unwrap();
+    store.enable_analytics().unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO analytics_thread_costs(thread_id,n,units_total)
+         VALUES ('same-thread',1,11),('same-thread',1,22);
+         CREATE INDEX analytics_thread_cost_id ON analytics_thread_costs(thread_id);
+         CREATE INDEX analytics_status_thread_cost_id ON analytics_status_thread_costs(thread_id);
+         CHECKPOINT;
+         PRAGMA disable_checkpoint_on_shutdown;
+         UPDATE analytics_thread_costs SET units_total=23 WHERE units_total=22",
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&config).unwrap();
+    store.conn.execute_batch("CHECKPOINT").unwrap();
+    assert_eq!(
+        row_count(
+            &store,
+            "SELECT count(*) FROM duckdb_indexes()
+        WHERE index_name IN ('analytics_thread_cost_id','analytics_status_thread_cost_id')"
+        ),
+        0
+    );
+    assert_eq!(
+        row_count(
+            &store,
+            "SELECT sum(units_total)::BIGINT FROM analytics_thread_costs
+        WHERE thread_id='same-thread'"
+        ),
+        34
+    );
+}
+
+#[test]
 fn large_tool_outputs_commit_without_exhausting_the_import_budget() {
     let (_tmp, mut c) = fixture();
     c.storage.memory_limit_mb = 128;
@@ -4076,9 +4114,9 @@ fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
             &cli,
             "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN (
         'analytics_record_id','analytics_thread_id','analytics_source_id',
-        'analytics_cost_id','analytics_thread_cost_id')"
+        'analytics_cost_id')"
         ),
-        5
+        4
     );
     write_message("snapshot-cli-catch-up");
     let follow_up = importer::import_frozen(&c, &mut cli, &options).unwrap();

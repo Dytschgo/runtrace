@@ -9,7 +9,7 @@ use t3ui_core::{config::Config, storage::Store};
 use tokio::sync::watch;
 
 const ACTIVE_THREADS: u32 = 4;
-const BACKGROUND_MB: u32 = 112;
+const BACKGROUND_MB: u32 = 256;
 const PARKED_MB: u32 = 32;
 
 pub(crate) struct Memory {
@@ -35,6 +35,7 @@ struct State {
     idle_limit_error: Option<String>,
     requests: usize,
     jobs: usize,
+    collecting: bool,
     quiet_since: Instant,
     last_use: Option<SystemTime>,
 }
@@ -62,16 +63,29 @@ impl Drop for RequestLease {
     }
 }
 
-struct Background<'a>(&'a Memory);
+struct Background<'a> {
+    memory: &'a Memory,
+    collector: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Job {
+    Collector,
+    Quota,
+    Other,
+}
 
 impl Drop for Background<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap();
+        let mut state = self.memory.state.lock().unwrap();
         state.jobs -= 1;
-        if state.idle && state.jobs == 0 {
-            state.park(&self.0.config, false);
+        if self.collector {
+            state.collecting = false;
         }
-        self.0.job_done.notify_one();
+        if state.idle && state.jobs == 0 {
+            state.park(&self.memory.config, false);
+        }
+        self.memory.job_done.notify_all();
     }
 }
 
@@ -86,6 +100,7 @@ impl Memory {
                 idle_limit_error: None,
                 requests: 0,
                 jobs: 0,
+                collecting: false,
                 quiet_since: Instant::now(),
                 last_use: None,
             }),
@@ -154,26 +169,55 @@ impl Memory {
         &self,
         job: impl FnOnce(&Store, u32, bool) -> Result<T>,
     ) -> Result<T> {
+        self.background_job(Job::Other, job)
+    }
+
+    pub(crate) fn sample<T>(&self, job: impl FnOnce(&Store, u32, bool) -> Result<T>) -> Result<T> {
+        self.background_job(Job::Quota, job)
+    }
+
+    /// Collection needs the configured budget even when the dashboard is quiet.
+    /// One sampler can share the writer's instance while collection is in flight.
+    pub(crate) fn collect<T>(&self, job: impl FnOnce(&Store, u32, bool) -> Result<T>) -> Result<T> {
+        self.background_job(Job::Collector, job)
+    }
+
+    fn background_job<T>(
+        &self,
+        kind: Job,
+        job: impl FnOnce(&Store, u32, bool) -> Result<T>,
+    ) -> Result<T> {
+        let collector = matches!(kind, Job::Collector);
         let mut state = self.state.lock().unwrap();
-        while state.idle && state.jobs != 0 {
+        while state.idle && state.jobs > usize::from(matches!(kind, Job::Quota) && state.collecting)
+        {
             state = self.job_done.wait(state).unwrap();
         }
-        if state.idle {
+        if state.idle && state.jobs == 0 {
+            let (mb, threads) = if collector {
+                (self.active_mb, ACTIVE_THREADS)
+            } else {
+                (self.active_mb.min(BACKGROUND_MB), 1)
+            };
             if state.disconnected {
-                // Use the configured working budget for one idle job, then
-                // disconnect again so native allocations can be reclaimed.
-                state.wake(&self.config, 1)?;
-            } else if let Err(error) = state.limit(self.active_mb.min(BACKGROUND_MB)) {
-                tracing::warn!(operation = "idle_background_limit", limit_mb = state.limit_mb, %error);
+                state.reconnect(&self.config, mb, threads)?;
+            } else {
+                state.limit(mb)?;
+                state.threads(threads)?;
             }
         }
-        let connection = state.control.try_clone();
+        let connection = state.control.try_clone()?;
         let limit = state.limit_mb;
         let idle = state.idle;
         state.jobs += 1;
+        state.collecting |= collector;
         drop(state);
-        let _job = Background(self);
-        let store = connection?;
+        let _job = Background {
+            memory: self,
+            collector,
+        };
+        // Close the worker connection before the lease parks the last instance.
+        let store = connection;
         job(&store, limit, idle)
     }
 
@@ -240,13 +284,17 @@ impl Memory {
 }
 
 impl State {
+    fn reconnect(&mut self, config: &Config, mb: u32, threads: u32) -> Result<()> {
+        self.control.reconnect_idle(config, mb, threads)?;
+        self.disconnected = false;
+        self.limit_mb = mb;
+        Ok(())
+    }
+
     fn wake(&mut self, config: &Config, threads: u32) -> Result<()> {
         let mb = config.storage.memory_limit_mb;
         if self.disconnected {
-            self.control.reconnect_idle(config, mb, threads)?;
-            self.disconnected = false;
-            self.limit_mb = mb;
-            return Ok(());
+            return self.reconnect(config, mb, threads);
         }
         self.limit(mb)?;
         self.threads(threads)
@@ -271,6 +319,7 @@ impl State {
 
     fn park(&mut self, config: &Config, entering_idle: bool) {
         self.control.analytics_revision().release_history();
+        let working_mb = self.limit_mb;
         let file_backed = config.storage.duckdb_path != ":memory:";
         if entering_idle || !file_backed {
             let target = config.storage.memory_limit_mb.min(PARKED_MB);
@@ -284,11 +333,13 @@ impl State {
         // with the normal budget so these allocations can be reclaimed too.
         if file_backed {
             let result = self
-                .limit(config.storage.memory_limit_mb)
+                .limit(working_mb)
                 .and_then(|_| self.control.disconnect_idle());
             match result {
                 Ok(()) => self.disconnected = true,
-                Err(error) => tracing::warn!(operation = "idle_disconnect", %error),
+                Err(error) => {
+                    tracing::warn!(operation = "idle_disconnect", error = %crate::job_deadline::error_detail(&error))
+                }
             }
         }
         release_heap();
@@ -485,5 +536,37 @@ mod tests {
         memory.release_if_quiet(|| panic!("Idle release was disabled"));
         assert_eq!(memory.report().duckdb_memory_limit_mb, Some(256));
         assert_eq!(memory.report().last_use_at, None);
+    }
+
+    #[test]
+    fn idle_quota_sampling_can_finish_while_collection_owns_the_writer() {
+        let (_temp, memory) = setup(1);
+        elapse(&memory);
+        memory.release_if_quiet(|| {});
+        std::thread::scope(|scope| {
+            let (started, wait) = std::sync::mpsc::channel();
+            let (sampled, finish) = std::sync::mpsc::channel();
+            scope.spawn(|| {
+                memory
+                    .collect(move |_, limit, idle| {
+                        assert!(idle);
+                        assert_eq!(limit, 256);
+                        started.send(()).unwrap();
+                        finish.recv_timeout(Duration::from_secs(5)).unwrap();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            memory
+                .sample(|store, _, idle| {
+                    assert!(idle);
+                    store.conn.execute_batch("SELECT 1")?;
+                    sampled.send(()).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(memory.report().duckdb_memory_limit_mb, None);
     }
 }
