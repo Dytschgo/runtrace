@@ -491,17 +491,21 @@ fn thread_cost_index_retirement_preserves_rollups_with_pending_wal() {
     drop(store);
     let store = Store::open(&config).unwrap();
     store.conn.execute_batch("CHECKPOINT").unwrap();
+    let count = |sql| {
+        store
+            .conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
     assert_eq!(
-        row_count(
-            &store,
+        count(
             "SELECT count(*) FROM duckdb_indexes()
         WHERE index_name IN ('analytics_thread_cost_id','analytics_status_thread_cost_id')"
         ),
         0
     );
     assert_eq!(
-        row_count(
-            &store,
+        count(
             "SELECT sum(units_total)::BIGINT FROM analytics_thread_costs
         WHERE thread_id='same-thread'"
         ),

@@ -88,25 +88,26 @@ where
             loop {
                 let mut config = collect_config.clone();
                 let configured_mb = config.storage.memory_limit_mb;
-                let mut host_limits = host_load::collection_limits(
-                    &config.source.background,
-                    configured_mb,
-                    pressure_since.is_some_and(|at| at.elapsed().as_secs() >= 120),
-                );
+                let mut host_limits = config.source.background.clone();
+                let recovery_cap = pressure_since
+                    .is_some_and(|at| at.elapsed().as_secs() >= 120)
+                    .then_some(
+                        configured_mb
+                            .saturating_add(host_load::WORKING_HEADROOM_MB)
+                            .max(2048),
+                    );
                 if catching_up {
                     // A request woke memory mode. Keep the CPU and RAM checks
                     // but allow this catch-up during keyboard or mouse use.
                     host_limits.idle_seconds = 0;
                 }
-                let ongoing_limits =
-                    host_load::collection_limits(&host_limits, configured_mb, true);
                 let started = std::time::Instant::now();
                 let writer_admission = writer_admission.clone();
                 let wake = request_usage_wake.clone();
                 let round_memory = collect_memory.clone();
                 let round_status = status.clone();
                 let result = tokio::task::spawn_blocking(move || {
-                    let admission = host_load::busy(&host_limits, true);
+                    let admission = host_load::busy(&host_limits, true, recovery_cap);
                     let result = if let Some(reason) = admission {
                         Ok(collector::Round::Deferred(reason))
                     } else {
@@ -136,7 +137,12 @@ where
                                         if deadline.expired() {
                                             Some(host_load::DeferReason::TimeBudget)
                                         } else {
-                                            host_load::busy(&ongoing_limits, false)
+                                            // The admitted writer has already allocated its share.
+                                            host_load::busy(
+                                                &host_limits,
+                                                false,
+                                                Some(host_load::WORKING_HEADROOM_MB),
+                                            )
                                         }
                                     },
                                     || {
