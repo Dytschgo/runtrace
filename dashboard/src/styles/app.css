@@ -1407,10 +1407,10 @@ th { text-transform: none; letter-spacing: 0; }
 /* A table column that only a wide panel has room for; it never shows on a card. */
 :is(.data-table, .card-table) :is(th, td).col-wide { display: none; }
 /* The last drawn column stays flush with the panel edge whether or not the wide columns after it are drawn. */
-.panel-body-flush table:has(.col-wide) :is(th, td):nth-last-child(1 of :not(.col-wide)) { padding-inline-end: 0; }
+.panel-body-flush table.has-wide :is(th, td):nth-last-child(1 of :not(.col-wide)) { padding-inline-end: 0; }
 @container (width >= 100rem) {
   :is(.data-table, .card-table) :is(th, td).col-wide { display: table-cell; }
-  .panel-body-flush table:has(.col-wide) :is(th, td):nth-last-child(1 of :not(.col-wide)):not(:last-child) { padding-inline-end: 0.75rem; }
+  .panel-body-flush table.has-wide :is(th, td):nth-last-child(1 of :not(.col-wide)):not(:last-child) { padding-inline-end: 0.75rem; }
 }
 
 @container page (width > 1560px) {

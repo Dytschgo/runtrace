@@ -91,7 +91,7 @@ export function DataTable<R>({ rows, columns, rowKey, caption, defaultSort, page
         </label>
       )}
       <div className="table-scroll" tabIndex={0} role="region" aria-label={caption}>
-        <table className={stickyFirst ? 'sticky-first' : undefined}>
+        <table className={[stickyFirst && 'sticky-first', shown.some((c) => c.wide) && 'has-wide'].filter(Boolean).join(' ') || undefined}>
           <caption className="sr-only">{caption}</caption>
           <thead>
             <tr>
