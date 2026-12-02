@@ -83,6 +83,7 @@ export default function Cost() {
         table={<table><thead><tr><th scope="col">Day</th>{COST_PARTS.map((p) => <th key={p.key} scope="col" className="num">{p.label}</th>)}<th scope="col" className="num">Total</th></tr></thead><tbody>{days.map((d) => <tr key={d.day}><td>{d.label}</td>{COST_PARTS.map((p) => <td key={p.key} className="num">{fmtUsd(Number(d[p.key] ?? 0))}</td>)}<td className="num">{fmtUsd(COST_PARTS.reduce((a, p) => a + Number(d[p.key] ?? 0), 0))}</td></tr>)}</tbody></table>}
       />
 
+      <div className="cost-body">
       <div className="cost-cols">
         <Panel title="By model" hint="Cost per model, with its share of priced turns. A model with no public rate stays listed, unpriced, so the shares add up to what was priced.">
           <Async query={models} skeleton={<SkeletonRows rows={6} label="Loading cost by model" />} isEmpty={() => !modelRows.length}>
@@ -126,6 +127,7 @@ export default function Cost() {
           )}
         </Async>
       </Panel>
+      </div>
 
       <DisclosurePanel title="Price catalog" sub={prices.data ? `Version ${prices.data.version ?? 'unknown'} · ${plural(prices.data.rates?.length ?? 0, 'rate')}${retrieved ? ` · retrieved ${retrieved}` : ''}` : 'Loading'}>
         <Async query={prices} skeleton={<SkeletonRows rows={3} label="Loading prices" />}>

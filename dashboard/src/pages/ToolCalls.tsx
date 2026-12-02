@@ -80,8 +80,8 @@ export default function ToolCalls() {
     },
     { key: 'p50', header: 'Time', align: 'end', sort: (s) => s.p50, render: (s) => (s.p50 === null ? <Unknown label="Unknown" /> : <span className="cell-pair"><span title="Median">{fmtDuration(s.p50)}</span>{s.p95 !== null && <small title="95th percentile">p95 {fmtDuration(s.p95)}</small>}</span>) },
     { key: 'p95', header: 'p95', csvOnly: true, sort: (s) => s.p95, render: () => null },
-    { key: 'max', header: 'Slowest', csvOnly: true, sort: (s) => s.max, render: () => null },
-    { key: 'chars', header: 'Stored characters', csvOnly: true, sort: (s) => s.chars, render: () => null },
+    { key: 'max', header: 'Slowest', wide: true, align: 'end', sort: (s) => s.max, render: (s) => (s.max === null ? <Unknown label="Unknown" /> : fmtDuration(s.max)) },
+    { key: 'chars', header: 'Stored characters', wide: true, align: 'end', sort: (s) => s.chars, render: (s) => fmtCompact(s.chars) },
   ];
 
   const callColumns: Column<ToolRow>[] = [

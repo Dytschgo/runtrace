@@ -15,6 +15,11 @@ import { useSettings } from '../lib/settings';
 import type { ModelRow } from '../lib/types';
 import { useUrl } from '../lib/url';
 
+/** One token field of a model, for the wide ledger: a field no turn sent reads as not reported. */
+function FieldTokens({ v }: { v: number | null | undefined }) {
+  return isKnown(v) ? <Tokens v={v} /> : <Unknown label="Not reported" why="No turn of this model reported this token field." />;
+}
+
 
 interface Row extends ModelRow { name: string; threads: number | null; agents: number | null; median: number | null; share: number }
 
@@ -145,12 +150,12 @@ export default function Models() {
     { key: 'threads', header: 'Configured threads', align: 'end', className: 'hide-narrow', sort: (r) => r.threads, render: (r) => <CountCell row={r} v={r.threads} /> },
     { key: 'agents', header: 'Sub-agents', align: 'end', className: 'hide-narrow', sort: (r) => r.agents, render: (r) => <CountCell row={r} v={r.agents} /> },
     // Every figure stays in the download.
-    { key: 'runs', header: 'Runs', csvOnly: true, render: () => null, sort: (r) => r.observed_runs },
-    { key: 'input', header: 'Input', csvOnly: true, render: () => null, sort: (r) => r.input_tokens ?? null },
-    { key: 'cached', header: 'Cached input', csvOnly: true, render: () => null, sort: (r) => r.cached_input_tokens ?? null },
-    { key: 'cache-write', header: 'Cache writes', csvOnly: true, render: () => null, sort: (r) => r.cache_write_tokens ?? null },
-    { key: 'output', header: 'Output', csvOnly: true, render: () => null, sort: (r) => r.output_tokens ?? null },
-    { key: 'reasoning', header: 'Reasoning', csvOnly: true, render: () => null, sort: (r) => r.reasoning_tokens ?? null },
+    { key: 'runs', header: 'Runs', wide: true, align: 'end', render: (r) => fmtInt(r.observed_runs), sort: (r) => r.observed_runs },
+    { key: 'input', header: 'Input', wide: true, align: 'end', render: (r) => <FieldTokens v={r.input_tokens} />, sort: (r) => r.input_tokens ?? null },
+    { key: 'cached', header: 'Cached input', wide: true, align: 'end', render: (r) => <FieldTokens v={r.cached_input_tokens} />, sort: (r) => r.cached_input_tokens ?? null },
+    { key: 'cache-write', header: 'Cache writes', wide: true, align: 'end', render: (r) => <FieldTokens v={r.cache_write_tokens} />, sort: (r) => r.cache_write_tokens ?? null },
+    { key: 'output', header: 'Output', wide: true, align: 'end', render: (r) => <FieldTokens v={r.output_tokens} />, sort: (r) => r.output_tokens ?? null },
+    { key: 'reasoning', header: 'Reasoning', wide: true, align: 'end', render: (r) => <FieldTokens v={r.reasoning_tokens} />, sort: (r) => r.reasoning_tokens ?? null },
     { key: 'p95', header: 'p95 turn', csvOnly: true, render: () => null, sort: (r) => r.p95_latency_ms ?? null },
     { key: 'subtime', header: 'Median sub-agent time', csvOnly: true, render: () => null, sort: (r) => r.median },
     { key: 'calls', header: 'Model calls', csvOnly: true, render: () => null, sort: (r) => r.calls ?? null },

@@ -225,12 +225,15 @@ export default function Harnesses() {
               </Panel>
             </div>
 
-            <Panel ref={detailRef} title="How they compare" hint="Per harness, over the turns in this view. Medians, so one huge turn does not set the number." flush>
+            <div className="wide-row">
+            <Panel ref={detailRef} className="wide-lead" title="How they compare" hint="Per harness, over the turns in this view. Medians, so one huge turn does not set the number." flush>
               <Async query={detail as typeof turns} skeleton={<SkeletonRows rows={3} label="Loading the comparison" />} compact>{() => <CompareTable stats={stats} />}</Async>
             </Panel>
 
             {episodes.length > 0 && <LimitPanel episodes={episodes} a={a} b={b} tz={timezone} />}
+            </div>
 
+            <div className="wide-row">
             <div className="split">
               <Panel className="grow-2" title="By project" sub={`Each project's ${unit}, split by harness`}>
                 <Legend items={keys.map((k) => ({ label: harnessName(k), color: harnessColor(k) }))} />
@@ -256,6 +259,7 @@ export default function Harnesses() {
               chart={daysPending ? <Skeleton height="260px" label="Loading turns per day" /> : <StackedDays legendFirstOnTop rows={stack.rows} series={series} compactValues={measure === 'tokens'} />}
               table={<StackTable rows={stack.rows} series={series} first={stack.unit === 'week' ? 'Week of' : 'Day'} />}
             />
+            </div>
           </>
         )}
       </Async>

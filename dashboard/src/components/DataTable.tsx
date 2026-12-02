@@ -16,6 +16,8 @@ export interface Column<R> {
   className?: string;
   /** Kept in the CSV download but not drawn, so the table can stay short while the export keeps every figure. */
   csvOnly?: boolean;
+  /** Drawn only when the table has a wide panel to itself (a large screen); otherwise it stays in the CSV only. */
+  wide?: boolean;
 }
 
 const LIMITS = [25, 50, 100];
@@ -73,7 +75,7 @@ export function DataTable<R>({ rows, columns, rowKey, caption, defaultSort, page
   };
 
   if (!rows.length && empty) return <>{empty}</>;
-  const sortable = shown.filter((c) => c.sort);
+  const sortable = shown.filter((c) => c.sort && !c.wide);
   return (
     <div className="data-table">
       {/* On a phone the headers give way to one sort menu above the cards. */}
@@ -96,7 +98,7 @@ export function DataTable<R>({ rows, columns, rowKey, caption, defaultSort, page
               {shown.map((c) => {
                 const active = sortKey === c.key;
                 return (
-                  <th key={c.key} scope="col" className={`${c.align === 'end' ? 'num' : ''} ${c.className ?? ''}`} aria-sort={active ? (dir === 'asc' ? 'ascending' : 'descending') : undefined}>
+                  <th key={c.key} scope="col" className={`${c.align === 'end' ? 'num' : ''} ${c.wide ? 'col-wide' : ''} ${c.className ?? ''}`} aria-sort={active ? (dir === 'asc' ? 'ascending' : 'descending') : undefined}>
                     {c.sort ? (
                       <button type="button" className="th-sort" onClick={() => toggle(c)}>
                         {c.header}
@@ -111,7 +113,7 @@ export function DataTable<R>({ rows, columns, rowKey, caption, defaultSort, page
           <tbody>
             {visible.map((r) => (
               <tr key={rowKey(r)}>
-                {shown.map((c) => <td key={c.key} data-label={c.header} className={`${c.align === 'end' ? 'num' : ''} ${c.className ?? ''}`}>{c.render(r)}</td>)}
+                {shown.map((c) => <td key={c.key} data-label={c.header} className={`${c.align === 'end' ? 'num' : ''} ${c.wide ? 'col-wide' : ''} ${c.className ?? ''}`}>{c.render(r)}</td>)}
               </tr>
             ))}
           </tbody>

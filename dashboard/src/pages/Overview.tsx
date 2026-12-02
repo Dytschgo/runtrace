@@ -581,7 +581,7 @@ function OverviewPage() {
           </EmptyState>
         </Panel>
       ) : (
-        <>
+        <div className="overview-body">
           <div className="split split-even" ref={panelsRef}>
             <Panel title="Tokens by type">
               <Async<unknown> query={fromTurns ? (seriesFailed ? allLoad : typeLoad) : fromQuery(models)} skeleton={<SkeletonRows rows={2} label="Loading token types" />} compact>{() => (typeSummary ? <TokenTypes s={typeSummary} partsOnly={partsOnly} /> : null)}</Async>
@@ -597,7 +597,7 @@ function OverviewPage() {
             <ToolsPanel aggregates={toolAggregates} sample={tools} picked={picks.size ? pickedTools : null} />
             <DelegationPanel threads={threads} agents={agents} forest={forest} window={settled} model={f.model} picking={picks.size > 0} activity={activity} />
           </div>
-        </>
+        </div>
       )}
 
       <section className="gaps" aria-label="Measures not captured">

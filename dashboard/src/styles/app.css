@@ -88,7 +88,7 @@
 
 /* At least a window tall, so the foot starts below the fold and does not move while a page fills in. */
 .main { flex: 1; display: flex; flex-direction: column; min-block-size: 100svh; }
-.page { flex: 1; display: flex; flex-direction: column; gap: var(--gap); padding: 1.75rem var(--gutter) 2.5rem; inline-size: 100%; max-inline-size: calc(var(--page) + var(--gutter) * 2); margin-inline: auto; }
+.page { flex: 1; display: flex; flex-direction: column; gap: var(--gap); padding: 1.75rem var(--gutter) 2.5rem; inline-size: 100%; max-inline-size: calc(var(--page) + var(--gutter) * 2); margin-inline: auto; container: page / inline-size; }
 .page-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: end; gap: 0.5rem 1.5rem; margin-block-end: -0.5rem; }
 .page-head-quiet { display: contents; }
 .page-head h1 { font-size: var(--text-xl); font-weight: 600; letter-spacing: -0.03em; line-height: 1.12; }
@@ -1390,3 +1390,55 @@ th { text-transform: none; letter-spacing: 0; }
 .int-manual > summary { cursor: pointer; color: var(--ink-2); font-size: var(--text-sm); min-block-size: 1.75rem; }
 .int-manual[open] > summary { margin-block-end: 0.4rem; }
 .int-manual > summary:focus-visible { outline: 2px solid var(--accent-ink); outline-offset: 2px; border-radius: 2px; }
+
+/* ---------- Wide screens ----------
+   Up to 1560px of page nothing here applies, so laptops and phones keep the layout above. Past it the page keeps
+   growing (--page), and each page gives the room to what can use it: charts get longer time axes, tables show the
+   columns that otherwise live only in the CSV, and panels that sit one under another move side by side. Prose keeps
+   its measure. Charts keep their fixed heights, so a wide window never makes them tall. */
+
+/* Blocks that sit side by side once both fit, and stack like the rest of the page below that. The lead takes the larger
+   share; the two wrap together at about 2,100px of page, so nothing pairs up on a laptop. */
+.wide-row { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--gap) clamp(1.75rem, 1rem + 3vw, 3.5rem); }
+.wide-row > * { flex: 1 1 64rem; min-inline-size: 0; }
+.wide-row > .wide-lead { flex-basis: 80rem; }
+.overview-body, .cost-body { display: flex; flex-direction: column; gap: var(--gap); }
+
+/* A table column that only a wide panel has room for; it never shows on a card. */
+:is(.data-table, .card-table) :is(th, td).col-wide { display: none; }
+/* The last drawn column stays flush with the panel edge whether or not the wide columns after it are drawn. */
+.panel-body-flush table:has(.col-wide) :is(th, td):nth-last-child(1 of :not(.col-wide)) { padding-inline-end: 0; }
+@container (width >= 100rem) {
+  :is(.data-table, .card-table) :is(th, td).col-wide { display: table-cell; }
+  .panel-body-flush table:has(.col-wide) :is(th, td):nth-last-child(1 of :not(.col-wide)):not(:last-child) { padding-inline-end: 0.75rem; }
+}
+
+@container page (width > 1560px) {
+  /* Prose and notes keep a readable line. */
+  p.fine:not(.balance-foot, .quota-missing), .quota-summary, .cost-why-text, .dq-verdict, .budget-result, .live-stale { max-inline-size: 80ch; }
+
+  /* The ranked list beside the trace widens a little, so long model names and figures breathe. */
+  .hero { grid-template-columns: minmax(16rem, clamp(21rem, 11cqi, 27rem)) minmax(0, 1fr); }
+
+  /* Live quota cards share the row instead of leaving empty tracks after the last one. */
+  .quota-cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); }
+}
+
+@container page (width >= 140rem) {
+  /* Overview: tokens by type and tools in the first column, the hour heatmap and delegation in the second, recent
+     threads down the third. Reading order is unchanged: row by row it follows the document. */
+  .overview-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap) clamp(1.75rem, 1rem + 3vw, 3.5rem); align-items: start; }
+  .overview-body > .split { display: contents; }
+  .overview-body > .panel { grid-column: 3; grid-row: 1 / span 2; }
+
+  /* Cost: the two ranked lists side by side, with the priciest threads and the pricing coverage in a third column. */
+  .cost-body { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--gap) clamp(1.75rem, 1rem + 3vw, 3.5rem); align-items: start; }
+  .cost-body > .cost-cols { display: contents; }
+  .cost-cols > .panel { grid-row: 1 / span 2; }
+  .cost-body > .panel { grid-column: 3; }
+
+  /* Quota: the history of what was left sits beside the past windows and the limits reached, stacked. */
+  .quota-wide > .quota-history { grid-template-columns: minmax(0, 1fr); }
+
+  .settings-cols { column-count: 3; }
+}

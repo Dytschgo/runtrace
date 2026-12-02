@@ -121,11 +121,13 @@ export default function AgentTrees() {
                 </div>
               )}
 
+              <div className="wide-row">
               <Panel title="Delegating threads" sub="Pick one to inspect" flush id="trees-list">
                 <DataTable rows={trees} columns={columns} rowKey={(t) => t.root.key} caption="Threads that delegated" prefix="tr" defaultSort={{ key: 'start', dir: 'desc' }} />
               </Panel>
 
               {selected && <TreeView key={selected.root.key} root={selected.root} tz={timezone} tokens={tokens} win={windowed ? f : undefined} />}
+              </div>
             </>
           )}
     </>

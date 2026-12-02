@@ -58,7 +58,9 @@ export default function Quota() {
         ))}
       </Async>
 
+      <div className="wide-row quota-wide">
       <Panel
+        className="wide-lead"
         title="Left over time"
         hint="Each line is how much of a limit was left. Hatched spans have no readings; expand their gap details for times and recorded sleep. Red marks are moments a limit refused work."
         action={
@@ -83,6 +85,7 @@ export default function Quota() {
             {(r) => (r.data?.length ? <HitList rows={r.data} tz={timezone} labels={labels} /> : <p className="fine">No limit ran out in what was recorded.</p>)}
           </Async>
         </Panel>
+      </div>
       </div>
     </>
   );

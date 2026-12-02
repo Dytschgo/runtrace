@@ -138,8 +138,8 @@ export default function Projects() {
     { key: 'agents', header: 'Sub-agents', align: 'end', sort: (r) => r.agents, render: (r) => num(r.agents, r.countsFailed) },
     { key: 'last', header: 'Last active', sort: (r) => lastSeen.get(r.id) ?? null, render: (r) => { const at = lastSeen.get(r.id); return at ? <time dateTime={at} title={fmtDateTime(at, timezone)}>{fmtRelative(at)}</time> : <span className="sr-only">No turns recorded</span>; } },
     { key: 'created', header: 'First seen', csvOnly: true, sort: (r) => r.created, render: () => null },
-    { key: 'runs', header: 'Runs', csvOnly: true, sort: (r) => r.runs, render: () => null },
-    { key: 'turns', header: 'Provider turns', csvOnly: true, sort: (r) => r.turns, render: () => null },
+    { key: 'runs', header: 'Runs', wide: true, align: 'end', sort: (r) => r.runs, render: (r) => num(r.runs, r.countsFailed) },
+    { key: 'turns', header: 'Provider turns', wide: true, align: 'end', sort: (r) => r.turns, render: (r) => num(r.turns, r.countsFailed) },
   ];
 
   const focusId = f.project ?? (list.length === 1 ? list[0].source_id : undefined);
