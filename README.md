@@ -1,6 +1,8 @@
 # Runtrace
 
-**See where your coding agents' work goes.** Runtrace reads your [T3 Code](https://github.com/pingdotgg/t3code) history on your own computer and turns it into a dashboard: tokens over time by model, provider and project, every turn and tool call, sub-agent trees, and how much quota each agent has left before it resets. Nothing leaves your computer.
+**See where your coding agents' work goes.** Runtrace tracks every coding agent CLI you run through [T3 Code](https://github.com/pingdotgg/t3code) (Claude Code, Codex, Cursor, Grok, Antigravity, Muse and local models through Ollama) and turns their history into one dashboard: tokens over time by model, provider and project, every turn and tool call, sub-agent trees, and how much quota each agent has left before it resets. Nothing leaves your computer.
+
+T3 Code is where Runtrace sees the turns. For Claude Code and Codex it also reads the agents' own session logs, so their costs are priced per request and their quota comes straight from the source.
 
 ![Runtrace overview: tokens per day by model over the last 30 days](docs/screenshots/overview.png)
 
@@ -8,7 +10,7 @@
 
 ## Install in one line
 
-You need T3 Code installed and used on the same computer. Runtrace finds its history by itself; there is nothing to configure.
+You need T3 Code installed and used on the same computer, with whichever agent CLIs you use set up in it. Runtrace finds their history by itself; there is nothing to configure.
 
 **Windows** (PowerShell):
 
@@ -100,7 +102,7 @@ To try new work before it is released, install the [nightly build](https://githu
 
 ## Privacy
 
-- Runtrace opens T3's database **read-only** and never changes it. It never reads T3's credentials.
+- Runtrace opens T3's database **read-only** and never changes it. It never reads T3's credentials. Claude Code's and Codex's session logs are also only read, never changed.
 - The dashboard listens on **127.0.0.1 only**, so other computers cannot reach it.
 - Conversation text is stored **with secrets removed** (`redacted_only`, the default). Set `default_policy = "metadata_only"` to keep no text at all, or `full_encrypted` to keep it encrypted with a key in your system's keychain. You can set a different policy per project with `runtrace project privacy <id> <policy>` while Runtrace is stopped.
 - The **only network request** Runtrace makes is the daily release check to GitHub. It sends nothing about you or your data, and you can turn it off as above.
