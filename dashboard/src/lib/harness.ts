@@ -47,8 +47,8 @@ export function harnessColor(key: string): string {
 export const harnessOf = (t: Pick<TurnRow, 'provider'>) => t.provider || NOT_RECORDED;
 
 /** A turn's weight for a measure. Session-log hours are not turns, but their tokens count. Null means it adds nothing. */
-export function harnessWeight(t: Pick<TurnRow, 'log' | 'total'>, measure: HarnessMeasure): number | null {
-  if (measure === 'turns') return t.log ? null : 1;
+export function harnessWeight(t: Pick<TurnRow, 'log' | 'total' | 'n'>, measure: HarnessMeasure): number | null {
+  if (measure === 'turns') return t.log ? null : t.n ?? 1;
   return t.total ?? null;
 }
 
@@ -61,7 +61,7 @@ export function harnessTotals(turns: TurnRow[], measure: HarnessMeasure): Harnes
     const key = harnessOf(t);
     const row = by.get(key) ?? { key, value: 0, turns: 0 };
     if (w !== null) row.value += w;
-    if (!t.log) row.turns += 1;
+    if (!t.log) row.turns += t.n ?? 1;
     by.set(key, row);
   }
   return [...by.values()].filter((r) => r.value > 0).sort((a, b) => b.value - a.value || a.key.localeCompare(b.key));

@@ -1,9 +1,10 @@
 use crate::{
+    cold::{Publication, archive_directory, recover_files},
     config::Config,
     privacy::hash,
     storage::{Store, now},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{Value, json};
 struct RollbackGuard<'a>(&'a duckdb::Connection);
 impl Drop for RollbackGuard<'_> {
@@ -129,19 +130,23 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
             json!({"verified":old["verified"].as_u64().unwrap_or(0)+manifests.len() as u64,"snapshot_bundles":manifests.len(),"cold":cold}),
         );
     }
+    let _writer = s.archive_files.write()?;
     crate::cold::verify(s)?;
-    std::fs::create_dir_all(&c.storage.archive_path)?;
-    let final_dir = std::path::Path::new(&c.storage.archive_path)
-        .join(format!("snapshot-{}", uuid::Uuid::now_v7()));
-    let temporary = final_dir.with_extension("tmp");
-    std::fs::create_dir(&temporary)?;
-    s.conn.execute_batch("BEGIN")?;
-    let _rollback = RollbackGuard(&s.conn);
-    let _temporary_views = TemporarySnapshotViews {
-        conn: &s.conn,
-        views: crate::cold::install_views(s)?,
-    };
+    let directory = archive_directory(c, true)?.context("Archive directory missing")?;
+    recover_files(c, s, &directory)?;
+    let publication = Publication::begin(
+        &s.conn,
+        &directory,
+        format!("snapshot-{}", uuid::Uuid::now_v7()),
+    )?;
+    let temporary = std::path::Path::new(&publication.path).with_extension("tmp");
     let result = (|| {
+        std::fs::create_dir(&publication.temporary)?;
+        s.conn.execute_batch("BEGIN")?;
+        let _temporary_views = TemporarySnapshotViews {
+            conn: &s.conn,
+            views: crate::cold::install_views(s)?,
+        };
         let mut files = vec![];
         let mut record_count = 0;
         for table in [
@@ -153,6 +158,7 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
             "source_revisions",
             "quota_samples",
             "quota_events",
+            "spend_reservations",
         ] {
             let file = format!("{table}.parquet");
             let path = temporary.join(&file);
@@ -185,42 +191,40 @@ pub fn run(c: &Config, s: &Store, action: &str) -> Result<Value> {
                 s.conn.execute_batch(&format!("DROP TABLE {source}"))?;
             }
         }
-        let manifest = json!({"schema_version":4,"created_at":now(),"codec":"zstd","level":c.storage.zstd_level,"row_group_size":2048,"files":files,"hot_eviction":false,"cold_rows_included":true,"encryption_keys_included":false});
+        let manifest = json!({"schema_version":5,"created_at":now(),"codec":"zstd","level":c.storage.zstd_level,"row_group_size":2048,"files":files,"hot_eviction":false,"cold_rows_included":true,"encryption_keys_included":false});
         std::fs::write(
             temporary.join("manifest.json"),
             serde_json::to_vec_pretty(&manifest)?,
         )?;
+        publication.publish()?;
+        s.conn.execute(
+            "INSERT INTO snapshot_exports VALUES (?,?,?)",
+            duckdb::params![
+                publication.path,
+                crate::compression::checksum(&publication.final_path.join("manifest.json"))?,
+                now()
+            ],
+        )?;
+        publication.complete(&s.conn)?;
+        s.conn.execute_batch("COMMIT")?;
         Ok::<_, anyhow::Error>((record_count, manifest))
     })();
-    if result.is_err() {
-        s.conn.execute_batch("ROLLBACK")?;
-        return result.map(|_| json!({}));
-    }
-    let (count, manifest) = result?;
-    std::fs::rename(&temporary, &final_dir)?;
-    s.conn.execute(
-        "INSERT INTO snapshot_exports VALUES (?,?,?)",
-        duckdb::params![
-            final_dir.to_string_lossy(),
-            crate::compression::checksum(&final_dir.join("manifest.json"))?,
-            now()
-        ],
-    )?;
-    s.conn.execute_batch("COMMIT")?;
+    let (count, manifest) =
+        result.map_err(|error| publication.rollback(c, s, &directory, error))?;
     Ok(
-        json!({"path":final_dir,"rows":count,"manifest":manifest,"hot_deleted":false,"mode":"verified complete normalized snapshot; native hot queries retained"}),
+        json!({"path":publication.path,"rows":count,"manifest":manifest,"hot_deleted":false,"mode":"verified complete normalized snapshot; native hot queries retained"}),
     )
 }
 
 pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
-    let existing:i64=s.conn.query_row("SELECT (SELECT count(*) FROM records)+(SELECT count(*) FROM events)+(SELECT count(*) FROM quota_samples)+(SELECT count(*) FROM quota_events)+(SELECT count(*) FROM cold_segments)",[],|r|r.get(0))?;
+    let existing:i64=s.conn.query_row("SELECT (SELECT count(*) FROM records)+(SELECT count(*) FROM events)+(SELECT count(*) FROM quota_samples)+(SELECT count(*) FROM quota_events)+(SELECT count(*) FROM cold_segments)+(SELECT count(*) FROM spend_reservations)",[],|r|r.get(0))?;
     anyhow::ensure!(
         existing == 0,
         "Restore requires an empty analytics database; choose a new T3UI_DB path"
     );
     let manifest: Value = serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;
     anyhow::ensure!(
-        matches!(manifest["schema_version"].as_u64(), Some(2..=4)),
+        matches!(manifest["schema_version"].as_u64(), Some(2..=5)),
         "Unsupported snapshot version"
     );
     s.conn.execute_batch("BEGIN")?;
@@ -234,8 +238,11 @@ pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
             "tombstones",
             "source_revisions",
         ];
-        if manifest["schema_version"].as_u64() == Some(4) {
+        if matches!(manifest["schema_version"].as_u64(), Some(4..=5)) {
             tables.extend(["quota_samples", "quota_events"]);
+        }
+        if manifest["schema_version"].as_u64() == Some(5) {
+            tables.push("spend_reservations");
         }
         for table in tables {
             let file = format!("{table}.parquet");
@@ -267,13 +274,22 @@ pub fn restore(s: &Store, directory: &std::path::Path) -> Result<Value> {
         crate::storage::retain_content(&s.conn, s.content_retention_days)?;
         crate::storage::hydrate_facts(&s.conn)?;
         crate::storage::hydrate_search(&s.conn)?;
+        if s.analytics_ready() {
+            crate::read_model::rebuild(s)?;
+            crate::quota::refresh_windows(s)?;
+        } else {
+            crate::read_model::invalidate(s)?;
+        }
         let restored: i64 = s
             .conn
             .query_row("SELECT count(*) FROM records", [], |r| r.get(0))?;
         Ok::<_, anyhow::Error>(restored)
     })();
-    s.conn
-        .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    if result.is_ok() {
+        s.commit_analytics()?;
+    } else {
+        s.conn.execute_batch("ROLLBACK")?;
+    }
     Ok(
         json!({"restored_records":result?,"capture_quality":"partial","encryption_key_restored":false}),
     )
@@ -313,6 +329,7 @@ pub(crate) fn verify_selected_table(
             "source_revisions",
             "quota_samples",
             "quota_events",
+            "spend_reservations",
             "cold_restore_probe",
             "flat_snapshot_records",
             "flat_snapshot_events",

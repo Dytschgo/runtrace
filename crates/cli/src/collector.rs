@@ -9,11 +9,14 @@
 //!                         │
 //!                         └──no connection left to retry with──▶ failed (final)
 //! ```
+use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::Duration;
 use t3ui_core::{cold, config::Config, importer, storage::Store};
+use tokio::{sync::watch, time::Instant};
 
-use crate::host_load::DeferReason;
+use crate::{host_load::DeferReason, job_deadline::Deadline, memory::Activity};
 
 pub enum Round {
     Finished(Value),
@@ -23,24 +26,117 @@ pub enum Round {
 pub fn run_round(
     config: &Config,
     writer: &Store,
-    mut busy: impl FnMut(bool) -> Option<DeferReason>,
+    snapshot: &mut importer::CollectorSnapshot,
+    idle: bool,
+    mut busy: impl FnMut() -> Option<DeferReason>,
+    source_ready: impl FnOnce(&Value),
 ) -> anyhow::Result<Round> {
-    let mut sample_cpu = true;
     let mut reason = None;
-    let report = importer::import_while(config, writer, &importer::Options::default(), || {
-        reason = busy(std::mem::take(&mut sample_cpu));
-        reason.is_none()
+    let source_secs = if idle && snapshot.caught_up() {
+        180
+    } else {
+        3600
+    };
+    let deadline = Deadline::new(writer, "collect_source", Duration::from_secs(source_secs))?;
+    let report = snapshot.collect_while(config, writer, idle, || {
+        reason = busy();
+        !deadline.expired() && reason.is_none()
     });
+    deadline.check()?;
+    drop(deadline);
     if let Some(reason) = reason {
         return report.map(|_| Round::Deferred(reason));
     }
-    let maintenance = match busy(sample_cpu) {
+    let mut report = report.context("Read and persist the T3 source")?;
+    source_ready(&report);
+    let maintenance = match busy() {
         Some(reason) => Ok(json!({"state":"deferred","defer_reason":reason})),
-        None => cold::maintain_due(config, writer),
+        None => (|| {
+            let deadline = Deadline::new(writer, "archive_maintenance", Duration::from_secs(300))?;
+            let status = cold::maintain_due(config, writer);
+            deadline.check()?;
+            status
+        })(),
     };
-    let mut report = report?;
-    report["storage_maintenance"] = maintenance?;
+    report["storage_maintenance"] = maintenance_report(maintenance);
     Ok(Round::Finished(report))
+}
+
+fn maintenance_report(outcome: anyhow::Result<Value>) -> Value {
+    outcome.unwrap_or_else(|error| {
+        let error_category = importer::error_category(&error);
+        let detail = crate::job_deadline::error_detail(&error);
+        tracing::warn!(operation = "archive_maintenance", error_category, error = %detail);
+        json!({"state":"failed","error_category":error_category,"error":detail})
+    })
+}
+
+/// Wait from the last finished round. A new wake schedules catch-up ahead of
+/// the next regular active poll and gives the first requests time to start.
+pub(crate) async fn wait_for_poll(
+    activity: &mut watch::Receiver<Activity>,
+    seen_wakes: &mut u64,
+    active_delay: u64,
+    idle_delay: u32,
+) -> bool {
+    let finished = Instant::now();
+    loop {
+        let mode = *activity.borrow_and_update();
+        let woke = std::mem::replace(seen_wakes, mode.wakes) != mode.wakes;
+        if woke && !mode.idle {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return true;
+        }
+        let delay = if mode.idle {
+            u64::from(idle_delay)
+        } else {
+            active_delay
+        };
+        tokio::select! {
+            _ = tokio::time::sleep_until(finished + Duration::from_secs(delay)) => return false,
+            changed = activity.changed() => if changed.is_err() { return false; },
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn at_priority<T>(idle: bool, run: impl FnOnce() -> T) -> T {
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+        },
+    };
+
+    struct ResetPriority(HANDLE, i32);
+    impl Drop for ResetPriority {
+        fn drop(&mut self) {
+            // SAFETY: This thread still owns the pseudo-handle and is returning to the Tokio pool.
+            unsafe { SetThreadPriority(self.0, self.1) };
+        }
+    }
+    let _restore = if idle {
+        // SAFETY: The pseudo-handle identifies the blocking worker for this call.
+        unsafe {
+            let current = GetCurrentThread();
+            let original = GetThreadPriority(current);
+            // Win32 defines THREAD_PRIORITY_ERROR_RETURN as MAXLONG.
+            if original == i32::MAX || SetThreadPriority(current, THREAD_PRIORITY_BELOW_NORMAL) == 0
+            {
+                None
+            } else {
+                Some(ResetPriority(current, original))
+            }
+        }
+    } else {
+        None
+    };
+    run()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn at_priority<T>(_idle: bool, run: impl FnOnce() -> T) -> T {
+    run()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -48,6 +144,7 @@ pub fn run_round(
 pub enum CollectorState {
     Disabled,
     Starting,
+    Running,
     Synced,
     /// The sync finished, but some projects could not be read.
     Partial,
@@ -68,11 +165,19 @@ pub struct CollectorStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_successful_sync_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<&'static str>,
+    #[serde(skip)]
+    started: Option<std::time::Instant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u128>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_category: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +192,7 @@ pub enum Event {
         at: String,
     },
     SyncFailed {
+        error: anyhow::Error,
         retry_seconds: u64,
     },
     Deferred {
@@ -108,12 +214,36 @@ impl CollectorStatus {
                 CollectorState::Disabled
             },
             last_successful_sync_at: None,
+            started_at: None,
+            phase: None,
+            started: None,
             duration_ms: None,
             report: None,
             error_category: None,
+            error: None,
             retry_seconds: None,
             defer_reason: None,
         }
+    }
+
+    pub fn running(&mut self) {
+        self.state = CollectorState::Running;
+        self.started_at = Some(t3ui_core::storage::now());
+        self.phase = Some("source_sync");
+        self.started = Some(std::time::Instant::now());
+        self.duration_ms = None;
+        self.defer_reason = None;
+        self.retry_seconds = None;
+        self.error_category = None;
+        self.error = None;
+    }
+
+    pub fn source_finished(&mut self, report: &Value) {
+        self.phase = Some("archive_maintenance");
+        if report["paused"] != true {
+            self.last_successful_sync_at = Some(t3ui_core::storage::now());
+        }
+        self.report = Some(report.clone());
     }
 
     /// The state after an event. The last sync time survives incomplete rounds.
@@ -136,6 +266,14 @@ impl CollectorStatus {
                 } else {
                     CollectorState::Synced
                 };
+                if state == CollectorState::Partial {
+                    tracing::warn!(
+                        operation = "collect",
+                        completed_projects = report["projects_synced"].as_u64(),
+                        discovered_projects = report["projects_discovered"].as_u64(),
+                        "Collector finished with project errors"
+                    );
+                }
                 Self {
                     state,
                     // A paused round read nothing, so the last sync time stays what it was.
@@ -149,12 +287,28 @@ impl CollectorStatus {
                     ..carried
                 }
             }
-            Event::SyncFailed { retry_seconds } => Self {
-                state: CollectorState::Retrying,
-                error_category: Some("source_sync_failed"),
-                retry_seconds: Some(retry_seconds),
-                ..carried
-            },
+            Event::SyncFailed {
+                error,
+                retry_seconds,
+            } => {
+                let category = importer::error_category(&error);
+                let detail = crate::job_deadline::error_detail(&error);
+                tracing::warn!(
+                    operation = "collect",
+                    error_category = category,
+                    error = %detail,
+                    retry_seconds,
+                    "Collector round failed"
+                );
+                Self {
+                    state: CollectorState::Retrying,
+                    error_category: Some(category),
+                    error: Some(detail),
+                    duration_ms: self.started.map(|at| at.elapsed().as_millis()),
+                    retry_seconds: Some(retry_seconds),
+                    ..carried
+                }
+            }
             Event::Deferred {
                 reason,
                 retry_seconds,
@@ -179,7 +333,11 @@ impl CollectorStatus {
     }
 
     pub fn to_json(&self) -> Value {
-        serde_json::to_value(self).unwrap_or(Value::Null)
+        let mut report = serde_json::to_value(self).unwrap_or(Value::Null);
+        if let Some(started) = self.started {
+            report["elapsed_ms"] = json!(started.elapsed().as_millis());
+        }
+        report
     }
 }
 
@@ -187,6 +345,26 @@ impl CollectorStatus {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn wake_schedules_catch_up_even_if_idle_and_active_updates_coalesce() {
+        let (activity, mut subscribed) = watch::channel(Activity::default());
+        activity.send_modify(|mode| mode.idle = true);
+        activity.send_modify(|mode| {
+            mode.idle = false;
+            mode.wakes += 1;
+        });
+        let mut seen_wakes = 0;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                wait_for_poll(&mut subscribed, &mut seen_wakes, 60, 900),
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(seen_wakes, 1);
+    }
 
     fn synced(report: Value, at: &str) -> Event {
         Event::Synced {
@@ -202,7 +380,11 @@ mod tests {
         assert_eq!(s.state, CollectorState::Starting);
         let s = s.after(synced(json!({"changed": 3}), "2026-11-08T10:00:00Z"));
         assert_eq!(s.state, CollectorState::Synced);
-        let s = s.after(Event::SyncFailed { retry_seconds: 120 });
+        let s = s.after(Event::SyncFailed {
+            error: anyhow::anyhow!("no such table: projection_projects"),
+            retry_seconds: 120,
+        });
+        assert_eq!(s.to_json()["error_category"], "source_schema_mismatch");
         assert_eq!(
             (s.state, s.retry_seconds),
             (CollectorState::Retrying, Some(120))
@@ -267,6 +449,41 @@ mod tests {
         assert_eq!(resumed.state, CollectorState::Synced);
         assert_eq!(resumed.last_successful_sync_at.as_deref(), Some(next));
         assert!(resumed.defer_reason.is_none());
+    }
+
+    #[test]
+    fn admitted_collection_replaces_the_previous_pressure_state() {
+        let mut status = CollectorStatus::initial(true).after(Event::Deferred {
+            reason: DeferReason::MemoryPressure,
+            retry_seconds: 60,
+        });
+        status.running();
+        let health = status.to_json();
+        assert_eq!(health["state"], "running");
+        assert!(health["elapsed_ms"].is_number());
+        assert!(health["defer_reason"].is_null());
+    }
+
+    #[test]
+    fn archive_failure_keeps_the_completed_source_sync_visible() {
+        let mut status = CollectorStatus::initial(true);
+        status.running();
+        let mut report = json!({"projects_synced":40,"changed":5});
+        status.source_finished(&report);
+        assert_eq!(status.to_json()["phase"], "archive_maintenance");
+        assert!(status.to_json()["last_successful_sync_at"].is_string());
+        report["storage_maintenance"] = maintenance_report(Err(anyhow::anyhow!(
+            "Background job exceeded its time limit"
+        )));
+        let health = status
+            .after(synced(report, "2026-11-08T12:00:00Z"))
+            .to_json();
+        assert_eq!(health["state"], "synced");
+        assert_eq!(health["report"]["projects_synced"], 40);
+        assert_eq!(
+            health["report"]["storage_maintenance"]["error_category"],
+            "background_job_timeout"
+        );
     }
 
     #[test]

@@ -39,6 +39,7 @@ Other commands: `runtrace sync unshare` stops sharing (the token is kept), and `
 
 - **Encrypted content.** With `full_encrypted` capture, conversation text is encrypted with that computer's keychain key, which never leaves it. The hub receives the record without the encrypted text.
 - **Quota.** Quota belongs to the account, not the computer, so each Runtrace reads it on its own and it is not pulled.
+- **Derived tables.** The hub refreshes its rollups, search data and turn cost estimates from the records it pulls. Per-request billing evidence stays where the session logs were captured, so estimated cost coverage can differ between a peer and the hub. Budgets and spend reservations stay local. Cold manifests, cleanup records and files also stay local. The hub applies its own retention and compaction.
 - **Purges.** Purging on the hub removes the history there and keeps it from coming back on the next pull. Purging on a peer does not yet remove what the hub already pulled; purge it on the hub as well.
 
 ## Security
@@ -50,3 +51,11 @@ The connection is plain HTTP. Use it over [Tailscale](https://tailscale.com) or 
 ## Offline snapshot (no network)
 
 Without a network connection between the computers, copy a consistent backup of the other computer's T3 database (made with SQLite's backup API, never just the main file of a live database) and import it under its own identity with a separate settings file that sets `source.instance_id`, `source.display_name` and `source.sqlite_path`, running imports one at a time against the same Runtrace database.
+
+## Multi-device qualification
+
+- Run a peer and hub on separate computers over LAN and Tailscale. Check the private-network firewall prompt, bind address, token refusal, and detection of a changed peer identity or protocol version.
+- Pull a full history with both hot and cold records while the peer collects, compacts and retires segments. Compare instance-scoped counts and tokens on the hub, including threads whose source IDs overlap with local history.
+- Interrupt an initial pull and restart both processes. Check that failed pages leave their cursor unchanged, overlapping repeats add no duplicates, and late records and an outage are recovered.
+- Upgrade each side separately, then repeat the pulls. Verify that migrated rollups, thread details, search and cost summaries reflect the pulled rows. Verify the expected difference in cost coverage when request evidence stays on the peer.
+- Check that quota, billing evidence, spend reservations and cold-file ownership stay local. Confirm that pulls preserve hub purges and that peer purges still need a separate action on the hub.

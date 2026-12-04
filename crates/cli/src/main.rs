@@ -1,18 +1,25 @@
 mod assets;
+mod budget_api;
 mod collector;
 mod control;
 mod host_load;
 mod hosts;
+mod integrations;
+mod job_deadline;
 mod mcp;
+mod memory;
 mod peers;
 mod power_history;
+mod queries;
 mod quota_notify;
 mod quota_sampler;
+mod request_usage;
+mod serve;
 mod update;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use serde_json::json;
+use serve::{refresh_quota, serve};
 use t3ui_core::{
     analytics::{self, Filter},
     config::Config,
@@ -22,7 +29,7 @@ use t3ui_core::{
 #[derive(Parser)]
 #[command(
     name = "runtrace",
-    version,
+    version = update::VERSION,
     about = "Local analytics for coding agents, read from T3 Code history."
 )]
 struct Cli {
@@ -74,7 +81,11 @@ enum Command {
     /// Check the database, the T3 source, the keychain and the built-in dashboard.
     Doctor,
     /// Bring the database up to date, with progress. `start` does this by itself.
-    Migrate,
+    Migrate {
+        /// Temporary offline DuckDB budget in MB. The service keeps its configured budget.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(64..=8192))]
+        memory_limit_mb: Option<u32>,
+    },
     /// One-time import of token usage that exists only in T3's previous database and the agents' session logs.
     ImportSessionLogs {
         #[arg(long)]
@@ -86,8 +97,14 @@ enum Command {
     },
     /// Reads the quota the coding agents recorded since last time, as the collector does on every sync.
     QuotaCollect,
+    /// Refresh per-request billing evidence from local agent session logs.
+    CollectRequestUsage,
     /// Send due native quota warnings from the latest stored readings.
-    QuotaNotify,
+    QuotaNotify {
+        /// Suppress new warnings for this provider for 30 minutes.
+        #[arg(long)]
+        snooze: Option<String>,
+    },
     /// One-time import from a Runtrace 1.x database.
     ImportLegacy {
         #[arg(long)]
@@ -124,15 +141,23 @@ enum Command {
         repair: bool,
         #[arg(long, hide = true)]
         thread_limit: Option<usize>,
+        /// Read a frozen, checkpointed SQLite copy with parallel readers and archive its initial history.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
+        immutable_source_readers: Option<u16>,
         /// Offline import memory budget. Defaults to at most 128 MB, independently of serving.
         #[arg(long, value_parser = clap::value_parser!(u32).range(64..=8192))]
         memory_limit_mb: Option<u32>,
-        /// Database workers for the offline import.
-        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=16))]
-        threads: u16,
+        /// Database workers for the offline import. The default loads with one worker.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
+        threads: Option<u16>,
     },
-    /// Serve the read-only MCP tools over stdio: runtrace mcp serve.
+    /// Serve analytics and budget tools over stdio: runtrace mcp serve.
     Mcp { action: String },
+    /// Preview or install agent MCP registrations.
+    Integrations {
+        #[command(subcommand)]
+        action: integrations::Action,
+    },
     /// Database size and compression (stats), or compare with a stopped backup (verify --against).
     Storage {
         action: String,
@@ -195,10 +220,17 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive("runtrace=warn".parse().expect("valid log directive"))
+                .from_env_lossy(),
+        )
         .init();
     let cli = Cli::parse();
-    if let Some(pinned) = t3ui_core::config::env("NOW") {
+    if let Command::Integrations { action } = cli.command {
+        return integrations::run(action, cli.config.as_deref());
+    }
+    if let Some(pinned) = t3ui_core::config::fixture_env("NOW") {
         anyhow::ensure!(
             t3ui_core::storage::pinned_now().is_some(),
             "RUNTRACE_NOW must be an RFC 3339 instant, such as 2026-11-08T13:37:00Z, not {pinned:?}"
@@ -214,8 +246,11 @@ async fn main() -> Result<()> {
     hosts::HostPolicy::new(&c.server)?;
     // These run beside a live service, which holds the database, so they never open it here.
     match &cli.command {
+        Command::QuotaNotify {
+            snooze: Some(provider),
+        } => return quota_notify::snooze(&c, provider),
         Command::Supervise => return control::supervise(&c, &config_path),
-        Command::Start { open } => return control::start(&c, &config_path, *open),
+        Command::Start { open } => return update::start(&c, &config_path, *open),
         Command::Stop => {
             println!(
                 "{}",
@@ -231,12 +266,7 @@ async fn main() -> Result<()> {
             control::status(&c, &config_path, *json);
             return Ok(());
         }
-        Command::Open => {
-            if control::running(&c).is_none() {
-                control::start(&c, &config_path, false)?;
-            }
-            return control::open(&c);
-        }
+        Command::Open => return update::start(&c, &config_path, true),
         Command::Sync { action } => {
             return match action {
                 SyncAction::Share { listen } => {
@@ -341,20 +371,66 @@ async fn main() -> Result<()> {
         return tokio::task::spawn_blocking(move || mcp::serve_remote(&c)).await?;
     }
     let opened = std::time::Instant::now();
+    if let Command::Migrate {
+        memory_limit_mb: Some(limit),
+    } = &cli.command
+    {
+        c.storage.memory_limit_mb = *limit;
+    }
     if let Command::Import {
         memory_limit_mb,
         verify,
         ..
     } = &cli.command
     {
-        let default_limit = if *verify { 128 } else { 112 };
-        c.storage.memory_limit_mb =
-            memory_limit_mb.unwrap_or(c.storage.memory_limit_mb.min(default_limit));
+        c.storage.memory_limit_mb = memory_limit_mb.unwrap_or_else(|| {
+            let configured = c.storage.memory_limit_mb;
+            if *verify {
+                configured.min(128)
+            } else if !std::path::Path::new(&c.storage.duckdb_path).exists() {
+                configured.min(112)
+            } else {
+                // A populated store may need to replay its WAL and hold
+                // identity indexes before the incremental import can start.
+                configured
+            }
+        });
     }
-    let s = Store::open(&c)?;
+    #[cfg(feature = "update-test-fixtures")]
+    if matches!(cli.command, Command::Serve | Command::Fixture { .. }) {
+        update::test_faults::before_open(&c)?;
+    }
+    let exclusive_import = c.storage.duckdb_path != ":memory:"
+        && matches!(
+            &cli.command,
+            Command::Import {
+                project: None,
+                since: None,
+                dry_run: false,
+                verify: false,
+                repair: false,
+                thread_limit: None,
+                ..
+            }
+        );
+    let mut s = if exclusive_import {
+        Store::open_frozen_import(&c)?
+    } else if matches!(cli.command, Command::Serve | Command::Migrate { .. }) {
+        Store::open_exclusive(&c)?
+    } else {
+        Store::open(&c)?
+    };
+    #[cfg(feature = "update-test-fixtures")]
+    if matches!(cli.command, Command::Serve) {
+        update::test_faults::after_open(&c, &s)?;
+    }
+    if matches!(cli.command, Command::Serve | Command::Migrate { .. }) {
+        s.enable_analytics()?;
+    }
     if let Command::Import { threads, .. } = &cli.command {
+        let threads = threads.unwrap_or(1);
         s.conn.execute_batch(&format!(
-            "SET threads={threads}; SET force_compression='uncompressed'"
+            "SET threads={threads}; SET force_compression='uncompressed'; SET preserve_insertion_order=false"
         ))?;
     }
     match cli.command {
@@ -366,10 +442,15 @@ async fn main() -> Result<()> {
         | Command::Update { .. }
         | Command::Sync { .. }
         | Command::Autostart { .. } => unreachable!("handled above"),
-        Command::Migrate => println!(
-            "Database is up to date ({:.1} s)",
-            opened.elapsed().as_secs_f64()
-        ),
+        Command::Migrate { .. } => {
+            s.conn
+                .execute_batch("CHECKPOINT")
+                .context("Checkpoint the upgraded database")?;
+            println!(
+                "Database is up to date ({:.1} s)",
+                opened.elapsed().as_secs_f64()
+            );
+        }
         Command::Init => {
             std::fs::create_dir_all(&c.storage.archive_path)?;
             if c.capture.default_policy == "full_encrypted" {
@@ -386,7 +467,11 @@ async fn main() -> Result<()> {
         Command::QuotaCollect => {
             println!("{}", refresh_quota(&c, &s)?);
         }
-        Command::QuotaNotify => println!("{}", quota_notify::run(&c, &s)?),
+        Command::CollectRequestUsage => println!(
+            "{}",
+            json!({"request_records_read":t3ui_core::session_logs::collect_request_usage(&c, &s)?})
+        ),
+        Command::QuotaNotify { .. } => println!("{}", quota_notify::run(&c, &s)?),
         Command::ImportLegacy { source, .. } => {
             println!("{}", t3ui_core::legacy::import_v1(&c, Some(&s), &source)?);
         }
@@ -402,7 +487,9 @@ async fn main() -> Result<()> {
             verify,
             repair,
             thread_limit,
+            immutable_source_readers,
             threads,
+            memory_limit_mb,
             ..
         } => {
             anyhow::ensure!(
@@ -415,6 +502,13 @@ async fn main() -> Result<()> {
                     analytics::query(&s, "data-quality", &Filter::default())?
                 )
             } else {
+                if memory_limit_mb.is_none()
+                    && c.storage.memory_limit_mb > 112
+                    && importer::initial_import_budget(&s)?
+                {
+                    s.conn.execute_batch("SET memory_limit='112MB'")?;
+                    c.storage.memory_limit_mb = 112;
+                }
                 if let Some(ref d) = since {
                     Filter {
                         since: Some(d.clone()),
@@ -422,26 +516,31 @@ async fn main() -> Result<()> {
                     }
                     .validate()?;
                 }
-                let mut report = importer::import(
-                    &c,
-                    &s,
-                    &Options {
-                        project,
-                        since: if repair { Some(String::new()) } else { since },
-                        dry_run,
-                        thread_limit,
-                        archive_batches: true,
-                    },
-                )?;
+                let options = Options {
+                    project,
+                    since: if repair { Some(String::new()) } else { since },
+                    dry_run,
+                    thread_limit,
+                    archive_batches: true,
+                    immutable_source_readers,
+                    idle_pacing: false,
+                    collector_catch_up: false,
+                    parallel_checkpoint: threads.is_none(),
+                };
+                let mut report = if exclusive_import {
+                    importer::import_frozen(&c, &mut s, &options)?
+                } else {
+                    importer::import(&c, &s, &options)?
+                };
                 report["import_memory_limit_mb"] = json!(c.storage.memory_limit_mb);
-                report["import_threads"] = json!(threads);
+                report["import_threads"] = json!(threads.unwrap_or(1));
                 println!("{report}");
             }
         }
         Command::Collect => {
             let mut delay = c.source.poll_seconds;
             loop {
-                match importer::import(&c, &s, &Options::default()).and_then(|mut report| {
+                match importer::collect_while(&c, &s, || true).and_then(|mut report| {
                     report["quota"] = refresh_quota(&c, &s)?;
                     report["storage_maintenance"] = t3ui_core::cold::maintain_due(&c, &s)?;
                     Ok(report)
@@ -450,10 +549,11 @@ async fn main() -> Result<()> {
                         tracing::info!(operation="collect",instance_id=c.source.instance_id,report=%report);
                         delay = c.source.poll_seconds
                     }
-                    Err(_) => {
+                    Err(error) => {
                         tracing::warn!(
                             operation = "collect",
-                            error_category = "source_sync_failed",
+                            error_category = importer::error_category(&error),
+                            error = %t3ui_core::privacy::redact(&format!("{error:#}")).0,
                             retry_seconds = delay
                         );
                         delay = (delay * 2).min(3600)
@@ -464,6 +564,7 @@ async fn main() -> Result<()> {
         }
         Command::Serve => serve(c, s, config_path).await?,
         Command::Mcp { .. } => unreachable!(),
+        Command::Integrations { .. } => unreachable!(),
         Command::ValidateSource { .. } => unreachable!(),
         Command::Storage { action, against } => {
             if action == "benchmark" {
@@ -542,6 +643,10 @@ async fn main() -> Result<()> {
             }
         }
         Command::Fixture { now } => {
+            #[cfg(feature = "update-test-fixtures")]
+            if update::test_faults::seed(&c, &s, &now)? {
+                return Ok(());
+            }
             println!(
                 "{}",
                 t3ui_core::fixture::build(&s, &c.source.instance_id, &now)?
@@ -554,349 +659,4 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-type Shared = Arc<Mutex<Store>>;
-async fn serve(c: Config, s: Store, config_path: std::path::PathBuf) -> Result<()> {
-    serve_with_quota_refresh(c, s, config_path, refresh_quota).await
-}
-
-async fn serve_with_quota_refresh<F>(
-    c: Config,
-    s: Store,
-    config_path: std::path::PathBuf,
-    refresh: F,
-) -> Result<()>
-where
-    F: Fn(&Config, &Store) -> Result<Value> + Send + Sync + 'static,
-{
-    use axum::{Router, routing::get};
-    let addr = format!("{}:{}", c.server.host, c.server.port);
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
-    // The collector's state lives in one typed value; see collector.rs for its states and transitions.
-    let status = Arc::new(Mutex::new(collector::CollectorStatus::initial(
-        c.source.collect_on_serve,
-    )));
-    let ready_status = status.clone();
-    let collector_poll_seconds = c.source.poll_seconds;
-    let storage_identity = c.storage_identity()?;
-    let (quota_status, _quota_task) = quota_sampler::spawn(c.clone(), s.try_clone()?, refresh);
-    // Other computers: pulls from added peers, and the listener a hub reads this computer from.
-    let peer_status = peers::spawn_pulls(&c, s.try_clone()?);
-    let sync_health = {
-        let peer_status = peer_status.clone();
-        let sharing = c.sync.share.then(|| c.sync.listen.clone());
-        move || json!({"sharing": sharing, "peers": &*peer_status.lock().unwrap()})
-    };
-    if c.sync.share {
-        let share_config = c.clone();
-        let share_store = s.try_clone()?;
-        tokio::spawn(async move {
-            if let Err(error) = peers::share(&share_config, share_store).await {
-                tracing::error!(operation = "sync_share", error = %error);
-            }
-        });
-    }
-    if c.source.collect_on_serve {
-        // A spare connection, so a crashed import round can be retried with a fresh writer instead of ending collection.
-        let spare = s.try_clone()?;
-        let writer = s.try_clone()?;
-        let collect_config = c.clone();
-        tokio::spawn(async move {
-            use collector::Event;
-            let mut writer = writer;
-            let mut delay = collect_config.source.poll_seconds;
-            let poll = collect_config.source.poll_seconds;
-            let backoff = |d: u64| (d * 2).min(3600);
-            loop {
-                let config = collect_config.clone();
-                let started = std::time::Instant::now();
-                let result = tokio::task::spawn_blocking(move || {
-                    let report = collector::run_round(&config, &writer, |sample_cpu| {
-                        host_load::busy(&config.source.background, sample_cpu)
-                    });
-                    (writer, report)
-                })
-                .await;
-                let event = match result {
-                    Ok((returned, report)) => {
-                        writer = returned;
-                        match report {
-                            Ok(collector::Round::Finished(report)) => {
-                                delay = poll;
-                                Event::Synced {
-                                    report,
-                                    duration_ms: started.elapsed().as_millis(),
-                                    at: t3ui_core::storage::now(),
-                                }
-                            }
-                            Ok(collector::Round::Deferred(reason)) => {
-                                delay = poll;
-                                Event::Deferred {
-                                    reason,
-                                    retry_seconds: delay,
-                                }
-                            }
-                            // The wait is lengthened first, so the reported retry time is the one that follows.
-                            Err(_) => {
-                                delay = backoff(delay);
-                                Event::SyncFailed {
-                                    retry_seconds: delay,
-                                }
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        tracing::error!(operation = "collect", error = %error, "The import task crashed; retrying with a fresh connection");
-                        match spare.try_clone() {
-                            Ok(fresh) => {
-                                writer = fresh;
-                                delay = backoff(delay);
-                                Event::TaskCrashed {
-                                    retry_seconds: delay,
-                                }
-                            }
-                            Err(_) => {
-                                let mut st = status.lock().unwrap();
-                                *st = st.after(Event::CannotContinue);
-                                break;
-                            }
-                        }
-                    }
-                };
-                {
-                    let mut st = status.lock().unwrap();
-                    *st = st.after(event);
-                }
-                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
-            }
-        });
-    }
-    // Whether a newer release exists, checked shortly after starting and then once a day. Nothing installs on its own.
-    // The update side's state lives in one typed value; see update::UpdateStatus for its states and transitions.
-    let update_status = Arc::new(Mutex::new(update::UpdateStatus::new(c.update.check)));
-    if c.update.check {
-        let status = update_status.clone();
-        let cfg = c.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-            loop {
-                let cfg2 = cfg.clone();
-                let result = tokio::task::spawn_blocking(move || update::check(&cfg2)).await;
-                // A failed check (offline, or GitHub unreachable) is tried again within the hour, not the next day.
-                let result = result.unwrap_or_else(|e| Err(anyhow::anyhow!(e)));
-                let ok = result.is_ok();
-                status
-                    .lock()
-                    .unwrap()
-                    .checked(result, t3ui_core::storage::now());
-                let wait = if ok { 24 * 3600 } else { 3600 };
-                tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
-            }
-        });
-    }
-    let read_status = update_status.clone();
-    let apply_config = c.clone();
-    let apply_path = config_path.clone();
-    let port = c.server.port;
-    let app = Router::new()
-        .route(
-            "/api/v1/update",
-            get(move || {
-                let status = read_status.clone();
-                async move { axum::Json(status.lock().unwrap().report()) }
-            }),
-        )
-        .route(
-            "/api/v1/update/apply",
-            axum::routing::post(move |headers: axum::http::HeaderMap| {
-                let cfg = apply_config.clone();
-                let path = apply_path.clone();
-                let status = update_status.clone();
-                async move {
-                    use axum::http::StatusCode;
-                    // Only this computer's own dashboard may ask. A web page elsewhere cannot set this header without the
-                    // service agreeing to it first, and it never does, so a click on another site cannot start an update.
-                    let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    let local = |h: &str| [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")].iter().any(|x| h == x);
-                    let origin_ok = header("origin").is_empty() || header("origin").strip_prefix("http://").is_some_and(local);
-                    if header("x-runtrace-action") != "update" || !local(header("host")) || !origin_ok {
-                        return (StatusCode::FORBIDDEN, axum::Json(json!({"error":{"code":"forbidden","message":"Updates can only be started from this computer's dashboard"}})));
-                    }
-                    // Held across the check and the start, so two requests cannot both start an updater.
-                    let mut st = status.lock().unwrap();
-                    match st.may_apply() {
-                        Err(update::ApplyRefused::AlreadyRunning) => return (StatusCode::CONFLICT, axum::Json(json!({"error":{"code":"update_running","message":"An update is already running"}}))),
-                        Err(update::ApplyRefused::NothingNewer) => return (StatusCode::CONFLICT, axum::Json(json!({"error":{"code":"no_update","message":"No newer version is known"}}))),
-                        Ok(()) => {}
-                    }
-                    match update::spawn_apply(&cfg, &path) {
-                        Ok((child, log)) => {
-                            st.applying(child, log);
-                            (StatusCode::ACCEPTED, axum::Json(json!({"started":true})))
-                        }
-                        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"error":{"code":"update_failed","message":e.to_string()}}))),
-                    }
-                }
-            }),
-        )
-        .route(
-            "/health/live",
-            get(|| async { axum::Json(json!({"status":"live"})) }),
-        )
-        .route(
-            "/health/ready",
-            get(move || {
-                let status = ready_status.clone();
-                let identity = storage_identity.clone();
-                let quota_status = quota_status.clone();
-                let sync = sync_health();
-                async move {
-                    axum::Json(json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":collector_poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":&*quota_status.lock().unwrap(),"sync":sync}))
-                }
-            }),
-        )
-        .route("/api/v1/{*path}", get(api))
-        .with_state(Arc::new(Mutex::new(s)))
-        ;
-    // The dashboard built into the program; a build without one serves the folder in the settings instead.
-    let app = if assets::embedded() {
-        app.fallback(assets::serve)
-    } else {
-        app.fallback_service(
-            tower_http::services::ServeDir::new(&c.dashboard.assets_path).not_found_service(
-                tower_http::services::ServeFile::new(
-                    std::path::Path::new(&c.dashboard.assets_path).join("index.html"),
-                ),
-            ),
-        )
-    };
-    let host_policy = Arc::new(hosts::HostPolicy::new(&c.server)?);
-    let app = app.layer(axum::middleware::from_fn(
-        move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let policy = host_policy.clone();
-            async move {
-                use axum::response::IntoResponse;
-                if let Err(code) = policy.check(request.headers()) {
-                    return (
-                        axum::http::StatusCode::FORBIDDEN,
-                        axum::Json(json!({"error":{"code":code}})),
-                    )
-                        .into_response();
-                }
-                next.run(request).await
-            }
-        },
-    ));
-    println!("Runtrace {} http://{addr}", update::VERSION);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            #[cfg(unix)]
-            {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("signal handler");
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-            }
-            #[cfg(not(unix))]
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
-    Ok(())
-}
-
-fn refresh_quota(c: &Config, s: &Store) -> Result<Value> {
-    power_history::refresh(s)?;
-    let caches = t3ui_core::quota_sources::t3_caches(&c.source.sqlite_path);
-    if c.quota.checks
-        && let Err(error) = t3ui_core::quota_checks::run_due(s, caches.as_deref())
-    {
-        tracing::warn!(operation="quota_checks",error=%error);
-    }
-    let mut report = t3ui_core::quota_sources::collect(s, caches.as_deref())?;
-    report["notifications"] = quota_notify::run(c, s)?;
-    Ok(report)
-}
-async fn api(
-    axum::extract::State(s): axum::extract::State<Shared>,
-    axum::extract::Path(path): axum::extract::Path<String>,
-    query: Result<axum::extract::Query<Filter>, axum::extract::rejection::QueryRejection>,
-) -> (axum::http::StatusCode, axum::Json<Value>) {
-    use axum::http::StatusCode;
-    let mut f = match query {
-        Ok(axum::extract::Query(f)) => f,
-        Err(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(
-                    json!({"error":{"code":"invalid_filters","message":"Unknown filter or invalid parameter value"}}),
-                ),
-            );
-        }
-    };
-    if let Err(error) = f.validate() {
-        return (
-            StatusCode::BAD_REQUEST,
-            axum::Json(json!({"error":{"code":"invalid_filters","message":error.to_string()}})),
-        );
-    }
-    let parts: Vec<_> = path.split('/').collect();
-    let name = if parts.len() >= 2
-        && ["threads", "projects", "agents", "tool-calls", "model-turns"].contains(&parts[0])
-    {
-        f.id = Some(parts[1].into());
-        f.include_content = Some(true);
-        if parts.get(2) == Some(&"timeline") {
-            "timeline"
-        } else if parts.get(2) == Some(&"tree") {
-            "agents"
-        } else {
-            parts[0]
-        }
-    } else {
-        &path
-    };
-    let name = name.to_string();
-    let result = tokio::task::spawn_blocking(move || {
-        // The lock is held only to open a connection of this request's own, so reads run side by side.
-        let db = s
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Database unavailable"))?
-            .try_clone()?;
-        analytics::query(&db, &name, &f)
-    })
-    .await;
-    match result {
-        Ok(Ok(v)) => (StatusCode::OK, axum::Json(v)),
-        Ok(Err(error)) => {
-            if error.to_string() == "Unknown analytics operation" {
-                return (
-                    StatusCode::NOT_FOUND,
-                    axum::Json(json!({"error":{"code":"unknown_endpoint"}})),
-                );
-            }
-            let category = importer::error_category(&error);
-            tracing::warn!(operation = "api_query", error_category = category);
-            let (status, message) = if category == "database_memory_limit" {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Query exceeded the configured database memory budget",
-                )
-            } else {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "Analytics query failed; inspect local service logs",
-                )
-            };
-            (
-                status,
-                axum::Json(
-                    json!({"error":{"code":category,"message":message,"retryable":category=="database_memory_limit"}}),
-                ),
-            )
-        }
-        Err(_) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(json!({"error":{"code":"query_task_failed"}})),
-        ),
-    }
 }

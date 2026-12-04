@@ -11,10 +11,13 @@ use t3ui_core::{
     sync,
 };
 
+use crate::memory::{Memory, RequestUse};
+
 // ---- The sharing side ----
 
 struct Sharing {
-    store: Mutex<Store>,
+    memory: Arc<Memory>,
+    store_admission: Mutex<()>,
     token: String,
     instance: String,
     machine: String,
@@ -22,11 +25,15 @@ struct Sharing {
 }
 
 /// Serves this computer's own history to a hub, on its own listener, behind the token. Nothing else is reachable here.
-pub async fn share(c: &Config, store: Store) -> Result<()> {
+pub async fn share(c: &Config, memory: Arc<Memory>) -> Result<()> {
     use axum::{Router, routing::get};
-    let machine = sync::machine_id(&store)?;
+    let machine = {
+        let _use = memory.request().await?;
+        sync::machine_id(&memory.connect()?)?
+    };
     let state = Arc::new(Sharing {
-        store: Mutex::new(store),
+        memory,
+        store_admission: Mutex::new(()),
         token: c.sync.token.clone(),
         instance: c.source.instance_id.clone(),
         machine,
@@ -42,7 +49,7 @@ pub async fn share(c: &Config, store: Store) -> Result<()> {
         .route("/sync/v1/summary", get(summary))
         .with_state(state)
         .layer(axum::middleware::from_fn(
-            move |request: axum::extract::Request, next: axum::middleware::Next| {
+            move |mut request: axum::extract::Request, next: axum::middleware::Next| {
                 let state = auth_state.clone();
                 async move {
                     use axum::response::IntoResponse;
@@ -59,6 +66,13 @@ pub async fn share(c: &Config, store: Store) -> Result<()> {
                         )
                             .into_response();
                     }
+                    let usage = match state.memory.request().await {
+                        Ok(usage) => usage,
+                        Err(_) => {
+                            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                    };
+                    request.extensions_mut().insert(usage.clone());
                     next.run(request).await
                 }
             },
@@ -82,11 +96,14 @@ fn reply(result: Result<Value>) -> Reply {
 
 async fn on_store(
     state: Arc<Sharing>,
+    usage: RequestUse,
     f: impl FnOnce(&Store, &Sharing) -> Result<Value> + Send + 'static,
 ) -> Reply {
     reply(
         tokio::task::spawn_blocking(move || {
-            let store = state.store.lock().unwrap();
+            let _usage = usage;
+            let _serial = state.store_admission.lock().unwrap();
+            let store = state.memory.connect()?;
             f(&store, &state)
         })
         .await
@@ -113,17 +130,21 @@ struct PageQuery {
 
 async fn records(
     axum::extract::State(state): axum::extract::State<Arc<Sharing>>,
+    axum::Extension(usage): axum::Extension<RequestUse>,
     axum::extract::Query(q): axum::extract::Query<PageQuery>,
 ) -> Reply {
-    on_store(state, move |s, st| {
+    on_store(state, usage, move |s, st| {
         let after = sync::Cursor::parse(&q.after)?;
         sync::export_page(s, &st.instance, &after, q.limit.unwrap_or(sync::MAX_PAGE))
     })
     .await
 }
 
-async fn summary(axum::extract::State(state): axum::extract::State<Arc<Sharing>>) -> Reply {
-    on_store(state, |s, st| sync::summary(s, &st.instance)).await
+async fn summary(
+    axum::extract::State(state): axum::extract::State<Arc<Sharing>>,
+    axum::Extension(usage): axum::Extension<RequestUse>,
+) -> Reply {
+    on_store(state, usage, |s, st| sync::summary(s, &st.instance)).await
 }
 
 // ---- The hub side ----
@@ -243,7 +264,7 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
 pub type Status = Arc<Mutex<Value>>;
 
 /// Pulls every peer on the collector's schedule. A peer that cannot be reached waits longer, up to an hour, on its own.
-pub fn spawn_pulls(c: &Config, writer: Store) -> Status {
+pub fn spawn_pulls(c: &Config, memory: Arc<Memory>) -> Status {
     let status: Status = Arc::new(Mutex::new(json!({})));
     if c.sync.peers.is_empty() {
         return status;
@@ -272,7 +293,7 @@ pub fn spawn_pulls(c: &Config, writer: Store) -> Status {
                     st[&peer.name]["pages"] = json!(pages);
                     st[&peer.name]["changed"] = json!(changed);
                 };
-                let result = pull(peer, &writer, &report_progress);
+                let result = memory.background(|writer, _, _| pull(peer, writer, &report_progress));
                 let (entry, next) = match result {
                     Ok(report) => (report, poll),
                     Err(error) => {

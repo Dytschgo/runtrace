@@ -1,0 +1,18 @@
+{
+  "name": "runtrace-hcd-ui-harness",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "M8 dashboard quality harness: Lighthouse mobile performance and accessibility, axe on every page state, Playwright suite pass rate.",
+  "engines": { "node": ">=22.19" },
+  "scripts": {
+    "measure": "node run.mjs",
+    "score": "node score.mjs"
+  },
+  "dependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "chrome-launcher": "1.2.3",
+    "lighthouse": "13.6.0",
+    "playwright": "1.65.0"
+  }
+}

@@ -15,6 +15,7 @@ const output = 'test-results/reliability';
 fs.mkdirSync(output, { recursive: true });
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('RUNTRACE_') && !k.startsWith('T3UI_')));
 env.RUNTRACE_NOW = '2026-11-08T13:37:00Z';
+env.RUNTRACE_TEST_FIXTURES = '1';
 const now = Date.parse(env.RUNTRACE_NOW);
 const sock = net.createServer();
 await new Promise((resolve) => sock.listen(0, '127.0.0.1', resolve));

@@ -21,7 +21,7 @@ const dragTo = async (page: Page, handle: string, ratio: number) => {
   await page.mouse.move(rail.x + rail.width * ratio, y, { steps: 8 });
 };
 
-test('dragging follows the data without a request, and agrees with the service on release', async ({ page, request }) => {
+test('dragging follows the data without a range request, and agrees with the service on release', async ({ page, request }) => {
   test.slow();
   await page.goto('/?range=all');
   await page.waitForLoadState('networkidle');
@@ -30,12 +30,16 @@ test('dragging follows the data without a request, and agrees with the service o
   await expect(hero).toHaveAttribute('title', new RegExp(`${display(all)} tokens$`));
 
   let calls = 0;
-  page.on('request', (r) => { if (r.url().includes('/api/v1/')) calls++; });
+  page.on('request', (r) => {
+    const path = new URL(r.url()).pathname;
+    // Cost progress refreshes on its own timer, including during a drag.
+    if (path.startsWith('/api/v1/') && path !== '/api/v1/cost/progress') calls++;
+  });
   await dragTo(page, '.ts-start', 0.5);
   await expect(page.locator('.ts')).toHaveAttribute('data-holding', 'start');
   const held = await hero.getAttribute('title');
   expect(held).not.toBe(`${display(all)} tokens`);
-  expect(calls, 'no request while the handle is held').toBe(0);
+  expect(calls, 'no range request while the handle is held').toBe(0);
   await expect(page).not.toHaveURL(/since=/);
 
   await page.mouse.up();

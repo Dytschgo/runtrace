@@ -1,11 +1,13 @@
 import { ModelName } from '../components/model';
 import { useId, useMemo, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { StackedDays, type StackSeries, Legend } from '../components/charts';
+import { StackedDays } from '../components/bars';
+import { Legend, type StackSeries } from '../components/legend';
 import { DataTable, type Column } from '../components/DataTable';
-import { Async, ChartPanel, NoRecords, NotYetPage, PageHeader, Panel, RankedBars, Segmented, SelectField, SkeletonRows, Unknown } from '../components/ui';
+import { Async, ChartPanel, NoRecords, NotYetPage, PageHeader, Panel, RankedBars, Segmented, SelectField, Skeleton, SkeletonRows, Unknown } from '../components/ui';
 import { stackByDay, weeklyWhenLong, type DayStack } from '../lib/analytics';
-import { useFilters, useModelTurns, useProjects, useQuota, useThreads } from '../lib/data';
-import { isFuture, previousWindow } from '../lib/filters';
+import { useFilters, useHourly, useModelTurns, useProjects, useQuota, useThreads } from '../lib/data';
+import { isFuture, previousWindow, type Filters } from '../lib/filters';
+import { firstHour, harnessCells, seriesRequests, useAfterPaint, useHarnessUsage, useSeries, useWhenNear } from '../lib/usage';
 import { fmtCompact, fmtDay, fmtDuration, fmtInt, fmtPct, fmtShortDateTime, localParts, repairText, zonedDayStart } from '../lib/format';
 import {
   balanceByDay, balanceShares, harnessByHour, harnessByProject, harnessColor, harnessFamily, harnessName, harnessOf, harnessStats, harnessTotals,
@@ -28,25 +30,54 @@ export default function Harnesses() {
   const { params, set } = useUrl();
   const { timezone } = useSettings();
   const f = useFilters();
-  const turns = useModelTurns({ ...f, model: undefined });
-  const before = previousWindow(f);
-  const previous = useModelTurns({ ...f, model: undefined, range: undefined, since: before?.since, until: before?.until }, !!before);
-  // Threads say which ones are sub-agents, which is what tells delegated work from turns a person started.
-  const threads = useThreads({ project: f.project, instance: f.instance, status: f.status });
-  const projects = useProjects();
-  const resets = useQuota('quota/resets');
   const measure: HarnessMeasure = params.get('hm') === 'tokens' ? 'tokens' : 'turns';
   const whoParam = params.get('who');
   const who: Who = whoParam === 'started' || whoParam === 'delegated' ? whoParam : 'all';
+  const before = previousWindow(f);
+  // Every model, as the page has always shown. The headline, share, balance and daily bars are summed by the service:
+  // totals per harness for this window and the one before, and the window's local days by harness. Individual turns
+  // are read only for what needs them (the comparison, projects, hours and limits, or a split by who started a turn),
+  // and only once the headline is on screen.
+  const scope = useMemo<Filters>(() => ({ ...f, model: undefined }), [f]);
+  const prevScope = useMemo<Filters>(() => ({ ...scope, range: undefined, since: before?.since, until: before?.until }), [scope, before?.since, before?.until]);
+  const rollups = who === 'all';
+  const [totalsQ] = useHarnessUsage([scope], rollups);
+  const [prevTotalsQ] = useHarnessUsage(before ? [prevScope] : [], rollups);
+  // An open window is cut where the clock changes from the first recorded hour on, so it waits for that hour.
+  const hours = useHourly({ instance: f.instance, status: f.status });
+  const hoursKnown = !!f.since || hours.isSuccess || hours.isError;
+  const historyStart = firstHour(hours.data);
+  const dayRequests = useMemo(() => (hoursKnown ? seriesRequests(scope, 'harness', '1d', timezone, undefined, 'total_tokens', historyStart) : null), [hoursKnown, scope, timezone, historyStart]);
+  const daysQ = useSeries(dayRequests, rollups);
+  const rollupFailed = rollups && ((totalsQ?.isError && !totalsQ.data) || (daysQ.isError && !daysQ.rows));
+  const headlineIn = !rollups || rollupFailed || (!!totalsQ?.data && !!daysQ.rows);
+  const needTurns = !rollups || rollupFailed;
+  // The turns follow once the headline has been painted and the comparison below it comes near the screen.
+  const painted = useAfterPaint(!!headlineIn);
+  const [detailRef, detailNear] = useWhenNear(painted, 2_500, 150);
+  const detailGo = painted && detailNear;
+  const turns = useModelTurns(scope, needTurns || detailGo);
+  const previous = useModelTurns(prevScope, !!before && needTurns);
+  // Threads say which ones are sub-agents, which is what tells delegated work from turns a person started.
+  const threads = useThreads({ project: f.project, instance: f.instance, status: f.status }, needTurns || detailGo);
+  const projects = useProjects();
+  const resets = useQuota('quota/resets');
 
   const childThreads = useMemo(() => new Set((threads.data?.rows ?? []).filter((t) => t.type === 'child').map((t) => t.source_id)), [threads.data]);
   // Until the threads are in, a split by who started a turn cannot be made, so it waits rather than guessing.
   const whoReady = who === 'all' || !!threads.data;
   const keep = useMemo(() => whoFilter(who, childThreads), [who, childThreads]);
-  const rows = useMemo(() => (whoReady ? (turns.data?.rows ?? []).filter(keep) : []), [turns.data, keep, whoReady]);
+  const detailRows = useMemo(() => (whoReady ? (turns.data?.rows ?? []).filter(keep) : []), [turns.data, keep, whoReady]);
+  const dayCells = useMemo(() => (daysQ.rows ? harnessCells(daysQ.rows) : []), [daysQ.rows]);
+  // The weighted day rows stand in for the turns wherever only harness, day and amount matter.
+  const rows = needTurns ? detailRows : dayCells;
   const prevRows = useMemo(() => (whoReady ? (previous.data?.rows ?? []).filter(keep) : []), [previous.data, keep, whoReady]);
 
-  const totals = useMemo(() => harnessTotals(rows, measure), [rows, measure]);
+  const totals = useMemo(() => {
+    if (needTurns || !totalsQ?.data) return harnessTotals(rows, measure);
+    return totalsQ.data.map((r) => ({ key: r.harness, value: measure === 'turns' ? r.turns : r.total_tokens ?? 0, turns: r.turns }))
+      .filter((r) => r.value > 0).sort((x, y) => y.value - x.value || x.key.localeCompare(y.key));
+  }, [needTurns, totalsQ?.data, rows, measure]);
   const all = totals.reduce((s, t) => s + t.value, 0);
   const keys = totals.map((t) => t.key);
 
@@ -60,8 +91,22 @@ export default function Harnesses() {
   const daily = useMemo(() => balanceByDay(rows, a, b, measure, timezone), [rows, a, b, measure, timezone]);
   const span = daily.length > SMOOTH_AFTER_DAYS ? SMOOTH_DAYS : 1;
   const days = useMemo(() => (span === 1 ? daily : balanceByDay(rows, a, b, measure, timezone, span)), [daily, span, rows, a, b, measure, timezone]);
-  const shares = useMemo(() => balanceShares(rows, a, b, measure), [rows, a, b, measure]);
-  const prevShares = useMemo(() => (before ? balanceShares(prevRows, a, b, measure) : null), [before, prevRows, a, b, measure]);
+  // The pair's shares come from the per-harness totals, so the headline does not wait for the days.
+  const shares = useMemo(() => {
+    if (needTurns || !totalsQ?.data) return balanceShares(rows, a, b, measure);
+    const pick = (k: string) => { const r = totalsQ.data!.find((x) => x.harness === k); return r ? (measure === 'turns' ? r.turns : r.total_tokens ?? 0) : 0; };
+    const sa = pick(a), sb = pick(b);
+    return sa + sb ? { a: sa / (sa + sb), b: sb / (sa + sb) } : null;
+  }, [needTurns, totalsQ?.data, rows, a, b, measure]);
+  // The day series follows the totals; until it is in, the charts it draws keep their place.
+  const daysPending = !needTurns && !daysQ.rows && !daysQ.isError;
+  const prevShares = useMemo(() => {
+    if (!before) return null;
+    if (needTurns) return balanceShares(prevRows, a, b, measure);
+    const pick = (k: string) => { const r = prevTotalsQ?.data?.find((x) => x.harness === k); return r ? (measure === 'turns' ? r.turns : r.total_tokens ?? 0) : 0; };
+    const sa = pick(a), sb = pick(b);
+    return prevTotalsQ?.data && sa + sb ? { a: sa / (sa + sb), b: sb / (sa + sb) } : null;
+  }, [before, needTurns, prevRows, prevTotalsQ?.data, a, b, measure]);
   // A day read on one pair means nothing on another, so changing the pair, the measure or who started it lets go of it.
   const pairKey = `${a}|${b}|${measure}|${who}|${days.length}`;
   const [held, setHeld] = useState<{ key: string; i: number } | null>(null);
@@ -75,12 +120,12 @@ export default function Harnesses() {
       const at = Date.parse(h.first_hit_at);
       return (!f.since || at >= Date.parse(f.since)) && (!f.until || at <= Date.parse(f.until));
     });
-    return limitEpisodes(hits, rows, a, b, measure, now);
-  }, [resets.data, rows, a, b, measure, f.since, f.until]); // eslint-disable-line react-hooks/exhaustive-deps
+    return limitEpisodes(hits, detailRows, a, b, measure, now);
+  }, [resets.data, detailRows, a, b, measure, f.since, f.until]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const stats = useMemo(() => harnessStats(rows, childThreads), [rows, childThreads]);
-  const byProject = useMemo(() => harnessByProject(rows, measure), [rows, measure]);
-  const byHour = useMemo(() => harnessByHour(rows, measure, timezone), [rows, measure, timezone]);
+  const stats = useMemo(() => harnessStats(detailRows, childThreads), [detailRows, childThreads]);
+  const byProject = useMemo(() => harnessByProject(detailRows, measure), [detailRows, measure]);
+  const byHour = useMemo(() => harnessByHour(detailRows, measure, timezone), [detailRows, measure, timezone]);
   const projectName = useMemo(() => {
     const names = new Map((projects.data ?? []).map((p) => [p.source_id, repairText(String(p.data?.name ?? p.source_id))]));
     return (id: string) => (id === 'none' ? 'No project' : names.get(id) ?? 'Project not imported');
@@ -108,7 +153,9 @@ export default function Harnesses() {
   // How far the balance moved since the same length of time just before. Each side counts its own two harnesses only.
   const moved = !focus && shares && prevShares ? (shares.a - prevShares.a) * 200 : null;
   const beforeDays = before ? Math.round((Date.parse(before.until) - Date.parse(before.since)) / 86_400_000) : 0;
-  const query = !whoReady ? threads : turns;
+  const query = needTurns ? (!whoReady ? threads : turns) : rollupFailed ? turns : totalsQ;
+  // The turns behind the comparison, projects and hours, which follow the headline.
+  const detail = !whoReady ? threads : turns;
 
   return (
     <>
@@ -156,12 +203,13 @@ export default function Harnesses() {
                   </div>
                   <Side id={b} share={shown?.b} end />
                 </div>
-                {days.length > 1
+                {daysPending ? <Skeleton height="clamp(12rem, 30vw, 19rem)" label="Loading the daily balance" />
+                  : days.length > 1
                   ? <BalanceChart days={days} a={a} b={b} tz={timezone} gaps={gapRuns(daily)} episodes={episodes} hover={hover} onHover={setHover} show={show} />
                   : <p className="fine">The balance needs at least two days with {unit} from either harness. Widen the time range.</p>}
                 <p className="balance-foot fine">
                   <span>{episodes.length ? '▾ a limit was reached' : ''}</span>
-                  <span>{harnessName(a)} led {fmtInt(aDays)} days, {harnessName(b)} {fmtInt(bDays)}</span>
+                  <span>{daysPending ? '' : `${harnessName(a)} led ${fmtInt(aDays)} days, ${harnessName(b)} ${fmtInt(bDays)}`}</span>
                 </p>
               </Panel>
               <Panel className="grow-1" title="All harnesses" sub={`Share of all ${unit} in this window`} hint="Tokens count only turns that reported a complete total. Session-log hours add tokens, never turns.">
@@ -177,23 +225,30 @@ export default function Harnesses() {
               </Panel>
             </div>
 
-            <Panel title="How they compare" hint="Per harness, over the turns in this view. Medians, so one huge turn does not set the number." flush>
-              <CompareTable stats={stats} />
+            <div className="wide-row">
+            <Panel ref={detailRef} className="wide-lead" title="How they compare" hint="Per harness, over the turns in this view. Medians, so one huge turn does not set the number." flush>
+              <Async query={detail as typeof turns} skeleton={<SkeletonRows rows={3} label="Loading the comparison" />} compact>{() => <CompareTable stats={stats} />}</Async>
             </Panel>
 
             {episodes.length > 0 && <LimitPanel episodes={episodes} a={a} b={b} tz={timezone} />}
+            </div>
 
+            <div className="wide-row">
             <div className="split">
               <Panel className="grow-2" title="By project" sub={`Each project's ${unit}, split by harness`}>
                 <Legend items={keys.map((k) => ({ label: harnessName(k), color: harnessColor(k) }))} />
-                <ProjectSplits rows={byProject.slice(0, PROJECTS_SHOWN)} name={projectName} show={show} order={keys} />
-                {byProject.length > PROJECTS_SHOWN && <p className="fine">{fmtInt(byProject.length - PROJECTS_SHOWN)} more projects not shown</p>}
+                <Async query={detail as typeof turns} skeleton={<SkeletonRows rows={4} label="Loading projects" />} compact>{() => (
+                  <>
+                    <ProjectSplits rows={byProject.slice(0, PROJECTS_SHOWN)} name={projectName} show={show} order={keys} />
+                    {byProject.length > PROJECTS_SHOWN && <p className="fine">{fmtInt(byProject.length - PROJECTS_SHOWN)} more projects not shown</p>}
+                  </>
+                )}</Async>
               </Panel>
               <ChartPanel
                 className="grow-1"
                 title="By hour of day"
                 sub="In the display timezone"
-                chart={<StackedDays legendFirstOnTop rows={hourRows} series={series} height={220} compactValues={measure === 'tokens'} />}
+                chart={detail.data ? <StackedDays legendFirstOnTop rows={hourRows} series={series} height={220} compactValues={measure === 'tokens'} /> : <Async query={detail as typeof turns} skeleton={<Skeleton height="220px" label="Loading hours" />} compact>{() => null}</Async>}
                 table={<StackTable rows={hourRows} series={series} first="Hour" />}
               />
             </div>
@@ -201,9 +256,10 @@ export default function Harnesses() {
             <ChartPanel
               title={`${measure === 'turns' ? 'Turns' : 'Tokens'} per ${stack.unit}, by harness`}
               sub={stack.unit === 'week' ? 'Weeks start on Monday, in the display timezone' : 'In the display timezone'}
-              chart={<StackedDays legendFirstOnTop rows={stack.rows} series={series} compactValues={measure === 'tokens'} />}
+              chart={daysPending ? <Skeleton height="260px" label="Loading turns per day" /> : <StackedDays legendFirstOnTop rows={stack.rows} series={series} compactValues={measure === 'tokens'} />}
               table={<StackTable rows={stack.rows} series={series} first={stack.unit === 'week' ? 'Week of' : 'Day'} />}
             />
+            </div>
           </>
         )}
       </Async>

@@ -48,12 +48,13 @@ export default function Storage() {
         </Panel>
       )}
       {s?.scope_reason && <p className="fine" role="status">{s.scope_reason}</p>}
-      {storage.isPending ? <Skeleton height="6rem" label="Loading storage" /> : (
+      {/* The row is drawn while loading too, with the same lines, so nothing below moves when the sizes arrive. */}
+      {(
       <StatRow label="Storage summary">
           <Stat label="Current records" value={countsFailed ? <NotLoaded /> : countsKnown ? fmtInt(records) : '…'} sub={countsKnown ? `${fmtInt(rows.length)} record kinds` : undefined} />
-          <Stat label="History" value={s?.oldest_at && s?.newest_at ? `${fmtInt(Math.max(1, Math.round((Date.parse(s.newest_at) - Date.parse(s.oldest_at)) / 86_400_000)))} days` : size(storage.isError, 'Unknown')} sub={s?.oldest_at ? `since ${fmtDay(s.oldest_at, timezone)}` : undefined} />
-          <Stat label="Database size" value={isKnown(s?.duckdb_bytes) ? fmtBytes(s.duckdb_bytes) : size(storage.isError)} sub={scoped ? 'Installation-wide' : s?.capture_source ? `Source ${s.capture_source}` : undefined} />
-          <Stat label="Redacted text" value={isKnown(redacted) ? `${fmtCompact(redacted)} chars` : size(storage.isError)} sub={isKnown(normalized) && isKnown(redacted) && normalized ? `about ${Math.round((redacted / normalized) * 100)}% of the ${fmtCompact(normalized)} chars stored` : undefined} />
+          <Stat label="History" value={storage.isPending ? '…' : s?.oldest_at && s?.newest_at ? `${fmtInt(Math.max(1, Math.round((Date.parse(s.newest_at) - Date.parse(s.oldest_at)) / 86_400_000)))} days` : size(storage.isError, 'Unknown')} sub={s?.oldest_at ? `since ${fmtDay(s.oldest_at, timezone)}` : undefined} />
+          <Stat label="Database size" value={storage.isPending ? '…' : isKnown(s?.duckdb_bytes) ? fmtBytes(s.duckdb_bytes) : size(storage.isError)} sub={scoped ? 'Installation-wide' : s?.capture_source ? `Source ${s.capture_source}` : undefined} />
+          <Stat label="Redacted text" value={storage.isPending ? '…' : isKnown(redacted) ? `${fmtCompact(redacted)} chars` : size(storage.isError)} sub={isKnown(normalized) && isKnown(redacted) && normalized ? `about ${Math.round((redacted / normalized) * 100)}% of the ${fmtCompact(normalized)} chars stored` : undefined} />
         </StatRow>
       )}
       <div className="split">

@@ -32,47 +32,97 @@ export function quotaTrack(readings: QuotaReading[], from: number, until: number
   else if (observedUntil > last.at) segments.at(-1)!.push({ ...last, at: observedUntil });
   return { segments, gaps };
 }
-export interface Pace {
-  /** Percentage points used per hour over the readings looked at. */
-  perHour: number;
-  /** How far back the readings reach, so the projection can say what it is based on. */
-  basisMs: number;
-  /** When nothing would be left at this pace, or null when it would last until its reset. */
-  fullAt: number | null;
+/** One point of the service's forecast, as percentages used: the expected figure and a heuristic band around it. */
+export interface ForecastPoint { at: number; used: number; lower: number; upper: number }
+/**
+ * The service's projection of one window (`forecast` on /quota/current and /quota/live). Null when the window has expired
+ * or the readings needed to project it are missing, which is said as "no forecast", never as a figure.
+ */
+export interface Forecast {
+  asOf: number;
+  current: number;
+  at1h: ForecastPoint | null;
+  at3h: ForecastPoint | null;
+  atReset: ForecastPoint | null;
+  /** When the projection crosses the limit before the reset, or null when it does not (or already has). */
+  limitHitAt: number | null;
+  /** Whether fresh, sustained use backs a warning within two hours and before the reset. */
+  supported: boolean;
+  /** The crossing at a faster (earliest) and slower (latest) pace; latest is null when the slower pace lasts to the reset. */
+  limitBand: { earliest: number; latest: number | null } | null;
+  /** The smoothed recent pace carried through the reset, as percent used (capped at 100), or null without a pace. */
+  ifPace: number | null;
+  samples: number | null;
+  historicalWindows: number | null;
 }
+
+const point = (v: unknown): ForecastPoint | null => {
+  if (!v || typeof v !== 'object') return null;
+  const r = v as Record<string, unknown>;
+  const at = time(r.at); const used = num(r.used_percentage);
+  if (at === null || used === null) return null;
+  return { at, used, lower: num(r.lower_used_percentage) ?? used, upper: num(r.upper_used_percentage) ?? used };
+};
+
+export function readForecast(v: unknown): Forecast | null {
+  if (!v || typeof v !== 'object') return null;
+  const r = v as Record<string, unknown>;
+  const asOf = time(r.as_of);
+  const current = num(r.current_used_percentage);
+  if (asOf === null || current === null) return null;
+  const coverage = (r.coverage && typeof r.coverage === 'object' ? r.coverage : {}) as Record<string, unknown>;
+  return {
+    asOf, current,
+    at1h: point(r.at_1h), at3h: point(r.at_3h), atReset: point(r.at_reset),
+    limitHitAt: time(r.limit_hit_at),
+    supported: r.limit_hit_supported === true,
+    limitBand: (() => {
+      const b = (r.limit_hit_band && typeof r.limit_hit_band === 'object' ? r.limit_hit_band : null) as Record<string, unknown> | null;
+      const earliest = b ? time(b.earliest_at) : null;
+      return earliest === null ? null : { earliest, latest: b ? time(b.latest_at) : null };
+    })(),
+    ifPace: num(r.if_pace_continues_at_reset_used_percentage),
+    samples: num(coverage.samples),
+    historicalWindows: num(coverage.historical_windows),
+  };
+}
+
+/** A forecast point as what would be left: the band turns round, because more used is less left. */
+export const leftBand = (p: ForecastPoint) => ({ left: leftOf(p.used), low: leftOf(p.upper), high: leftOf(p.lower) });
+
+/** A warning the service stands behind: the limit is hit before the reset, still ahead, and backed by sustained use. */
+export const warns = (f: Forecast | null, now: number): f is Forecast & { limitHitAt: number } => !!f && f.supported && f.limitHitAt !== null && f.limitHitAt > now;
 
 /**
- * The pace of one quota window, from its own recent readings only. A reading from another reset belongs to another window and is never mixed in.
- * It looks back a fifth of the window, at least an hour and at most a day, and needs readings spanning a quarter of that to say anything.
- * Agents can report a slightly older figure now and then, so the highest reading so far is taken as what is used; within one window use never goes down.
- * This is a projection of recent use, not a reading, and is always labelled as one.
+ * "If you keep going like this", for one running window, as data the Quota page words. A limit time is never a promise:
+ * it comes with how far a faster or slower pace would move it, rounded to five minutes. A measurement of the forecast
+ * found the one-hour level within five points 60–68% of the time while the exact crossing time was often off.
  */
-export function quotaPace(readings: QuotaReading[], windowMinutes: number | null, resetAt: number | null, now: number): Pace | null {
-  const look = Math.min(24 * HOUR, Math.max(HOUR, ((windowMinutes ?? 300) * MINUTE) / 5));
-  let own = readings
-    .filter((r) => r.at <= now && (resetAt === null || r.resetAt === null || Math.abs(r.resetAt - resetAt) <= 5 * MINUTE))
-    .sort((a, b) => a.at - b.at);
-  // Without a reset time, a large drop is the only sign of a reset, so only what follows the last one counts.
-  if (resetAt === null) {
-    let cut = 0;
-    for (let i = 1; i < own.length; i++) if (own[i].used < own[i - 1].used - 5) cut = i;
-    own = own.slice(cut);
-  }
-  own = own.filter((r) => r.at >= now - look);
-  if (own.length < 2) return null;
-  const first = own[0];
-  const last = own[own.length - 1];
-  const basisMs = last.at - first.at;
-  if (basisMs < Math.max(15 * MINUTE, look / 4)) return null;
-  const used = Math.max(...own.map((r) => r.used));
-  const perHour = ((used - first.used) / basisMs) * HOUR;
-  if (perHour <= 0) return { perHour: 0, basisMs, fullAt: null };
-  const fullAt = last.at + ((100 - used) / perHour) * HOUR;
-  return { perHour, basisMs, fullAt: resetAt !== null && fullAt >= resetAt ? null : fullAt };
-}
+export type KeepGoing =
+  | { kind: 'none' }
+  | { kind: 'reached'; used: number }
+  | { kind: 'hit'; used: number; at: number; give: number | null; earliest: number | null; latest: number | null; projected: ForecastPoint | null }
+  | { kind: 'maybe'; used: number; at: number; projected: ForecastPoint | null }
+  | { kind: 'lasts'; used: number; projected: ForecastPoint | null; pace: number | null };
 
-/** A short span for a label: minutes under an hour and a half, whole hours above. */
-export const spanText = (ms: number) => (ms < 90 * MINUTE ? `${Math.max(1, Math.round(ms / MINUTE))}m` : `${Math.round(ms / HOUR)}h`);
+const FIVE = 5 * MINUTE;
+export function keepGoing(f: Forecast | null, used: number | null, now: number): KeepGoing {
+  if (!f) return { kind: 'none' };
+  const current = Math.max(used ?? f.current, f.current);
+  if (current >= 100) return { kind: 'reached', used: 100 };
+  const projected = f.atReset;
+  if (warns(f, now)) {
+    const at = f.limitHitAt;
+    const earliest = f.limitBand?.earliest ?? null;
+    const latest = f.limitBand?.latest ?? null;
+    // How far either pace moves the time; open-ended when the slower pace never reaches the limit before the reset.
+    const spread = latest === null ? (earliest === null ? null : at - earliest) : Math.max(at - (earliest ?? at), latest - at);
+    const give = spread === null ? null : Math.max(FIVE, Math.ceil(spread / FIVE) * FIVE);
+    return { kind: 'hit', used: current, at, give: latest === null ? null : give, earliest, latest, projected };
+  }
+  if (f.limitHitAt !== null && f.limitHitAt > now) return { kind: 'maybe', used: current, at: f.limitHitAt, projected };
+  return { kind: 'lasts', used: current, projected, pace: f.ifPace };
+}
 
 type Row = Record<string, unknown>;
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
@@ -100,6 +150,8 @@ export interface QuotaWindow {
   minutes: number | null;
   /** When this figure was read, by T3 or by the agent itself. */
   readAt: number | null;
+  /** The service's projection for this window, or null when it has none. */
+  forecast: Forecast | null;
 }
 export interface ResetCredits { available: number | null; nextExpiresAt: number | null; options: { label: string; description: string | null; available: number | null; expiresAt: number | null }[] }
 export interface QuotaCard {
@@ -134,6 +186,7 @@ export function quotaCards(current: Row[], live: Row[], harnessOf: (key: string)
     resetAt: time(r.reset_at),
     minutes: num(r.window_minutes),
     readAt: time(r.sampled_at),
+    forecast: readForecast(r.forecast),
   });
   const cards: QuotaCard[] = [];
   const silent: SilentHarness[] = [];
@@ -154,10 +207,13 @@ export function quotaCards(current: Row[], live: Row[], harnessOf: (key: string)
     const checkedAt = time(h.checked_at);
     const own = new Map((stored.get(key) ?? []).map((r) => [String(r.window), r]));
     const list = windows.length ? windows.map((w): QuotaWindow => {
-      const mine: QuotaWindow = { window: String(w.window), label: text(w.label), used: num(w.used_percentage), resetAt: time(w.reset_at), minutes: num(w.window_minutes), readAt: checkedAt };
+      const mine: QuotaWindow = { window: String(w.window), label: text(w.label), used: num(w.used_percentage), resetAt: time(w.reset_at), minutes: num(w.window_minutes), readAt: checkedAt, forecast: readForecast(w.forecast) };
       const theirs = own.get(mine.window);
       const other = theirs ? fromStored(theirs) : null;
-      return other && other.readAt !== null && (mine.readAt === null || other.readAt > mine.readAt) ? { ...other, label: mine.label } : mine;
+      // The figure is the newer reading; the forecast is the newer projection, whichever answer carried it.
+      const chosen = other && other.readAt !== null && (mine.readAt === null || other.readAt > mine.readAt) ? { ...other, label: mine.label } : mine;
+      const forecasts = [mine.forecast, other?.forecast ?? null].filter((f): f is Forecast => f !== null).sort((a, b) => b.asOf - a.asOf);
+      return { ...chosen, forecast: forecasts[0] ?? null };
     }) : [...own.values()].map(fromStored);
     const c = (h.credits ?? null) as Row | null;
     cards.push({

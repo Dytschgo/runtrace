@@ -1,10 +1,11 @@
 import { sourceKey } from './entities';
 import { hasTurnUsage } from './entities';
-import { useCallback, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { tokensByKey, type ThreadTokens, type ToolCoverage, type ToolStat, type ToolSummary } from './analytics';
 import { getEntities, getJson, scanHourly, scanPages } from './api';
 import type { CollectorHealth } from './collection';
+import { costPollInterval, parseCostProgress, progressSignature, type CostProgress } from './costProgress';
 import { toAgent, toThread, toTool, toTurn, type TurnRow } from './entities';
 import { apiParams, resolveFilters, type Filters, DEFAULT_RANGE } from './filters';
 import { fromQueries, type Load, type LoadState } from './load';
@@ -199,7 +200,12 @@ export function useLiveTurns(f: Pick<Filters, 'project' | 'instance' | 'status'>
       const inHistory = new Set((all.data?.rows ?? recent.data?.rows ?? []).map((t) => t.id));
       const kept = (queryClient.getQueryData<TurnRow[]>(tailKey) ?? []).filter((t) => !inHistory.has(t.id));
       const known = new Set([...inHistory, ...kept.map((t) => t.id)]);
-      if (fresh.length >= TAIL && !fresh.some((t) => known.has(t.id))) void all.refetch();
+      // A gap can only be judged against rows already read: with the history still on its way (or the recent days
+      // empty) the newest page overlaps nothing yet, and asking for the history again would read it twice.
+      if (fresh.length >= TAIL && inHistory.size > 0 && !fresh.some((t) => known.has(t.id))) {
+        if (all.data) void all.refetch();
+        else void recent.refetch();
+      }
       const merged = new Map(kept.map((t) => [t.id, t]));
       for (const t of fresh) merged.set(t.id, t);
       return [...merged.values()];
@@ -422,4 +428,84 @@ export function useToolHours(f: Filters, enabled = true) {
     refetchInterval: liveEvery(f),
     queryFn: ({ signal }) => scanHourly<ToolHour>(params, signal, 'usage/tool-hours'),
   });
+}
+
+/** The overview's provider-turn row: cost totals, their parts and how many turns each pricing status covers. */
+export function useCostOverview(f: Filters) {
+  const params = apiParams('overview', f);
+  return useQuery({
+    queryKey: ['overview-raw', params.toString()],
+    placeholderData: keepPreviousData,
+    refetchInterval: liveEvery(f),
+    queryFn: async ({ signal }) => (await getJson<Envelope<KindCount & Record<string, unknown>>>('overview', params, signal)).data?.find((r) => r.kind === 'model_turn') ?? null,
+  });
+}
+
+/** Every provider turn in scope counted by pricing status, including the ones with no usage or no model. */
+export function useCostCoverage(f: Filters) {
+  const params = apiParams('cost/coverage', f);
+  return useQuery({
+    queryKey: ['cost/coverage', params.toString()],
+    placeholderData: keepPreviousData,
+    refetchInterval: liveEvery(f),
+    queryFn: async ({ signal }) => (await getJson<Envelope<{ cost_status: string; count: number }>>('cost/coverage', params, signal)).data ?? [],
+  });
+}
+
+export interface PriceRate { model: string; provider: string; effective_from: string; retrieved_at?: string; source?: string; usd_per_million: Record<string, number>; long_context?: { min_input_tokens: number; usd_per_million: Record<string, number> } }
+export interface PriceCatalog { version?: string; currency?: string; rates?: PriceRate[]; billing?: Record<string, unknown> }
+/** The versioned price catalog the service values turns with. It changes only with a release, so it is read once. */
+export function usePrices(enabled = true) {
+  return useQuery({ queryKey: ['cost/prices'], enabled, staleTime: Infinity, queryFn: ({ signal }) => getJson<PriceCatalog>('cost/prices', undefined, signal) });
+}
+
+/** What one thread cost: its turns, tool calls and runs with attempts, newest first, and a summary of the whole thread. */
+export function useThreadCost(id: string, f: Pick<Filters, 'instance'>, enabled = true) {
+  const params = apiParams('cost/thread', f, { limit: 500 });
+  return useQuery({
+    queryKey: ['thread-cost', id, params.toString()],
+    enabled,
+    queryFn: ({ signal }) => getJson<import('./cost').ThreadCost>(`threads/${encodeURIComponent(id)}/cost`, params, signal),
+  });
+}
+
+/** True a moment after the page has loaded and gone quiet, so a request that is not needed for the first paint waits for it. */
+export function useAfterLoad(delayMs = 1_500): boolean {
+  const [go, setGo] = useState(false);
+  useEffect(() => {
+    if (go) return;
+    let timer = 0;
+    const start = () => { timer = window.setTimeout(() => setGo(true), delayMs); };
+    if (document.readyState === 'complete') start();
+    else addEventListener('load', start, { once: true });
+    return () => { removeEventListener('load', start); window.clearTimeout(timer); };
+  }, [go, delayMs]);
+  return go;
+}
+
+/**
+ * Progress of the service's scan for exact per-request costs. Read after the page has loaded, every 15 s while it runs and
+ * not at all once it is done, while the tab is hidden, or when the service has no such route (an older service answers
+ * 400, 404 or 405, or a page that is not JSON); those read as null. `lastMoved` is when the committed files last changed.
+ */
+export function useCostProgress(enabled: boolean) {
+  const loaded = useAfterLoad();
+  const query = useQuery<CostProgress | null>({
+    queryKey: ['cost/progress'],
+    enabled: enabled && loaded,
+    retry: false,
+    staleTime: 10_000,
+    refetchOnWindowFocus: true,
+    refetchInterval: (q) => costPollInterval(q.state.data),
+    queryFn: async ({ signal }) => {
+      const res = await fetch('/api/v1/cost/progress', { signal, headers: { Accept: 'application/json' } });
+      if (res.status === 400 || res.status === 404 || res.status === 405) return null;
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      try { return parseCostProgress(await res.json()); } catch { return null; }
+    },
+  });
+  const moved = useRef<{ sig: string; at: number }>({ sig: '', at: 0 });
+  const sig = progressSignature(query.data);
+  if (sig && moved.current.sig !== sig) moved.current = { sig, at: query.dataUpdatedAt || Date.now() };
+  return { progress: query.data ?? null, lastMoved: sig ? moved.current.at : undefined, query };
 }

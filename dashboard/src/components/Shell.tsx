@@ -4,7 +4,7 @@ import { isTypingTarget } from '../lib/keys';
 import { useIsFetching, useQueryClient } from '@tanstack/react-query';
 import {
   Activity, CalendarDays, CircleGauge, Cpu, Database, Filter, FolderKanban, Keyboard, LayoutDashboard, MessagesSquare,
-  Network, RefreshCw, Scale, Search, Settings as SettingsIcon, ShieldCheck, Wrench, X, Folder } from 'lucide-react';
+  Network, RefreshCw, Coins, Scale, Search, Settings as SettingsIcon, ShieldCheck, Wrench, X, Folder } from 'lucide-react';
 import { useCollectorReadiness, useFilters, useHealth, useLatestRecord, useMinute, useModels, useProjects, useQuota, useThreads, useUsage } from '../lib/data';
 import { collectionNotice } from '../lib/collection';
 import { QUOTA_LOW } from '../lib/quota';
@@ -15,6 +15,7 @@ import { useSettings } from '../lib/settings';
 import { applyPatch, CHORDS, focusRequest, PAGES, pushSearch, useUrl, type PageName } from '../lib/url';
 import { Logo } from './Logo';
 import { UpdateNotice } from './UpdateNotice';
+import { CostProgressNotice } from './CostProgressNotice';
 import { TimeSlider } from './TimeSlider';
 import { AppLink, Segmented, SelectField } from './ui';
 
@@ -24,6 +25,7 @@ const NAV: { page: PageName; icon: ReactNode; gap?: boolean }[] = [
   { page: 'Models', icon: <Cpu size={16} /> },
   { page: 'Harnesses', icon: <Scale size={16} /> },
   { page: 'Projects', icon: <FolderKanban size={16} /> },
+  { page: 'Cost', icon: <Coins size={16} /> },
   { page: 'Threads', icon: <MessagesSquare size={16} />, gap: true },
   { page: 'Agent Trees', icon: <Network size={16} /> },
   { page: 'Tool Calls', icon: <Wrench size={16} /> },
@@ -59,8 +61,8 @@ function Nav() {
       const r = row.current;
       if (cur && r && r.scrollWidth > r.clientWidth) r.scrollLeft = cur.offsetLeft - (r.clientWidth - cur.offsetWidth) / 2;
     };
-    place();
-    if (typeof ResizeObserver !== 'function' || !row.current) return;
+    // The observer reports once the row is laid out, so placing the ink never forces a layout of its own.
+    if (typeof ResizeObserver !== 'function' || !row.current) { place(); return; }
     const ro = new ResizeObserver(place);
     ro.observe(row.current);
     return () => ro.disconnect();
@@ -277,6 +279,10 @@ export function Shell({ children }: { children: ReactNode }) {
   const readiness = useCollectorReadiness();
   const now = useMinute();
   const notice = collectionNotice(readiness.data?.collector, readiness.data?.poll_seconds, now);
+  // Hidden for this state until it changes, so a new problem is still shown.
+  const noticeKey = readiness.isError ? 'unavailable' : notice ? `${notice.state}|${notice.title}` : '';
+  const [dismissed, setDismissed] = useState<string | null>(() => { try { return sessionStorage.getItem('runtrace.noticeHidden'); } catch { return null; } });
+  useEffect(() => { try { if (dismissed) sessionStorage.setItem('runtrace.noticeHidden', dismissed); } catch { /* only a convenience */ } }, [dismissed]);
   const searchRef = useRef<HTMLInputElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const [help, setHelp] = useState(false);
@@ -327,7 +333,7 @@ export function Shell({ children }: { children: ReactNode }) {
 
   return (
     <div className="shell" data-density={density}>
-      <a className="skip-link" href="#content" onClick={(e) => { e.preventDefault(); mainRef.current?.querySelector<HTMLElement>('[data-page-title]')?.focus(); }}>Skip to content</a>
+      <a className="skip-link" href="#content" onClick={(e) => { e.preventDefault(); focusTitle(mainRef.current); }}>Skip to content</a>
       <header className="sticky-head">
         <Topbar searchRef={searchRef} />
         <FilterBar />
@@ -339,13 +345,19 @@ export function Shell({ children }: { children: ReactNode }) {
             <button type="button" className="link-btn" onClick={() => health.refetch()}>Check again</button>
           </div>
         )}
-        {!health.isError && (notice || readiness.isError) && <div className="collector-notice" role="status">
+        {/* It floats over the foot of the window rather than pushing the page down when it arrives after the page drew. */}
+        <div className="notice-stack">
+        {!health.isError && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
           <strong>{readiness.isError ? 'Collection status is unavailable.' : notice?.title}</strong>
           <span>{readiness.isError ? 'The service is reachable, but its collector status could not be read.' : notice?.detail}</span>
           {notice?.lastSync && <span>Last successful read {fmtDateTime(notice.lastSync, timezone)}.</span>}
           <AppLink href={hrefPage('Data Quality')}>Collection details</AppLink>
           <button type="button" className="link-btn" onClick={() => readiness.refetch()}>Check again</button>
+          <button type="button" className="icon-btn collector-close" aria-label="Hide this notice" title="Hide this notice" onClick={() => setDismissed(noticeKey)}><X size={14} aria-hidden="true" /></button>
         </div>}
+        {/* Only where cost or token figures depend on the scan: Cost, the Overview and a thread's "why was this expensive". */}
+        {!health.isError && <CostProgressNotice enabled={page === 'Cost' || page === 'Overview' || (page === 'Threads' && !!threadId)} />}
+        </div>
         <div className="page" key={page}>{children}</div>
       </main>
       {/* Outside main, so it is the page's footer landmark rather than part of the content. */}
@@ -357,4 +369,11 @@ export function Shell({ children }: { children: ReactNode }) {
       <ShortcutsDialog open={help} onClose={() => setHelp(false)} />
     </div>
   );
+}
+
+/** Moves focus to the page's heading, waiting a few frames for a page that is still being drawn. */
+function focusTitle(main: HTMLElement | null, frames = 60) {
+  const title = main?.querySelector<HTMLElement>('[data-page-title]');
+  if (title) { title.focus(); return; }
+  if (frames > 0) requestAnimationFrame(() => focusTitle(main, frames - 1));
 }

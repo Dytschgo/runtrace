@@ -9,12 +9,29 @@ export class ApiError extends Error {
   }
 }
 
+declare global { interface Window { __rtEarly?: Record<string, Promise<Response>> } }
+
+/** How long after the page opened an answer read ahead is still fresh enough to use. */
+const EARLY_FRESH_MS = 20_000;
+
+/**
+ * Early data: index.html asks for the opened page's first reads before the app has loaded (dashboard/early.js). Each
+ * answer is taken once, by its exact URL, while the page is new; anything else is fetched as usual.
+ */
+export function takeEarly(url: string): Promise<Response> | null {
+  const early = typeof window === 'undefined' ? undefined : window.__rtEarly;
+  const answer = early?.[url];
+  if (!answer) return null;
+  delete early[url];
+  return performance.now() < EARLY_FRESH_MS ? answer : null;
+}
+
 export async function getJson<T>(route: string, params?: URLSearchParams, signal?: AbortSignal): Promise<T> {
   const qs = params?.toString();
   const url = `/api/v1/${route}${qs ? `?${qs}` : ''}`;
   let res: Response;
   try {
-    res = await fetch(url, { signal, headers: { Accept: 'application/json' } });
+    res = await (takeEarly(url) ?? fetch(url, { signal, headers: { Accept: 'application/json' } }));
   } catch (e) {
     if ((e as Error).name === 'AbortError') throw e;
     throw new ApiError('offline', 'The local analytics service is not responding.');
@@ -150,4 +167,26 @@ export function toCsv(headers: string[], rows: (string | number | null | undefin
     return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
   };
   return [headers, ...rows].map((r) => r.map(cell).join(',')).join('\r\n');
+}
+
+/**
+ * Sends JSON to a route that changes something (the budget routes). A refusal the service explains (4xx with an error
+ * message) is passed on in its own words, because the person can fix it.
+ */
+export async function sendJson<T>(method: 'PUT' | 'POST' | 'DELETE', route: string, body: unknown): Promise<T> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/v1/${route}`, body === undefined ? { method, headers: { Accept: 'application/json' } } : { method, headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+  } catch {
+    throw new ApiError('offline', 'The local analytics service is not responding.');
+  }
+  let json: unknown = null;
+  try { json = await res.json(); } catch { /* the status says enough */ }
+  if (!res.ok) {
+    const message = (json as { error?: { message?: string } } | null)?.error?.message ?? (json as { reason?: string } | null)?.reason;
+    if (res.status === 403) throw new ApiError('forbidden', 'The service only accepts changes from its own dashboard on this computer.', 403);
+    if (res.status >= 400 && res.status < 500) throw new ApiError('invalid', message ?? `The service refused this (HTTP ${res.status}).`, res.status);
+    throw new ApiError('server', message ?? `The service could not do this (HTTP ${res.status}).`, res.status);
+  }
+  return json as T;
 }

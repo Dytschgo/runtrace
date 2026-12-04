@@ -11,6 +11,7 @@ const pages: Record<PageName, ComponentType> = {
   Models: lazy(() => import('./pages/Models')),
   Harnesses: lazy(() => import('./pages/Harnesses')),
   Projects: lazy(() => import('./pages/Projects')),
+  Cost: lazy(() => import('./pages/Cost')),
   Threads: lazy(() => import('./pages/Threads')),
   'Agent Trees': lazy(() => import('./pages/AgentTrees')),
   'Tool Calls': lazy(() => import('./pages/ToolCalls')),

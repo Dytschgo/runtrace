@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ModelName } from '../components/model';
 import { Efficiency } from '../components/Efficiency';
+import { ThreadCost } from '../components/ThreadCost';
 import { useInfiniteQuery } from '@tanstack/react-query';
 import { ArrowLeft, ChevronRight, CornerDownRight, GitBranch, History, Network, Play } from 'lucide-react';
 import { DataTable, type Column } from '../components/DataTable';
@@ -133,13 +134,13 @@ function ThreadList() {
     { key: 'kids', header: 'Sub-agents', align: 'end', sort: (t) => t.kids, render: (t) => (t.kids ? <span className="kid-count"><Network size={12} aria-hidden="true" />{fmtInt(t.kids)}</span> : <span className="dim" aria-label="None">–</span>) },
     { key: 'started', header: 'Started', sort: (t) => treeOrder.get(sourceKey(t.instance_id, t.source_id)) ?? Date.parse(t.occurred_at), csv: (t) => t.occurred_at, render: (t) => <time dateTime={t.occurred_at}>{fmtShortDateTime(t.occurred_at, timezone)}</time> },
     { key: 'updated', header: 'Last update', className: 'hide-narrow', sort: (t) => t.updated_at, render: (t) => (t.updated_at ? <span title={fmtDateTime(t.updated_at, timezone)}>{fmtRelative(t.updated_at)}</span> : <span className="fine">Unknown</span>) },
-    { key: 'story', header: 'Play', render: (t) => <AppLink className="icon-btn" href={hrefPage('Threads', { id: t.source_id, instance: t.instance_id, story: '1' })} ariaLabel={`Play the story of ${t.title}`} title="Play the story"><Play size={14} aria-hidden="true" /></AppLink> },
-    { key: 'type', header: 'Type', csvOnly: true, sort: (t) => t.type, render: () => null },
-    { key: 'depth', header: 'Depth', csvOnly: true, sort: (t) => t.depth ?? null, render: () => null },
+    { key: 'type', header: 'Type', wide: true, sort: (t) => t.type, render: (t) => (t.type === 'child' ? 'Sub-agent' : 'Primary') },
+    { key: 'depth', header: 'Depth', wide: true, align: 'end', sort: (t) => t.depth ?? null, render: (t) => (t.type === 'child' ? fmtInt(t.depth ?? 0) : <span className="dim"><span aria-hidden="true">–</span><span className="sr-only">Not a sub-agent</span></span>) },
     { key: 'model', header: 'Model', csvOnly: true, sort: (t) => t.model, render: () => null },
     { key: 'branch', header: 'Branch', csvOnly: true, sort: (t) => t.branch, render: () => null },
     { key: 'project', header: 'Project', csvOnly: true, sort: (t) => projectName(t.instance_id, t.project_id), render: () => null },
-    { key: 'quality', header: 'Capture', csvOnly: true, sort: (t) => t.quality, render: () => null },
+    { key: 'quality', header: 'Capture', wide: true, sort: (t) => t.quality, render: (t) => <QualityBadge quality={t.quality} /> },
+    { key: 'story', header: 'Play', render: (t) => <AppLink className="icon-btn" href={hrefPage('Threads', { id: t.source_id, instance: t.instance_id, story: '1' })} ariaLabel={`Play the story of ${t.title}`} title="Play the story"><Play size={14} aria-hidden="true" /></AppLink> },
   ];
 
   if (isFuture(f)) return <NotYetPage title="Threads" />;
@@ -274,6 +275,9 @@ function ThreadDetail({ id }: { id: string }) {
           </dl>
         </section>
       )}
+
+      {/* Below the facts, so the page draws its heading and facts first and this fills its own space when it arrives. */}
+      <ThreadCost id={id} instance={f.instance} tz={timezone} />
 
       {children.length > 0 && (
         <DisclosurePanel title="Sub-agents" sub={`${plural(children.length, 'sub-agent')} recorded by this thread`}>

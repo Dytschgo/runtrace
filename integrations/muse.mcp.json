@@ -1,0 +1,10 @@
+{
+  "mcp_servers": {
+    "runtrace": {
+      "transport": "stdio",
+      "mode": "optional",
+      "command": "runtrace",
+      "args": ["mcp", "serve"]
+    }
+  }
+}

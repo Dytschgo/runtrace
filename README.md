@@ -59,7 +59,7 @@ Download the file for your system from the [latest release](https://github.com/D
 
 ![Activity: weekly rhythm heatmap and prompts per day](docs/screenshots/activity.png)
 
-There are also pages for harnesses, threads, tool calls, storage and data quality, plus search across everything Runtrace kept.
+There are also pages for harnesses, threads, tool calls, storage and data quality. The Cost page shows list-price estimates and pricing coverage. Thread detail shows which observed turns contributed to a thread's cost. Settings includes spend budgets and a headroom check.
 
 **Runtrace never shows a guess as a fact.** A value that wasn't recorded is drawn hatched instead of as zero. A total that is missing some turns is marked as a lower bound (≥). See [what the numbers mean](docs/metrics.md).
 
@@ -87,6 +87,10 @@ If the backup fails, the old version keeps running and nothing changes.
 
 From a terminal: `runtrace update --check` tells you whether there is a newer version, and `runtrace update` installs it. Running the install command again also updates. To turn the daily check off, set `check = false` under `[update]` in the settings file.
 
+An update keeps the previous executable alongside the installed one and backs up the database before starting the replacement. The replacement has 60 seconds to report ready with the expected version. The same process must stay ready for another 30 seconds. You can set `health_startup_seconds` and `health_grace_seconds` under `[update]` to change these times. If verification fails, Runtrace restores the previous executable. It uses the backup if the database, its write-ahead log, or a registered cold segment changed. It then restarts the previous version and checks readiness. The latest result is in `runtrace status --json` under `update.last`.
+
+After an interrupted update, `runtrace start` recovers the installation before starting the service. On Windows, the installed `start.ps1` can use the saved executable if the swap was interrupted. With an older launcher script, run `bin/runtrace.previous.exe start --config config/default.toml` from the install folder to recover.
+
 ### Nightly builds
 
 To try new work before it is released, install the [nightly build](https://github.com/Dytschgo/runtrace/releases/tag/nightly). It is rebuilt every night the code changes, and its page lists the install commands. A nightly install moves to the next stable release through the normal Update button.
@@ -103,9 +107,9 @@ To try new work before it is released, install the [nightly build](https://githu
 ## Privacy
 
 - Runtrace opens T3's database **read-only** and never changes it. It never reads T3's credentials. Claude Code's and Codex's session logs are also only read, never changed.
-- The dashboard listens on **127.0.0.1 only**, so other computers cannot reach it.
+- The dashboard binds to a loopback address. Peer sharing uses a separate listener.
 - Conversation text is stored **with secrets removed** (`redacted_only`, the default). Set `default_policy = "metadata_only"` to keep no text at all, or `full_encrypted` to keep it encrypted with a key in your system's keychain. You can set a different policy per project with `runtrace project privacy <id> <policy>` while Runtrace is stopped.
-- The **only network request** Runtrace makes is the daily release check to GitHub. It sends nothing about you or your data, and you can turn it off as above.
+- Runtrace checks GitHub for releases when update checks are enabled. If you configure peers, the hub also connects to those peers to pull the history they share.
 - Pause collection with `runtrace capture pause`. To delete what was stored, stop Runtrace and run `runtrace purge thread <id>`, `runtrace purge project <id>` or `runtrace purge before <date>`.
 
 Details: [security](docs/security.md), [threat model](docs/threat-model.md).
@@ -117,7 +121,8 @@ Details: [security](docs/security.md), [threat model](docs/threat-model.md).
 | The dashboard doesn't open | Run `runtrace status`. It says whether Runtrace is running and where its log is. |
 | `status` says the port is in use | Another program is on port 4310. Set `port` under `[server]` in `config.toml`, then `runtrace start`. |
 | The dashboard is empty | T3 Code must have been used on this computer by the same user. Check the log that `runtrace status` names for a source error. |
-| The first import is slow | That's expected for a large history. The dashboard shows each project as soon as it's in. |
+| The first import is slow | A large source backfill can take several minutes. The first separate scan of local agent logs for per-request pricing can take longer. Cost coverage improves as that scan completes. |
+| The first start after an upgrade takes longer | Existing stores may need a one-time rebuild of the dashboard's derived tables. See [operations](docs/operations.md#startup-and-import). |
 | Something else | Run `runtrace stop`, then `runtrace doctor` for a health report. Open an [issue](https://github.com/Dytschgo/runtrace/issues) with it and the log from `runtrace status`. |
 
 ## Several computers
@@ -126,7 +131,7 @@ One Runtrace can show the history of all your computers. On each other computer,
 
 ## Ask your agents about it (MCP)
 
-Runtrace includes a read-only MCP server with twenty tools and eight analysis prompts, for clients that support stdio MCP:
+Runtrace includes a stdio MCP server with 23 analytics tools, eight analysis prompts and three tools to reserve, report or release spend. Spend tools require the running local service.
 
 ```json
 { "mcpServers": { "runtrace": { "command": "runtrace", "args": ["mcp", "serve"] } } }

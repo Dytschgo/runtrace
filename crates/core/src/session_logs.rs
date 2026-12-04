@@ -8,6 +8,56 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod request_usage;
+
+pub use request_usage::{RequestUsageProgress, RequestUsageState};
+
+pub fn collect_request_usage(c: &crate::config::Config, s: &Store) -> Result<usize> {
+    scan_request_usage(c, s, &Default::default(), false, || true, |_| {})
+}
+
+pub fn scan_request_usage(
+    c: &crate::config::Config,
+    s: &Store,
+    writer: &std::sync::Mutex<()>,
+    idle: bool,
+    running: impl Fn() -> bool + Sync,
+    mut report: impl FnMut(&RequestUsageProgress),
+) -> Result<usize> {
+    let pause = crate::importer::pause_path(c);
+    let running = || running() && !pause.exists();
+    if c.capture.default_policy == "disabled" || !running() {
+        report(&RequestUsageProgress {
+            state: if c.capture.default_policy == "disabled" {
+                RequestUsageState::Disabled
+            } else {
+                RequestUsageState::Paused
+            },
+            ..Default::default()
+        });
+        return Ok(0);
+    }
+    let root = crate::config::fixture_env("REQUEST_USAGE_ROOT")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::home_dir)
+        .context("No user home for agent session logs")?;
+    request_usage::collect(
+        s,
+        &c.source.instance_id,
+        &root,
+        std::path::Path::new(&c.source.sqlite_path),
+        request_usage::ScanLimits { writer, idle },
+        running,
+        report,
+    )
+}
+
+pub fn lower_request_usage_thread_priority() {
+    request_usage::lower_thread_priority();
+}
+
+pub(crate) use request_usage::audit as request_cost_audit;
+
 pub const SOURCE: &str = "session_logs";
 
 /// Encodes a folder the way Claude names its log folders: every character that is not a letter or digit becomes a dash.
@@ -181,7 +231,7 @@ pub fn import(
     let (mut written, mut with_project, mut pending) = (0u64, 0u64, 0u32);
     if let Some(s) = s {
         s.capture_source.set(SOURCE);
-        s.conn.execute_batch("BEGIN")?;
+        s.begin_record_batch()?;
     }
     let result = (|| -> Result<()> {
         for ((session, hour, model), b) in &blocks {
@@ -225,7 +275,8 @@ pub fn import(
             )?;
             pending += 1;
             if pending >= 2000 {
-                s.conn.execute_batch("COMMIT; BEGIN")?;
+                s.commit_record_batch()?;
+                s.begin_record_batch()?;
                 pending = 0;
             }
         }
@@ -234,9 +285,12 @@ pub fn import(
     if let Some(s) = s {
         s.capture_source.set("t3_sqlite_v2");
         match &result {
-            Ok(()) => s.conn.execute_batch("COMMIT; CHECKPOINT")?,
+            Ok(()) => {
+                s.commit_record_batch()?;
+                s.conn.execute_batch("CHECKPOINT")?;
+            }
             Err(_) => {
-                let _ = s.conn.execute_batch("ROLLBACK");
+                let _ = s.rollback_record_batch();
             }
         }
     }

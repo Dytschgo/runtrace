@@ -1,4 +1,4 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { fmtCompact, fmtInt } from '../lib/format';
 import type { GroupInfo, TraceRow } from '../lib/series';
 import { prefersStill } from './motion';
@@ -45,7 +45,7 @@ export interface TraceChartProps {
 }
 
 /** One line per group on a shared axis: the page's signature. It rises from the left once, and whenever a new view is chosen. Drag across it to zoom in. */
-export function TraceChart({ rows, series, focus, replay, height: tall = 400, stacked, ghost, ghostSilent, ghostLower, scaleTop = 0, windowStart, windowEnd, blackout, ghostLabel, unit = 'tokens', onZoom, aside, gaps, totalLine, whole, missingAt, partialAt }: TraceChartProps) {
+function TraceChartView({ rows, series, focus, replay, height: tall = 400, stacked, ghost, ghostSilent, ghostLower, scaleTop = 0, windowStart, windowEnd, blackout, ghostLabel, unit = 'tokens', onZoom, aside, gaps, totalLine, whole, missingAt, partialAt }: TraceChartProps) {
   const box = useRef<HTMLDivElement>(null);
   const uid = useId().replace(/:/g, '');
   const [width, setWidth] = useState(0);
@@ -62,12 +62,12 @@ export function TraceChart({ rows, series, focus, replay, height: tall = 400, st
   const areas = useRef(new Map<string, SVGPathElement>());
   const holes = useRef(new Map<string, SVGPathElement>());
 
+  // Read from the observer, which runs after layout, so the page is not laid out an extra time to measure it.
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
-    setWidth(el.clientWidth);
-    if (typeof ResizeObserver !== 'function') return;
-    const ro = new ResizeObserver(() => setWidth(el.clientWidth));
+    if (typeof ResizeObserver !== 'function') { setWidth(el.clientWidth); return; }
+    const ro = new ResizeObserver(([e]) => setWidth(Math.round(e.contentRect.width)));
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -143,8 +143,13 @@ export function TraceChart({ rows, series, focus, replay, height: tall = 400, st
   const seen = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (!width || !n || seen.current === replay) return;
+    const first = seen.current === undefined;
     seen.current = replay;
     if (prefersStill()) return;
+    // On load the finished lines are revealed from the left by CSS, which costs no script per frame while the rest
+    // of the page is still arriving. A new view after that rises point by point.
+    if (first) { box.current?.setAttribute('data-reveal', 'true'); return; }
+    box.current?.removeAttribute('data-reveal');
     let raf = 0;
     let t0 = 0;
     const step = (now: number) => {
@@ -292,3 +297,6 @@ export function TraceChart({ rows, series, focus, replay, height: tall = 400, st
     </div>
   );
 }
+
+/* Skips a render when its props are unchanged: the Overview re-renders for every answer that arrives. */
+export const TraceChart = memo(TraceChartView);

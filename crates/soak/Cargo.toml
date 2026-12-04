@@ -1,0 +1,25 @@
+[package]
+name = "runtrace-soak"
+description = "Long-running generated-input soak tests for Runtrace's importer, dashboard API and settings loader."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+t3ui-core = { path = "../core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+rand = "0.8"
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+toml = "0.8"
+sha2 = "0.10"
+hex = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

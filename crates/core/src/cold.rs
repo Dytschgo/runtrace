@@ -2,11 +2,33 @@
 //! Files are immutable. Only a committed manifest makes a file queryable.
 use crate::{
     config::Config,
-    storage::{Store, clock, now},
+    storage::{Incoming, Store, clock, now, parse_time},
 };
 use anyhow::{Context, Result, ensure};
 use duckdb::{Connection, params};
 use serde_json::{Value, json};
+
+mod backup;
+mod reader;
+pub use backup::make_backup_self_contained;
+pub use reader::{ReadSnapshot, read_snapshot};
+pub(crate) use reader::{
+    RecordScope, backfill_record_bounds, event_count, install_views, latest_cold_record,
+    read_selected, read_snapshot_for, record_index_source, source, source_for,
+};
+
+#[path = "cold_files.rs"]
+mod files;
+#[path = "cold_import.rs"]
+mod import;
+pub(crate) use import::ImportParquet;
+
+#[cfg(test)]
+#[path = "cold_crash_tests.rs"]
+mod crash_tests;
+pub(crate) use files::{
+    ArchiveFiles, Publication, archive_directory, recover_archive, recover_files,
+};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Table {
@@ -58,33 +80,59 @@ fn ident(value: &str) -> String {
     format!("\"{}\"", value.replace('"', "\"\""))
 }
 
+pub(crate) fn quoted_catalog(conn: &Connection) -> Result<String> {
+    let catalog: String = conn.query_row("SELECT current_database()", [], |row| row.get(0))?;
+    Ok(ident(&catalog))
+}
+
 /// One multi-file reader keeps the plan independent of segment count.
 /// Generation still comes from the reader transaction's committed manifest.
-fn raw_segments(files: &[(i64, String)]) -> Result<String> {
+fn raw_segments(files: &[(i64, String)]) -> String {
+    if let [(generation, path)] = files {
+        return format!(
+            "SELECT *, {generation}::BIGINT AS _cold_generation
+             FROM read_parquet({},hive_partitioning=false)",
+            literal(path)
+        );
+    }
     let mut paths = Vec::with_capacity(files.len());
     let mut generations = Vec::with_capacity(files.len());
     for (generation, path) in files {
-        let path = literal(&absolute_segment_path(std::path::Path::new(path))?);
+        // Store::open anchors old manifests; new publications use this format.
+        let path = literal(path);
         paths.push(path.clone());
         generations.push(format!("({generation},{path})"));
     }
-    Ok(format!(
+    format!(
         "SELECT p.* EXCLUDE(filename),m.generation AS _cold_generation FROM read_parquet([{}],filename=true,hive_partitioning=false) p JOIN (VALUES {}) m(generation,path) ON p.filename=m.path",
         paths.join(","),
         generations.join(",")
-    ))
+    )
 }
 
 fn absolute_segment_path(path: &std::path::Path) -> Result<String> {
     let absolute = std::fs::canonicalize(path)?;
+    Ok(manifest_path(&absolute))
+}
+
+fn manifest_path(absolute: &std::path::Path) -> String {
     let text = absolute.to_string_lossy();
-    Ok(if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
         format!("//{}", unc.replace('\\', "/"))
     } else {
         text.strip_prefix(r"\\?\")
             .unwrap_or(&text)
             .replace('\\', "/")
-    })
+    }
+}
+
+fn sync_file(path: &std::path::Path) -> Result<()> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?
+        .sync_all()?;
+    Ok(())
 }
 
 /// Upgrade unpublished relative manifests only when an existing file's checksum
@@ -119,199 +167,6 @@ pub(crate) fn anchor_relative_segments(c: &Config, s: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Detach a stopped database backup from the installation's immutable files.
-/// Only the copied database is rewritten; callers preserve older backups until
-/// this succeeds. A failed copy leaves the original installation untouched.
-pub fn make_backup_self_contained(
-    database: &std::path::Path,
-    directory: &std::path::Path,
-) -> Result<Vec<std::path::PathBuf>> {
-    let directory = std::fs::canonicalize(directory)?;
-    let database = std::fs::canonicalize(database)?;
-    ensure!(
-        database.parent() == Some(directory.join("database").as_path()),
-        "Backup database must be inside its dedicated database directory"
-    );
-    let conn = Connection::open_with_flags(
-        &database,
-        duckdb::Config::default()
-            .with("autoinstall_known_extensions", "false")?
-            .with("autoload_known_extensions", "false")?,
-    )?;
-    let has_manifest: bool = conn.query_row(
-        "SELECT count(*)>0 FROM information_schema.tables WHERE table_catalog=current_database() AND table_schema='main' AND table_name='cold_segments'",
-        [], |row| row.get(0),
-    )?;
-    if !has_manifest {
-        conn.execute_batch("CHECKPOINT")?;
-        drop(conn);
-        finish_backup_database(&database, &directory)?;
-        return Ok(Vec::new());
-    }
-    let files: Vec<(i64, String, String)> = conn
-        .prepare("SELECT generation,path,sha256 FROM cold_segments ORDER BY generation")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect::<duckdb::Result<_>>()?;
-    let mut replacements = Vec::with_capacity(files.len());
-    let mut source_paths = Vec::with_capacity(files.len());
-    for (generation, source, digest) in &files {
-        ensure!(
-            std::path::Path::new(source).is_absolute(),
-            "Registered cold paths must be anchored before backing up"
-        );
-        let segments = directory.join("cold");
-        std::fs::create_dir_all(&segments)?;
-        let destination = segments.join(format!("segment-{generation}.parquet"));
-        std::fs::copy(source, &destination)?;
-        ensure!(
-            crate::compression::checksum(&destination)? == *digest,
-            "Copied backup segment checksum mismatch"
-        );
-        sync_backup_file(&destination)?;
-        source_paths.push(std::fs::canonicalize(source)?);
-        replacements.push((*generation, absolute_segment_path(&destination)?));
-    }
-    #[cfg(unix)]
-    if !files.is_empty() {
-        std::fs::File::open(directory.join("cold"))?.sync_all()?;
-    }
-    conn.execute_batch("BEGIN")?;
-    for (generation, path) in replacements {
-        conn.execute(
-            "UPDATE cold_segments SET path=? WHERE generation=?",
-            params![path, generation],
-        )?;
-    }
-    conn.execute_batch("COMMIT; CHECKPOINT")?;
-    drop(conn);
-    finish_backup_database(&database, &directory)?;
-    Ok(source_paths)
-}
-
-fn finish_backup_database(database: &std::path::Path, directory: &std::path::Path) -> Result<()> {
-    sync_backup_file(database)?;
-    #[cfg(not(unix))]
-    let _ = directory;
-    #[cfg(unix)]
-    {
-        std::fs::File::open(directory.join("database"))?.sync_all()?;
-        std::fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(())
-}
-
-fn sync_backup_file(path: &std::path::Path) -> Result<()> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?
-        .sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn record_index_source(conn: &Connection) -> Result<String> {
-    let catalog: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
-    let catalog = ident(&catalog);
-    let columns = "id,instance_id,kind,source_id,project_id,thread_id,occurred_at,payload_hash,source_updated_at,source_version";
-    Ok(format!(
-        "(SELECT {columns} FROM {catalog}.main.records UNION ALL SELECT {columns} FROM {catalog}.main.cold_record_keys c WHERE NOT EXISTS(SELECT 1 FROM {catalog}.main.records h WHERE h.id=c.id) AND NOT EXISTS(SELECT 1 FROM {catalog}.main.tombstones t WHERE (t.scope='thread' AND t.source_id=c.thread_id) OR(t.scope='project' AND t.source_id=c.project_id) OR(t.scope='before' AND runtrace_time_us(c.occurred_at)<runtrace_time_us(t.source_id)) OR(t.scope='record' AND t.source_id=c.id)))"
-    ))
-}
-
-/// Logical source for writer-side membership checks. Caller controls its transaction.
-pub(crate) fn source(conn: &Connection, name: &str, content_days: i64) -> Result<String> {
-    let spec = table(name)?;
-    let catalog: String = conn.query_row("SELECT current_database()", [], |r| r.get(0))?;
-    let native = format!("{}.main.{}", ident(&catalog), ident(name));
-    let tombstones = format!("{}.main.tombstones", ident(&catalog));
-    let files: Vec<(i64, String)> = conn
-        .prepare(
-            "SELECT generation,path FROM cold_segments WHERE table_name=? ORDER BY generation",
-        )?
-        .query_map([name], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<duckdb::Result<_>>()?;
-    if files.is_empty() {
-        return Ok(native);
-    }
-    let columns: Vec<String> = conn
-        .prepare(&format!("PRAGMA table_info('{}')", name))?
-        .query_map([], |r| r.get(1))?
-        .collect::<duckdb::Result<_>>()?;
-    let raw = raw_segments(&files)?;
-    let native_index = format!("{}.main.{}", ident(&catalog), ident(index(spec)));
-    let same = |left: &str, right: &str| {
-        spec.keys
-            .iter()
-            .map(|k| format!("{left}.{}={right}.{}", ident(k), ident(k)))
-            .collect::<Vec<_>>()
-            .join(" AND ")
-    };
-    let expired = format!(
-        "c.kind IN ('prompt','answer','tool','agent') AND runtrace_time_us(c.occurred_at)<{}",
-        (clock() - chrono::Duration::days(content_days)).timestamp_micros()
-    );
-    let cleared =
-        "json_merge_patch(c.data,'{\"content_redacted\":null,\"content_ciphertext\":null}')";
-    let projection = columns.iter().map(|column| {
-        let value = if name=="records" { match column.as_str() {
-            "data" => Some(cleared.to_string()),
-            "preview_doc" => Some("json_merge_patch(c.preview_doc,'{\"content_redacted\":null,\"content_truncated\":null}')".to_string()),
-            "search_text"|"redacted_characters" => Some("NULL".to_string()),
-            "json_characters" => Some(format!("length(CAST({cleared} AS VARCHAR))")),
-            _ => None,
-        }} else { None };
-        match value { Some(value) if column=="data"=>format!("CAST(CASE WHEN {expired} THEN {value} ELSE c.data END AS JSON) AS data"), Some(value) if column=="preview_doc"=>format!("CAST(CASE WHEN {expired} THEN {value} ELSE c.preview_doc END AS VARCHAR) AS preview_doc"), Some(value)=>format!("CASE WHEN {expired} THEN {value} ELSE c.{} END AS {}",ident(column),ident(column)), None if name=="records" && matches!(column.as_str(),"source_updated_at"|"source_version")=>format!("l.{}",ident(column)), None=>format!("c.{}",ident(column)) }
-    }).collect::<Vec<_>>().join(",");
-    let purge = if matches!(name, "records" | "events") {
-        let record_mask = if name == "records" {
-            " OR (t.scope='record' AND t.source_id=c.id)"
-        } else {
-            " OR (t.scope='record' AND t.source_id=c.entity_id)"
-        };
-        format!(
-            "AND NOT EXISTS(SELECT 1 FROM {tombstones} t WHERE (t.scope='thread' AND t.source_id=c.thread_id) OR (t.scope='project' AND t.source_id=c.project_id) OR (t.scope='before' AND runtrace_time_us(c.occurred_at)<runtrace_time_us(t.source_id)){record_mask})"
-        )
-    } else {
-        String::new()
-    };
-    Ok(format!(
-        "(WITH cold_raw AS NOT MATERIALIZED ({raw}) SELECT {projection} FROM cold_raw c JOIN {native_index} l ON {} AND c._cold_generation=l.generation WHERE NOT EXISTS(SELECT 1 FROM {native} h WHERE {}) {purge} UNION ALL SELECT * FROM {native})",
-        same("c", "l"),
-        same("c", "h")
-    ))
-}
-
-pub struct ReadSnapshot<'a> {
-    conn: &'a Connection,
-}
-impl Drop for ReadSnapshot<'_> {
-    fn drop(&mut self) {
-        let _ = self.conn.execute_batch("ROLLBACK");
-    }
-}
-/// Begin before reading the manifest so hot deletion and cold publication are
-/// observed in the same MVCC snapshot. Temporary views roll back on guard drop.
-pub fn read_snapshot(s: &Store) -> Result<ReadSnapshot<'_>> {
-    s.conn.execute_batch("BEGIN")?;
-    let guard = ReadSnapshot { conn: &s.conn };
-    install_views(s)?;
-    Ok(guard)
-}
-pub(crate) fn install_views(s: &Store) -> Result<Vec<&'static str>> {
-    let mut installed = vec![];
-    for spec in TABLES {
-        let sql = source(&s.conn, spec.name, s.content_retention_days)?;
-        if sql.starts_with('(') {
-            s.conn.execute_batch(&format!(
-                "CREATE OR REPLACE TEMP VIEW {} AS SELECT * FROM {sql}",
-                ident(spec.name)
-            ))?;
-            installed.push(spec.name);
-        }
-    }
-    Ok(installed)
-}
-
 /// Copy, compare, restore, and publish a bounded batch before evicting hot rows.
 pub fn compact(c: &Config, s: &Store) -> Result<Value> {
     compact_with_hook(c, s, |_| Ok(()))
@@ -321,7 +176,7 @@ fn compact_with_hook(c: &Config, s: &Store, hook: impl FnMut(&str) -> Result<()>
         c,
         s,
         Selection::Age(
-            (clock() - chrono::Duration::days(c.storage.hot_retention_days)).timestamp_micros(),
+            crate::storage::retention_cutoff(c.storage.hot_retention_days).timestamp_micros(),
         ),
         hook,
     )
@@ -331,6 +186,384 @@ fn compact_with_hook(c: &Config, s: &Store, hook: impl FnMut(&str) -> Result<()>
 enum Selection<'a> {
     Age(i64),
     Batch(&'a [String]),
+}
+
+struct ColdSlice {
+    spec: Table,
+    predicate: String,
+    first: i64,
+    end: i64,
+}
+
+fn compact_slices(
+    c: &Config,
+    s: &Store,
+    directory: &std::path::Path,
+    slices: &[ColdSlice],
+    hook: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<i64> {
+    let conn = &s.conn;
+    let intent = conn.unchecked_transaction()?;
+    let publications = slices
+        .iter()
+        .map(|slice| Publication::reserve(&intent, directory, segment_name(slice.spec)))
+        .collect::<Result<Vec<_>>>()?;
+    intent.commit()?;
+    let result = (|| {
+        hook("after_intent")?;
+        let txn = conn.unchecked_transaction()?;
+        txn.execute_batch("SET preserve_insertion_order=true")?;
+        let mut moved = 0;
+        for (slice, publication) in slices.iter().zip(&publications) {
+            let ColdSlice {
+                spec,
+                predicate,
+                first,
+                end,
+            } = slice;
+            let (first, end) = (*first, *end);
+            let file = manifest_path(&publication.temporary);
+            // Membership filters can change scan order. Sort this bounded
+            // slice to match the exact verifier's physical-row sequence.
+            s.conn.execute_batch(&format!("COPY (SELECT * FROM main.{} WHERE {predicate} ORDER BY rowid) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {}, ROW_GROUP_SIZE 2048)",ident(spec.name),literal(&file),c.storage.zstd_level))?;
+            ensure!(
+                crate::archive::verify_selected_table(
+                    &s.conn,
+                    spec.name,
+                    &file.replace('\'', "''"),
+                    predicate,
+                    first,
+                    end
+                )? == 0,
+                "Cold copy differs from hot rows"
+            );
+            hook("after_copy")?;
+            let count = s.conn.execute(
+                &format!("DELETE FROM main.{} WHERE {predicate}", ident(spec.name)),
+                [],
+            )? as i64;
+            hook("after_delete")?;
+            // Restore into native column types after deletion, before commit.
+            s.conn.execute_batch(&format!("CREATE TEMP TABLE cold_restore_probe AS SELECT * FROM main.{} LIMIT 0; INSERT INTO cold_restore_probe BY NAME SELECT * FROM read_parquet({})",ident(spec.name),literal(&file)))?;
+            ensure!(
+                crate::archive::verify_streamed_table(
+                    &s.conn,
+                    "cold_restore_probe",
+                    &file.replace('\'', "''")
+                )? == 0,
+                "Cold restore differs from Parquet"
+            );
+            s.conn.execute_batch("DROP TABLE cold_restore_probe")?;
+            publication.publish()?;
+            hook("after_rename")?;
+            register_segment(&txn, *spec, publication, count, hook)?;
+            moved += count;
+        }
+        hook("before_commit")?;
+        txn.commit()?;
+        hook("after_commit")?;
+        Ok(moved)
+    })();
+    result.map_err(|error| publications[0].rollback(c, s, directory, error))
+}
+
+fn segment_name(spec: Table) -> String {
+    format!("cold-{}-{}.parquet", spec.name, uuid::Uuid::now_v7())
+}
+
+fn register_manifest(
+    conn: &Connection,
+    spec: Table,
+    publication: &Publication,
+    count: i64,
+) -> Result<(i64, String)> {
+    let digest = crate::compression::checksum(&publication.final_path)?;
+    let generation = next_generation(conn)?;
+    insert_manifest(conn, spec, publication, count, generation, &digest)?;
+    Ok((generation, digest))
+}
+
+fn next_generation(conn: &Connection) -> Result<i64> {
+    Ok(conn
+        .prepare_cached("SELECT coalesce(max(generation),0)+1 FROM cold_segments")?
+        .query_row([], |r| r.get(0))?)
+}
+
+fn insert_manifest(
+    conn: &Connection,
+    spec: Table,
+    publication: &Publication,
+    count: i64,
+    generation: i64,
+    digest: &str,
+) -> Result<()> {
+    conn.prepare_cached("INSERT INTO cold_segments VALUES (?,?,?,?,?,?)")?
+        .execute(params![
+            generation,
+            spec.name,
+            publication.path,
+            count,
+            digest,
+            now()
+        ])?;
+    Ok(())
+}
+
+fn register_segment(
+    conn: &Connection,
+    spec: Table,
+    publication: &Publication,
+    count: i64,
+    hook: &mut impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let (generation, digest) = register_manifest(conn, spec, publication, count)?;
+    hook("after_manifest_insert")?;
+    let source = format!("read_parquet({})", literal(&publication.path));
+    if spec.name == "records" {
+        conn.execute_batch(&format!("INSERT INTO cold_record_keys SELECT id,{generation},instance_id,kind,source_id,project_id,thread_id,occurred_at,payload_hash,source_updated_at,source_version FROM {source} ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,kind=excluded.kind,source_id=excluded.source_id,project_id=excluded.project_id,thread_id=excluded.thread_id,occurred_at=excluded.occurred_at,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,source_version=excluded.source_version"))?;
+        conn.execute_batch(&format!(
+            "INSERT INTO cold_record_bounds SELECT {generation},{},kind,min(us),max(us)
+             FROM (SELECT kind,runtrace_time_us(occurred_at) us FROM {source}) GROUP BY kind",
+            literal(&digest)
+        ))?;
+    } else {
+        let keys = spec
+            .keys
+            .iter()
+            .map(|k| ident(k))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute_batch(&format!(
+            "INSERT INTO {} SELECT {keys},{generation} FROM {source} ON CONFLICT({keys}) DO UPDATE SET generation=excluded.generation",
+            index(spec)
+        ))?;
+    }
+    publication.complete(conn)?;
+    Ok(())
+}
+
+pub(crate) const IMPORT_HOT_DOCUMENT_CHARS: usize = 4 * 1024;
+
+/// Commit an initial import's durable files and metadata together. The rows
+/// have unique, new identities and the writer owns publication.
+pub(crate) fn publish_import(
+    c: &Config,
+    s: &Store,
+    rows: Vec<Incoming>,
+    hot_cutoff: Option<i64>,
+    parquet: &mut ImportParquet<'_>,
+    stream_analytics: bool,
+    finish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let instance = &c.source.instance_id;
+    let mut hot = Vec::new();
+    let mut cold = Vec::new();
+    for mut row in rows {
+        s.strip_expired(&row.kind, &row.date, &mut row.data);
+        let payload = row.data.to_string();
+        // Wide recent documents go straight to Parquet during a backfill.
+        // Their native JSON, search text and WAL would all be live at commit.
+        let cold_row = hot_cutoff.is_none_or(|cutoff| {
+            parse_time(&row.date).is_some_and(|date| date.timestamp_micros() < cutoff)
+        }) || (payload.len() > IMPORT_HOT_DOCUMENT_CHARS
+            && payload.chars().count() > IMPORT_HOT_DOCUMENT_CHARS);
+        let prepared = import::PreparedRecord::new(instance, row, payload)?;
+        if cold_row {
+            cold.push(prepared);
+        } else {
+            hot.push(prepared);
+        }
+    }
+    let stream_analytics = stream_analytics && !cold.is_empty();
+    let group_commits = parquet.group_commits && stream_analytics;
+    let payload_bytes = cold.iter().map(|record| record.payload.len()).sum();
+    if group_commits {
+        parquet.flush_for_batch(s, payload_bytes)?;
+    } else {
+        parquet.flush(s)?;
+    }
+    if stream_analytics {
+        debug_assert!(
+            hot.is_empty(),
+            "Offline streaming publishes every row to cold storage"
+        );
+        crate::read_model::stage_import(&s.conn)?;
+    }
+    let prepare = started.elapsed();
+    let conn = &s.conn;
+    let _writer = (!cold.is_empty())
+        .then(|| s.archive_files.write())
+        .transpose()?;
+    let reservation = if cold.is_empty() {
+        None
+    } else {
+        let directory = archive_directory(c, true)?.context("Archive directory missing")?;
+        let publications = parquet.reserve(s, &directory, stream_analytics)?;
+        Some((directory, publications))
+    };
+    let reserved = started.elapsed();
+    let write_hot = |parquet: &ImportParquet<'_>, cold_source: Option<&str>| -> Result<()> {
+        import::write_hot(&s.conn, parquet, instance, &hot).context("Append initial hot rows")?;
+        if s.analytics_ready() {
+            let ids = hot
+                .iter()
+                .map(|prepared| {
+                    let row = &prepared.row;
+                    crate::storage::id(instance, &row.kind, &row.source)
+                })
+                .collect::<Vec<_>>();
+            crate::read_model::append_initial_records(s, &ids, cold_source)?;
+        }
+        Ok(())
+    };
+    let Some((directory, [records, events])) = reservation else {
+        let txn = s.conn.unchecked_transaction()?;
+        write_hot(parquet, None)?;
+        finish()?;
+        s.commit_read_model(txn)
+            .context("Commit initial import hot batch")?;
+        return Ok(());
+    };
+    let result = (|| {
+        let count = cold.len() as i64;
+        let (batch, documents) = parquet.prepare(conn, instance, &cold, stream_analytics)?;
+        // Encoding and analytics now own their column batches. Publication
+        // needs only the identity and attribution of each record.
+        cold.iter_mut()
+            .for_each(import::PreparedRecord::release_payload);
+        let staged = started.elapsed();
+        let write_files = || -> Result<_> {
+            batch
+                .publish(
+                    [&records, &events],
+                    c.storage.zstd_level,
+                    count,
+                    stream_analytics,
+                )
+                .context("Publish direct initial import Parquet")
+        };
+        // The exclusive writer can stage several bounded batches in one WAL
+        // transaction. Each batch's payload buffers are released before the
+        // next one arrives. Every file is durable before committing any keys.
+        let standalone = if group_commits {
+            parquet.begin_batch()?;
+            None
+        } else {
+            Some(conn.unchecked_transaction()?)
+        };
+        let records_generation = next_generation(conn)?;
+        let events_generation = records_generation + 1;
+        let append_keys = || {
+            let started = std::time::Instant::now();
+            import::append_keys(conn, instance, &cold, records_generation, events_generation)
+                .context("Append initial cold keys")?;
+            tracing::trace!(
+                target: "runtrace_import_profile",
+                operation = "initial_key_append",
+                rows = count,
+                elapsed_us = started.elapsed().as_micros() as u64,
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        let ([records_digest, events_digest], finish) = if stream_analytics {
+            let has_turns = cold
+                .iter()
+                .any(|prepared| prepared.row.kind == "model_turn");
+            let has_threads = cold.iter().any(|prepared| prepared.row.kind == "thread");
+            // Source revisions and derived rows are still private until both
+            // files are durable and their manifests commit with these rows.
+            let digests = std::thread::scope(|scope| -> Result<_> {
+                let worker = scope.spawn(write_files);
+                let postings =
+                    scope.spawn(move || crate::search_index::import::Runs::build(documents));
+                let written = (|| {
+                    crate::read_model::append_import(
+                        conn,
+                        records_generation,
+                        has_turns,
+                        has_threads,
+                    )?;
+                    append_keys()?;
+                    finish()?;
+                    postings
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Initial posting worker stopped"))??
+                        .append(conn, records_generation)
+                        .context("Append streamed search postings")
+                })();
+                let waiting = std::time::Instant::now();
+                let digests = worker
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("Initial Parquet writer stopped"))??;
+                tracing::trace!(
+                    target: "runtrace_import_profile",
+                    operation = "initial_parquet_wait",
+                    elapsed_us = waiting.elapsed().as_micros() as u64,
+                );
+                written?;
+                Ok(digests)
+            })?;
+            (digests, None)
+        } else {
+            (write_files()?, Some(finish))
+        };
+        let finished = started.elapsed();
+        insert_manifest(
+            conn,
+            TABLES[0],
+            &records,
+            count,
+            records_generation,
+            &records_digest,
+        )?;
+        insert_manifest(
+            conn,
+            TABLES[1],
+            &events,
+            count,
+            events_generation,
+            &events_digest,
+        )?;
+        import::append_bounds(conn, &cold, records_generation, &records_digest)?;
+        if !stream_analytics {
+            append_keys()?;
+        }
+        records.complete(conn)?;
+        events.complete(conn)?;
+        if let Some(finish) = finish {
+            let source = format!(
+                "read_parquet({}, hive_partitioning=false)",
+                literal(&records.path)
+            );
+            write_hot(parquet, Some(&source))?;
+            finish()?;
+        }
+        let commit_started = started.elapsed();
+        if let Some(txn) = standalone {
+            s.commit_read_model(txn)
+                .context("Commit initial import mixed batch")?;
+        } else {
+            parquet.finish_batch(s, payload_bytes)?;
+        }
+        tracing::trace!(
+            target: "runtrace_import_profile",
+            operation = "initial_cold_batch",
+            rows = count,
+            prepare_us = prepare.as_micros() as u64,
+            reserve_us = (reserved - prepare).as_micros() as u64,
+            stage_us = (staged - reserved).as_micros() as u64,
+            parallel_work_us = (finished - staged).as_micros() as u64,
+            manifest_us = (commit_started - finished).as_micros() as u64,
+            commit_us = (started.elapsed() - commit_started).as_micros() as u64,
+        );
+        Ok(())
+    })();
+    result.map_err(|error| {
+        parquet.discard_pending();
+        parquet.invalidate_reservations();
+        records.rollback(c, s, &directory, error)
+    })
 }
 
 /// Spill only this offline import's committed records, including recent large outputs.
@@ -345,17 +578,17 @@ fn compact_selected(
     selection: Selection<'_>,
     mut hook: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
-    let archive_directory = std::path::absolute(&c.storage.archive_path)?;
-    std::fs::create_dir_all(&archive_directory)?;
-    crate::storage::retain_content(&s.conn, c.storage.content_retention_days)?;
+    let _writer = s.archive_files.write()?;
+    let archive_directory = archive_directory(c, true)?.context("Archive directory missing")?;
+    recover_files(c, s, &archive_directory)?;
+    s.retain_record_content(c.storage.content_retention_days)?;
     let cutoff = match selection {
         Selection::Age(at) => Some(at),
         Selection::Batch(_) => None,
     };
     let budget = (c.storage.memory_limit_mb as usize * 1024 * 1024 / 16)
         .clamp(1024 * 1024, 64 * 1024 * 1024);
-    let mut moved = 0i64;
-    let mut segments = 0;
+    let mut slices = Vec::new();
     for spec in TABLES {
         // Read only positions and bounded size metadata, never full documents.
         let estimate = if spec.name == "records" {
@@ -404,143 +637,39 @@ fn compact_selected(
             let first = rows[start].0;
             let end = rows[at - 1].0 + 1;
             let predicate = format!("rowid>={first} AND rowid<{end} AND {eligible}");
-            let final_path = archive_directory.join(format!(
-                "cold-{}-{}.parquet",
-                spec.name,
-                uuid::Uuid::now_v7()
-            ));
-            let temporary = final_path.with_extension("parquet.tmp");
-            let file = temporary.to_string_lossy().replace('\\', "/");
-            s.conn
-                .execute_batch("BEGIN; SET preserve_insertion_order=true")?;
-            let result = (|| {
-                // Membership filters can change scan order. Sort this bounded
-                // slice to match the exact verifier's physical-row sequence.
-                s.conn.execute_batch(&format!("COPY (SELECT * FROM main.{} WHERE {predicate} ORDER BY rowid) TO {} (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {}, ROW_GROUP_SIZE 2048)",ident(spec.name),literal(&file),c.storage.zstd_level))?;
-                ensure!(
-                    crate::archive::verify_selected_table(
-                        &s.conn,
-                        spec.name,
-                        &file.replace('\'', "''"),
-                        &predicate,
-                        first,
-                        end
-                    )? == 0,
-                    "Cold copy differs from hot rows"
-                );
-                hook("after_copy")?;
-                let count = s.conn.execute(
-                    &format!("DELETE FROM main.{} WHERE {predicate}", ident(spec.name)),
-                    [],
-                )? as i64;
-                hook("after_delete")?;
-                // Restore into native column types after deletion, before commit.
-                s.conn.execute_batch(&format!("CREATE TEMP TABLE cold_restore_probe AS SELECT * FROM main.{} LIMIT 0; INSERT INTO cold_restore_probe BY NAME SELECT * FROM read_parquet({})",ident(spec.name),literal(&file)))?;
-                ensure!(
-                    crate::archive::verify_streamed_table(
-                        &s.conn,
-                        "cold_restore_probe",
-                        &file.replace('\'', "''")
-                    )? == 0,
-                    "Cold restore differs from Parquet"
-                );
-                s.conn.execute_batch("DROP TABLE cold_restore_probe")?;
-                std::fs::rename(&temporary, &final_path)?;
-                hook("after_rename")?;
-                let path = absolute_segment_path(&final_path)?;
-                let digest = crate::compression::checksum(&final_path)?;
-                s.conn.execute("INSERT INTO cold_segments SELECT coalesce(max(generation),0)+1,?,?,?,?,? FROM cold_segments",params![spec.name,path,count,digest,now()])?;
-                let generation: i64 =
-                    s.conn
-                        .query_row("SELECT max(generation) FROM cold_segments", [], |r| {
-                            r.get(0)
-                        })?;
-                if spec.name == "records" {
-                    s.conn.execute_batch(&format!("INSERT INTO cold_record_keys SELECT id,{generation},instance_id,kind,source_id,project_id,thread_id,occurred_at,payload_hash,source_updated_at,source_version FROM read_parquet({}) ON CONFLICT(id) DO UPDATE SET generation=excluded.generation,instance_id=excluded.instance_id,kind=excluded.kind,source_id=excluded.source_id,project_id=excluded.project_id,thread_id=excluded.thread_id,occurred_at=excluded.occurred_at,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,source_version=excluded.source_version",literal(&path)))?;
-                } else {
-                    let keys = spec
-                        .keys
-                        .iter()
-                        .map(|k| ident(k))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    s.conn.execute_batch(&format!("INSERT INTO {} SELECT {keys},{generation} FROM read_parquet({}) ON CONFLICT({keys}) DO UPDATE SET generation=excluded.generation",index(spec),literal(&path)))?;
-                }
-                hook("before_commit")?;
-                Ok::<_, anyhow::Error>(count)
-            })();
-            let result = result.and_then(|count| {
-                s.conn.execute_batch("COMMIT")?;
-                hook("after_commit")?;
-                Ok(count)
+            slices.push(ColdSlice {
+                spec,
+                predicate,
+                first,
+                end,
             });
-            match result {
-                Ok(count) => {
-                    moved += count;
-                    segments += 1;
-                }
-                Err(error) => {
-                    // COMMIT can fail after the engine has already ended the
-                    // transaction. Establish a fresh snapshot before deciding
-                    // whether its files are still unregistered.
-                    let rollback = s.conn.execute_batch("ROLLBACK");
-                    if let Err(cleanup) = remove_uncommitted_files(
-                        &s.conn,
-                        &[temporary.as_path(), final_path.as_path()],
-                    ) {
-                        return Err(error.context(format!(
-                            "Publication file cleanup deferred: {cleanup:#}; initial rollback: {}",
-                            rollback
-                                .err()
-                                .map_or_else(|| "confirmed".into(), |e| e.to_string())
-                        )));
-                    }
-                    return Err(error);
-                }
-            }
         }
+    }
+    let mut moved = 0;
+    let segments = slices.len();
+    if cutoff.is_some() {
+        for slice in &slices {
+            moved += compact_slices(
+                c,
+                s,
+                &archive_directory,
+                std::slice::from_ref(slice),
+                &mut hook,
+            )?;
+        }
+    } else if !slices.is_empty() {
+        moved = compact_slices(c, s, &archive_directory, &slices, &mut hook)?;
+    }
+    if let Selection::Age(_) = selection {
+        files::retire_superseded(c, s, &archive_directory, &mut hook)?;
     }
     Ok(
         json!({"moved_rows":moved,"segments":segments,"cutoff_epoch_us":cutoff,"copy_verified":true,"restore_verified":true}),
     )
 }
 
-/// After a rollback attempt, establish and close an independent read snapshot.
-/// If the prior transaction is still active, BEGIN fails and files are retained.
-/// Validate every candidate before removing any; a committed path is never an
-/// orphan, including when COMMIT reports an error after making data durable.
-fn remove_uncommitted_files(conn: &Connection, paths: &[&std::path::Path]) -> Result<()> {
-    conn.execute_batch("BEGIN")
-        .context("Cannot establish an independent publication snapshot")?;
-    let removable = (|| {
-        let mut removable = Vec::new();
-        for path in paths {
-            if !path.try_exists()? {
-                continue;
-            }
-            let absolute = absolute_segment_path(path)?;
-            let registered: bool = conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cold_segments WHERE path=?)",
-                [absolute],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                !registered,
-                "A publication file is registered; retaining files"
-            );
-            removable.push(*path);
-        }
-        Ok::<_, anyhow::Error>(removable)
-    })();
-    conn.execute_batch("ROLLBACK")
-        .context("Cannot close the independent publication snapshot; retaining files")?;
-    for path in removable? {
-        std::fs::remove_file(path)?;
-    }
-    Ok(())
-}
-
 pub fn verify(s: &Store) -> Result<Value> {
+    let _files = s.archive_files.read()?;
     let entries: Vec<(String, i64, String)> = s
         .conn
         .prepare("SELECT path,row_count,sha256 FROM cold_segments ORDER BY generation")?
@@ -575,7 +704,7 @@ pub fn verify(s: &Store) -> Result<Value> {
         let expected = if files.is_empty() {
             format!("SELECT {keys},generation FROM {} WHERE false", index(spec))
         } else {
-            let raw = raw_segments(&files)?;
+            let raw = raw_segments(&files);
             format!(
                 "SELECT {keys},max(_cold_generation) AS generation FROM ({raw}) GROUP BY {keys}"
             )
@@ -617,6 +746,56 @@ pub fn maintain_due(c: &Config, s: &Store) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_count_matches_raw_history_after_eviction_correction_and_purge() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut config: Config =
+            toml::from_str(include_str!("../../../config/default.toml")).unwrap();
+        config.storage.duckdb_path = temp.path().join("test.duckdb").to_string_lossy().into();
+        config.storage.archive_path = temp.path().join("archive").to_string_lossy().into();
+        let store = Store::open(&config).unwrap();
+        let at = "2020-01-02T00:00:00Z";
+        let put = |source, body| {
+            store
+                .put(
+                    "local",
+                    "prompt",
+                    source,
+                    "project",
+                    "thread",
+                    "run",
+                    at,
+                    at,
+                    "partial",
+                    "test",
+                    json!({"fixture":body}),
+                )
+                .unwrap();
+        };
+        let count = |expected| {
+            let _read = read_snapshot(&store).unwrap();
+            let raw = store
+                .conn
+                .query_row("SELECT count(*) FROM events", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap();
+            assert_eq!(event_count(&store).unwrap(), raw);
+            assert_eq!(raw, expected);
+        };
+        put("prompt", 1);
+        put("another", 1);
+        count(2);
+        compact(&config, &store).unwrap();
+        count(2);
+        put("prompt", 2);
+        count(3);
+        compact(&config, &store).unwrap();
+        count(3);
+        store.purge("thread", "thread").unwrap();
+        count(0);
+    }
     #[test]
     fn quota_sampling_commits_while_cold_publication_is_uncommitted() {
         let temp = tempfile::tempdir().unwrap();
@@ -785,20 +964,29 @@ mod tests {
             .unwrap();
         let committed = std::path::Path::new(&path);
         let checksum = crate::compression::checksum(committed).unwrap();
-        let pending = tmp.path().join("pending.parquet.tmp");
-        std::fs::write(&pending, b"Retain until all ownership checks pass").unwrap();
-        assert!(remove_uncommitted_files(&s.conn, &[pending.as_path(), committed]).is_err());
-        assert_eq!(
-            std::fs::read(&pending).unwrap(),
-            b"Retain until all ownership checks pass"
-        );
+        let directory = archive_directory(&c, false).unwrap().unwrap();
+        let unknown = directory.join(format!("cold-records-{}.parquet.tmp", uuid::Uuid::now_v7()));
+        std::fs::write(&unknown, b"Ownership is unknown").unwrap();
+        let attempt = Publication::begin(
+            &s.conn,
+            &directory,
+            format!("cold-records-{}.parquet", uuid::Uuid::now_v7()),
+        )
+        .unwrap();
+        std::fs::write(&attempt.temporary, b"Owned partial file").unwrap();
+        s.conn
+            .execute("INSERT INTO archive_file_cleanup(path) VALUES (?)", [&path])
+            .unwrap();
+        s.conn.execute_batch("BEGIN").unwrap();
+        assert!(recover_files(&c, &s, &directory).is_err());
+        assert!(attempt.temporary.is_file());
+        // A failed independent BEGIN leaves the caller's transaction active.
+        s.conn.execute_batch("ROLLBACK").unwrap();
+        recover_files(&c, &s, &directory).unwrap();
+        assert!(!attempt.temporary.exists());
+        assert_eq!(std::fs::read(unknown).unwrap(), b"Ownership is unknown");
         assert_eq!(crate::compression::checksum(committed).unwrap(), checksum);
         assert_eq!(verify(&s).unwrap()["verified_cold_segments"], 2);
-        s.conn.execute_batch("BEGIN").unwrap();
-        assert!(remove_uncommitted_files(&s.conn, &[pending.as_path()]).is_err());
-        assert!(pending.is_file());
-        // A failed independent BEGIN must not end the caller's transaction.
-        s.conn.execute_batch("ROLLBACK").unwrap();
     }
 
     #[test]
@@ -855,17 +1043,19 @@ mod tests {
             let before_files = files();
             let before = crate::analytics::query(&s, "tool-calls", &Default::default()).unwrap();
             let wal = std::path::PathBuf::from(format!("{}.wal", c.storage.duckdb_path));
-            if fail_at == "commit_wal" {
-                s.conn.execute_batch("CHECKPOINT").unwrap();
-                assert!(!wal.exists());
-            }
             let error = compact_with_hook(&c, &s, |stage| {
                 if stage == fail_at {
                     anyhow::bail!("Neutral publication failure");
                 }
-                if fail_at == "commit_wal" && stage == "before_commit" {
-                    // Fail the engine's real WAL creation, not the hook.
-                    std::fs::create_dir(&wal)?;
+                if fail_at == "commit_wal" {
+                    if stage == "after_intent" {
+                        s.conn.execute_batch("CHECKPOINT")?;
+                        assert!(!wal.exists());
+                    }
+                    if stage == "before_commit" {
+                        // Fail the engine's real WAL creation, leaving the intent durable.
+                        std::fs::create_dir(&wal)?;
+                    }
                 }
                 Ok(())
             })
@@ -883,7 +1073,6 @@ mod tests {
                 for (name, digest) in &before_files {
                     assert_eq!(after_files.get(name), Some(digest));
                 }
-                assert!(format!("{error:#}").contains("registered"), "{error:#}");
             } else {
                 assert_eq!(
                     files(),

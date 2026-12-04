@@ -2,7 +2,7 @@ import { hasTurnUsage } from '../lib/entities';
 import { ModelName } from '../components/model';
 import { useMemo, useState } from 'react';
 import { ChevronRight, Folder } from 'lucide-react';
-import { ActivityChart } from '../components/charts';
+import { ActivityChart } from '../components/lazyCharts';
 import { DataTable, type Column } from '../components/DataTable';
 import { TokenFacts } from '../components/tokens';
 import { AppLink, Async, ChartPanel, EmptyState, NoRecords, NotLoaded, PageHeader, Panel, plural, RankedBars, ShareStrip, Skeleton, Sparkline, SkeletonRows, Stat, StatRow, Tag, Tokens, Unknown, NotYetPage } from '../components/ui';
@@ -138,8 +138,8 @@ export default function Projects() {
     { key: 'agents', header: 'Sub-agents', align: 'end', sort: (r) => r.agents, render: (r) => num(r.agents, r.countsFailed) },
     { key: 'last', header: 'Last active', sort: (r) => lastSeen.get(r.id) ?? null, render: (r) => { const at = lastSeen.get(r.id); return at ? <time dateTime={at} title={fmtDateTime(at, timezone)}>{fmtRelative(at)}</time> : <span className="sr-only">No turns recorded</span>; } },
     { key: 'created', header: 'First seen', csvOnly: true, sort: (r) => r.created, render: () => null },
-    { key: 'runs', header: 'Runs', csvOnly: true, sort: (r) => r.runs, render: () => null },
-    { key: 'turns', header: 'Provider turns', csvOnly: true, sort: (r) => r.turns, render: () => null },
+    { key: 'runs', header: 'Runs', wide: true, align: 'end', sort: (r) => r.runs, render: (r) => num(r.runs, r.countsFailed) },
+    { key: 'turns', header: 'Provider turns', wide: true, align: 'end', sort: (r) => r.turns, render: (r) => num(r.turns, r.countsFailed) },
   ];
 
   const focusId = f.project ?? (list.length === 1 ? list[0].source_id : undefined);
@@ -165,6 +165,7 @@ export default function Projects() {
       )}
       {list.length > 0 && (loading || (hasTokens && rows.some((r) => (r.tokens ?? 0) > 0))) && (
         <Panel title="Share of reported tokens" className="share-panel">
+          {loading && <div className="share-slot skeleton" role="status" aria-label="Loading the share of tokens" />}
           {!loading && <ShareStrip label="Tokens by project" legend={8} note={rows.some((r) => r.atLeast) ? 'Some projects are lower bounds (≥ below)' : undefined} items={rows.map((r) => ({ key: r.id, text: r.name, label: r.name, value: r.tokens ?? 0, color: projectColor(r.id), dashed: dashedIds.has(r.id), href: hrefPatch({ project: r.id }) }))} />}
         </Panel>
       )}

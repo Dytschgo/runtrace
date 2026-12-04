@@ -2,6 +2,7 @@
 name = "t3ui-core"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -9,7 +10,9 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 duckdb = { version = "1.20000.1", features = ["bundled", "json", "parquet", "vscalar"] }
-rusqlite = { version = "0.38", features = ["bundled"] }
+flate2 = "1"
+parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "zstd"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 sha2 = "0.10"
 regex = "1"
 chacha20poly1305 = "0.10"
@@ -20,6 +23,19 @@ toml = "0.8"
 uuid = { version = "1", features = ["v7"] }
 tracing = "0.1"
 dirs = "7"
+memchr = "2"
+zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Threading"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3"
+proptest = "1"
+
+[[example]]
+name = "hcd-quota-warnings"
+path = "../../scripts/hcd/quota/warnings.rs"

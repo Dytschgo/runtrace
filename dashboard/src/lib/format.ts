@@ -59,7 +59,25 @@ export function fmtClock(iso: unknown, tz: string) {
 }
 export function fmtDay(iso: unknown, tz: string) {
   const d = validDate(iso);
-  return d ? dtf(tz, { weekday: 'short', day: 'numeric', month: 'short' }).format(d) : '—';
+  return d ? quarterCached(dayLabels, d.getTime(), tz, () => dtf(tz, { weekday: 'short', day: 'numeric', month: 'short' }).format(d)) : '—';
+}
+
+/**
+ * Every timezone's offset is a whole number of quarter hours, so within one UTC quarter hour the local date, hour and
+ * weekday cannot change. Charts bucket thousands of turns by day and hour, so those answers are kept per quarter hour
+ * instead of being formatted again for every turn.
+ */
+const QUARTER = 900_000;
+const dayLabels = new Map<string, string>();
+const partsCache = new Map<string, LocalParts>();
+function quarterCached<T>(cache: Map<string, T>, ms: number, tz: string, make: () => T): T {
+  const key = `${tz}|${Math.floor(ms / QUARTER)}`;
+  const hit = cache.get(key);
+  if (hit !== undefined) return hit;
+  if (cache.size > 50_000) cache.clear();
+  const value = make();
+  cache.set(key, value);
+  return value;
 }
 
 export function fmtRelative(iso: unknown, now = Date.now()) {
@@ -78,6 +96,11 @@ export interface LocalParts { date: string; hour: number; weekday: number }
 /** Calendar date, hour and Monday-first weekday of an instant in a timezone. */
 export function localParts(iso: string | Date, tz: string): LocalParts {
   const d = typeof iso === 'string' ? new Date(iso) : iso;
+  const ms = d.getTime();
+  if (Number.isFinite(ms)) return quarterCached(partsCache, ms, tz, () => formatParts(d, tz));
+  return formatParts(d, tz);
+}
+function formatParts(d: Date, tz: string): LocalParts {
   const parts = dtf(tz, { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23', weekday: 'short' }).formatToParts(d);
   const get = (t: string) => parts.find((p) => p.type === t)?.value ?? '';
   const weekday = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].indexOf(get('weekday'));
@@ -85,7 +108,18 @@ export function localParts(iso: string | Date, tz: string): LocalParts {
 }
 
 /** The UTC instant of local midnight on a yyyy-mm-dd date in a timezone. */
+const dayStarts = new Map<string, number>();
 export function zonedDayStart(date: string, tz: string): Date {
+  // Charts ask for the same few days thousands of times, so each day's start is worked out once per timezone.
+  const key = `${tz}|${date}`;
+  const known = dayStarts.get(key);
+  if (known !== undefined) return new Date(known);
+  if (dayStarts.size > 20_000) dayStarts.clear();
+  const start = computeDayStart(date, tz);
+  dayStarts.set(key, start.getTime());
+  return start;
+}
+function computeDayStart(date: string, tz: string): Date {
   const [y, m, d] = date.split('-').map(Number);
   const target = Date.UTC(y, m - 1, d);
   let guess = target;
@@ -137,8 +171,4 @@ export function snippet(text: string, needle: string, radius = 90): { before: st
     match: text.slice(i, end),
     after: text.slice(end, end + radius) + (end + radius < text.length ? '…' : ''),
   };
-}
-
-export function shortId(id: string) {
-  return id.length <= 14 ? id : `${id.slice(0, 8)}…${id.slice(-4)}`;
 }

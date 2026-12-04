@@ -50,8 +50,26 @@ jobs:
           prefix-key: v1-duckdb-release
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - name: Use a physical temporary directory on macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          # The default temp path can pass through /var. Archive fixtures require real directory ancestors.
+          physical_tmp=$(cd "$RUNNER_TEMP" && pwd -P)
+          printf 'TMPDIR=%s\n' "$physical_tmp" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked
+  dependencies:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --locked cargo-deny --version 0.22.2
+      - id: install-audit
+        run: cargo install --locked cargo-audit --version 0.22.2
+      - run: cargo deny --locked check
+      - if: ${{ !cancelled() && steps.install-audit.outcome == 'success' }}
+        run: cargo audit
   dashboard:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true'

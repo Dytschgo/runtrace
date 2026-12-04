@@ -13,10 +13,12 @@
 //! - Muse logs a refusal for an exhausted subscription, with its reset, in its session logs.
 use crate::storage::Store;
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const OFFSETS: &str = "quota:offsets";
 /// The latest limits of every harness T3 knows, as read on the last sync.
@@ -107,38 +109,111 @@ fn iso_ms(text: &str) -> Option<i64> {
         .map(|d| d.timestamp_millis())
 }
 
-fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+pub(crate) fn files_with_extension(dir: &Path, extension: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {
-            files(&p, out);
-        } else if p.extension().is_some_and(|x| x == "jsonl") {
+            files_with_extension(&p, extension, out);
+        } else if p.extension().is_some_and(|x| x == extension) {
             out.push(p);
         }
     }
 }
 
-/// The complete lines added to a log since the given offset, and the offset after the last complete one.
-fn new_lines(path: &Path, from: u64) -> Option<(String, u64)> {
+const LOG_CHUNK: u64 = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(untagged)]
+enum LogOffset {
+    Complete(u64),
+    Skipping { oversized_line_at: u64 },
+}
+
+/// Read one bounded chunk and commit only complete lines. Record a cursor
+/// inside an oversized line so the next sample can find its end.
+fn new_lines(path: &Path, from: LogOffset, budget: &mut u64) -> Option<(String, LogOffset)> {
     let len = std::fs::metadata(path).ok()?.len();
+    let (from, skipping) = match from {
+        LogOffset::Complete(from) => (from, false),
+        LogOffset::Skipping { oversized_line_at } => (oversized_line_at, true),
+    };
     // A shorter file than before was rewritten, so it is read again from the start.
     let start = if len < from { 0 } else { from };
-    if len == start {
+    let chunk = (len - start).min(LOG_CHUNK).min(*budget);
+    if chunk == 0 {
         return None;
     }
     let mut f = std::fs::File::open(path).ok()?;
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut buf = Vec::new();
-    f.take(len - start).read_to_end(&mut buf).ok()?;
-    let end = buf.iter().rposition(|&b| b == b'\n')? + 1;
-    buf.truncate(end);
-    Some((
-        String::from_utf8_lossy(&buf).into_owned(),
-        start + end as u64,
-    ))
+    f.take(chunk).read_to_end(&mut buf).ok()?;
+    *budget -= buf.len() as u64;
+    let begin = if skipping && start == from {
+        buf.iter().position(|&b| b == b'\n').map(|i| i + 1)
+    } else {
+        Some(0)
+    };
+    if let Some(begin) = begin
+        && let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1)
+    {
+        return Some((
+            String::from_utf8_lossy(&buf[begin..end]).into_owned(),
+            LogOffset::Complete(start + end as u64),
+        ));
+    }
+    if begin.is_none() || chunk == LOG_CHUNK {
+        return Some((
+            String::new(),
+            LogOffset::Skipping {
+                oversized_line_at: start + buf.len() as u64,
+            },
+        ));
+    }
+    None
+}
+
+struct LogScan {
+    offsets: HashMap<String, LogOffset>,
+    remaining: u64,
+    deadline: Instant,
+}
+
+impl LogScan {
+    fn exhausted(&self) -> bool {
+        self.remaining < LOG_CHUNK || Instant::now() >= self.deadline
+    }
+
+    fn read(&mut self, dir: &Path, process: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if self.exhausted() {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_dir() {
+                    self.read(&path, process)?;
+                } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+                    let key = path.to_string_lossy().into_owned();
+                    let offset = self
+                        .offsets
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(LogOffset::Complete(0));
+                    if let Some((lines, end)) = new_lines(&path, offset, &mut self.remaining) {
+                        process(&lines)?;
+                        self.offsets.insert(key, end);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Writer<'a> {
@@ -559,15 +634,20 @@ pub fn collect(s: &Store, t3_caches: Option<&Path>) -> Result<Value> {
 pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<Value> {
     // Manifest, hot rows and sampling offsets must share one snapshot while
     // cold maintenance is running on the independent import connection.
+    let _files = s.archive_files.read()?;
     s.conn.execute_batch("BEGIN")?;
     let transaction = QuotaTransaction {
         connection: &s.conn,
         committed: false,
     };
-    let mut offsets: HashMap<String, u64> = s
-        .setting(OFFSETS)
-        .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_default();
+    let mut logs = LogScan {
+        offsets: s
+            .setting(OFFSETS)
+            .and_then(|v| serde_json::from_str(&v).ok())
+            .unwrap_or_default(),
+        remaining: 16 * 1024 * 1024,
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
     let mut w = Writer {
         s,
         samples: 0,
@@ -613,6 +693,7 @@ pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<
             }
         }
     }
+    logs.deadline = Instant::now() + Duration::from_secs(5);
     let result = (|| -> Result<()> {
         // Codex, including its separate homes for other accounts.
         for (dir, provider) in [
@@ -620,35 +701,21 @@ pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<
             (".codex-meta", "codex-meta"),
             (".codex-ollama", "codex-ollama"),
         ] {
-            let mut list = vec![];
-            files(&home.join(dir).join("sessions"), &mut list);
-            for path in list {
-                let key = path.to_string_lossy().into_owned();
-                let Some((text, end)) = new_lines(&path, offsets.get(&key).copied().unwrap_or(0))
-                else {
-                    continue;
-                };
+            logs.read(&home.join(dir).join("sessions"), &mut |text| {
                 w.last.clear();
                 for line in text.lines() {
                     codex_line(&mut w, provider, line)?;
                 }
-                offsets.insert(key, end);
-            }
+                Ok(())
+            })?;
         }
         // Claude Code's refusals.
-        let mut list = vec![];
-        files(&home.join(".claude").join("projects"), &mut list);
-        for path in list {
-            let key = path.to_string_lossy().into_owned();
-            let Some((text, end)) = new_lines(&path, offsets.get(&key).copied().unwrap_or(0))
-            else {
-                continue;
-            };
+        logs.read(&home.join(".claude").join("projects"), &mut |text| {
             for line in text.lines() {
                 claude_line(&mut w, line)?;
             }
-            offsets.insert(key, end);
-        }
+            Ok(())
+        })?;
         // Claude Code's latest reading of its windows.
         if let Ok(raw) = std::fs::read_to_string(home.join(".claude.json"))
             && let Ok(j) = serde_json::from_str::<Value>(&raw)
@@ -688,26 +755,19 @@ pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<
             }
         }
         // Muse's refusals.
-        let mut list = vec![];
-        files(
+        logs.read(
             &home
                 .join(".local")
                 .join("share")
                 .join("muse")
                 .join("sessions"),
-            &mut list,
-        );
-        for path in list {
-            let key = path.to_string_lossy().into_owned();
-            let Some((text, end)) = new_lines(&path, offsets.get(&key).copied().unwrap_or(0))
-            else {
-                continue;
-            };
-            for line in text.lines() {
-                muse_line(&mut w, line)?;
-            }
-            offsets.insert(key, end);
-        }
+            &mut |text| {
+                for line in text.lines() {
+                    muse_line(&mut w, line)?;
+                }
+                Ok(())
+            },
+        )?;
         // Every harness T3 asks, last so its readings follow the ones above, then the ones Runtrace asks itself.
         let mut harnesses = match t3_caches {
             Some(dir) => t3_cache(&mut w, dir)?,
@@ -736,14 +796,40 @@ pub fn collect_from(s: &Store, home: &Path, t3_caches: Option<&Path>) -> Result<
         Ok(())
     })();
     result?;
-    s.set(OFFSETS, &serde_json::to_string(&offsets)?)?;
+    s.set(OFFSETS, &serde_json::to_string(&logs.offsets)?)?;
+    if s.analytics_ready() && (w.samples > 0 || w.events > 0) {
+        crate::quota::refresh_windows(s)?;
+    }
     transaction.commit()?;
-    Ok(json!({"samples_added": w.samples, "events_added": w.events}))
+    Ok(
+        json!({"samples_added": w.samples, "events_added": w.events, "log_scan_budget_reached": logs.exhausted()}),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_log_reads_resume_a_large_line_and_keep_an_incomplete_tail() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("session.jsonl");
+        let mut data = vec![b'x'; LOG_CHUNK as usize + 22];
+        data.extend_from_slice(b"\nkeep\npartial");
+        std::fs::write(&log, data).unwrap();
+        let mut budget = LOG_CHUNK * 2;
+        let (first, from) = new_lines(&log, LogOffset::Complete(0), &mut budget).unwrap();
+        assert!(first.is_empty());
+        assert!(matches!(
+            from,
+            LogOffset::Skipping {
+                oversized_line_at: LOG_CHUNK
+            }
+        ));
+        let (next, from) = new_lines(&log, from, &mut budget).unwrap();
+        assert_eq!(next, "keep\n");
+        assert!(new_lines(&log, from, &mut budget).is_none());
+    }
 
     #[test]
     fn failed_history_read_releases_sampling_transaction() {

@@ -37,5 +37,4 @@ export function fromQueries<T, R>(qs: QueryLike<T>[], combine: (data: T[]) => R)
   return stale && stale.state === 'ready' && stale.stale ? { state: 'ready', data, stale: stale.stale } : { state: 'ready', data };
 }
 
-export const isReady = <T>(l: Load<T>): l is Extract<Load<T>, { state: 'ready' }> => l.state === 'ready';
 export const dataOf = <T>(l: Load<T>): T | undefined => (l.state === 'ready' ? l.data : undefined);

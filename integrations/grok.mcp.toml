@@ -1,0 +1,3 @@
+[mcp_servers.runtrace]
+command = "runtrace"
+args = ["mcp", "serve"]

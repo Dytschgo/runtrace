@@ -42,7 +42,39 @@ Browser tests exercise the built app against a synthetic fixture history (below)
 
 core/importer.rs is the verified source adapter. Storage, privacy, analytics, quota and compression have separate modules; API/MCP live in the CLI crate. Add versioned migrations for analytics changes. Never migrate or write the T3 source DB. Source diagnostics print row positions/schema errors, not captured content.
 
-Performance experiments must state build, dataset, concurrent work, samples and coverage. See performance-and-compression.md and scripts/benchmark_import.py. Hosted CI was authored but not run. cargo-nextest, cargo-audit and cargo-deny were not installed during this session.
+Performance experiments must state build, dataset, concurrent work, samples and coverage. See performance-and-compression.md and scripts/benchmark_import.py.
+
+## Rust dependency checks
+
+Run the same pinned versions as the CI dependency job from the repository root.
+On Windows, first dot-source `scripts/scratch-env.ps1` with a task name and add
+its Cargo bin directory to your PATH (`$env:Path = "$env:CARGO_HOME\bin;$env:Path"`).
+
+```sh
+cargo install --locked cargo-deny --version 0.22.2
+cargo install --locked cargo-audit --version 0.22.2
+cargo deny --locked check
+cargo audit
+```
+
+Both checks fetch the current RustSec database. Cargo-deny also checks licenses,
+duplicate versions, banned crates and dependency sources.
+
+RustSec lists Chrono as unmaintained in [RUSTSEC-2026-0543](https://rustsec.org/advisories/RUSTSEC-2026-0543.html).
+Runtrace depends on Chrono directly and through DuckDB's Arrow dependencies.
+Cargo-deny treats the direct dependency as an error. Cargo-audit reports it
+as an informational warning.
+
+To regenerate the CycloneDX JSON SBOMs, extract a Git archive of the revision
+you want to inventory into a scratch directory. Run these commands from the
+extracted workspace root. Cargo CycloneDX writes one `*.cdx.json` file alongside
+each member's manifest. The target flag includes platform-specific Cargo
+dependencies across all targets.
+
+```sh
+cargo install --locked cargo-cyclonedx --version 0.5.9
+cargo cyclonedx --format json --target all
+```
 
 ## Browser tests on the fixture
 
@@ -60,7 +92,7 @@ What happens (dashboard/tests/global-setup.ts):
 
 1. A fresh directory is made under the system temp folder, outside the repository, with a config for port 4398, `collect_on_serve = false`, this checkout's `dashboard/dist`, and a DuckDB file in that directory. The source path points at nothing, so no real T3 database is ever read.
 2. `t3ui fixture --now <instant>` fills the empty database. The command is hidden and refuses a database that already holds rows. Every record is placed relative to `--now` and nothing is random, so one instant always gives the same records. crates/core/src/fixture.rs describes the layout: session-log hours only before day 88, a 15-day stretch with no records, provider turns from five providers and eleven models (plus turns that name no model), delegation trees, tool calls with redacted placeholder secrets, and Codex and Claude quota with resets past and future and limits hit.
-3. `t3ui serve` starts with `T3UI_NOW` set to the same instant, so quota queries compare resets with that instant instead of the wall clock. The setup waits for `/health/ready` and checks the PID it answers with is the process it started.
+3. `runtrace serve` starts with `RUNTRACE_TEST_FIXTURES=1` and `RUNTRACE_NOW` set to the same instant, so quota queries compare resets with the fixture clock. The setup waits for `/health/ready` and checks the PID it answers with is the process it started.
 4. Each browser context gets the same instant on its clock (`context.clock.install`, in tests/fixture.ts). Time runs on from there, so timers and React Query keep working, and the dashboard's own time zone stays Europe/Zurich.
 5. When the run ends, exactly that service process is stopped by its PID and the directory is removed. Set `RUNTRACE_KEEP_FIXTURE=1` to keep it for a look.
 
@@ -78,11 +110,22 @@ Tests that need a moment of the fixture name it through `FIXTURE` and `day(n, hh
 
 The frame-rate check (tests/frames.spec.ts) is its own Playwright project. It runs alone after the other tests, with the real browser clock, because a frame rate measured beside parallel browsers measures the machine. If another test fails it is not run; run it by itself with `npx playwright test --project=frame-rate --no-deps`.
 
-`T3UI_NOW` is for tests only. Unset, the service uses the system clock exactly as before.
+`RUNTRACE_NOW` and its legacy alias `T3UI_NOW` require the explicit fixture opt-in. The same opt-in is required by `RUNTRACE_REQUEST_USAGE_ROOT`, which sends fixture imports to an isolated agent-log directory. Set these on the test process only. When running the workspace importer tests, pass `RUNTRACE_TEST_FIXTURES=1` and an empty scratch directory for `RUNTRACE_REQUEST_USAGE_ROOT`. The soak runner prepares its own empty agent-log directory.
+
+The dashboard tooling reads these environment variables.
+
+| Variable | Purpose |
+| --- | --- |
+| `RUNTRACE_API` | Backend URL for Vite's development proxy. |
+| `RUNTRACE_EXE` or `RUNTRACE_T3UI` | Executable to use for the Playwright fixture. |
+| `RUNTRACE_BASE_URL` | Use an existing test service instead of starting a fixture. |
+| `RUNTRACE_FIXTURE_PORT`, `RUNTRACE_FIXTURE_NOW` | Fixture listener port and clock. |
+| `RUNTRACE_KEEP_FIXTURE`, `RUNTRACE_TEST_OUTPUT` | Retain the fixture directory and select Playwright's output folder, respectively. |
+| `RUNTRACE_UI_PREVIEW` | Optional preview target used by the route-state browser test. |
 
 ## State machines
 
-Offline `runtrace import` now defaults to at most 112 MB of DuckDB memory and one database worker, independently of the configured serving budget. A lower configured memory budget is preserved. `--memory-limit-mb` (64–8192) and `--threads` (1–16) explicitly override the offline choices. `import --verify` keeps its previous at-most-128 MB default because it runs analytics rather than a backfill. The import JSON report includes the effective `import_memory_limit_mb` and `import_threads`. The database memory budget is not a process working-set cap. A 64 MB experiment failed checkpointing and a 96 MB late replay failed native work; do not infer that a smaller budget always works. The 112 MB candidate passes eight-batch late-checkpoint checks but its full import exceeds 400 MB; this remains an unqualified candidate, not a process-memory cap.
+Offline `runtrace import` uses one database worker by default. An initial import uses at most 112 MB of DuckDB memory, and an incremental import uses the configured storage budget to accommodate WAL replay and existing indexes. `--memory-limit-mb` (64–8192) and `--threads` (1–16) explicitly override the offline choices. `import --verify` keeps its previous at-most-128 MB default because it runs analytics rather than a backfill. The import JSON report includes the effective `import_memory_limit_mb` and `import_threads`. The database memory budget is not a process working-set cap. A 64 MB experiment failed checkpointing and a 96 MB late replay failed native work; do not infer that a smaller budget always works. The 112 MB candidate passes eight-batch late-checkpoint checks but its full import exceeds 400 MB; this remains an unqualified candidate, not a process-memory cap.
 
 Imports commit at 1,000 changed rows or roughly 4 MiB of retained content, whichever arrives first. The content boundary prevents large tool outputs from remaining pinned for an entire 1,000-row transaction. Regression coverage checks every byte of 64 one-megabyte results at a 128 MB database budget and verifies an unchanged second import. Full-history memory qualification remains unproved after the bounded retry; see hill-climb-20261118.md. Windows MSVC binaries embed the segment-heap setting, which lowers measured working set in paired partial runs but does not prevent late native database-budget failures.
 

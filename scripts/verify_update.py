@@ -26,6 +26,7 @@ original = Path(a.exe).resolve()
 candidate = Path(a.candidate).resolve()
 env = {k: v for k, v in os.environ.items() if not k.startswith(('RUNTRACE_', 'T3UI_'))}
 env['RUNTRACE_NOW'] = '2026-11-08T13:37:00Z'
+env['RUNTRACE_TEST_FIXTURES'] = '1'
 old_version = subprocess.check_output([str(original), '--version'], env=env, text=True).strip().split()[-1]
 new_version = subprocess.check_output([str(candidate), '--version'], env=env, text=True).strip().split()[-1]
 assert tuple(map(int,new_version.split('.'))) > tuple(map(int,old_version.split('.')))

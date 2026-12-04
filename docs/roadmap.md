@@ -1,17 +1,12 @@
 # Next implementation increments
 
-Completed in the performance iteration: concurrent single-process collection/API serving, indexed source revision skips, prepared writes, project/1,000-entity recovery boundaries, per-project retries/checkpoints, per-turn token metadata, existing Just Run It correlation, a complete interactive dashboard, typed analytical caches, lossless normalized Parquet snapshots/restore, and installation-scoped purge-ledger protection.
+The climb branch includes resumable parallel first import, registered cold-file recovery, transaction-maintained rollups and redacted search, turn pricing with request evidence, quota forecasts and warnings, spend reservations, and health-checked update rollback. [The round log](hill-climb-delusional-log.md) records measured results and qualification gaps.
 
-Remaining work, in order of value:
+1. Qualify physical peer and hub machines over LAN and Tailscale. Exercise mixed binaries, long outages, cold history, concurrent collection and recovery after interrupted pulls. [Multi-device checklist](remote-machines.md#multi-device-qualification)
+2. Improve quota replay evidence with consistently sampled held-out windows, including more truly limited windows and providers. Measure warning lead time and false alarms before changing the rule.
+3. Publish an OpenAPI description and extend request cancellation, timeouts and stable filter coverage. Continue performance qualification on realistic and scaled stores.
+4. Improve provider-call and model evidence where source data supports it. Retain explicit coverage for unpriced or estimated turns, native subagents, retries and migrations.
+5. Run the full 24-hour soak, final forced-kill archive qualification and hosted dependency checks before release. Verify a real sign-in, reboot and sleep/resume cycle when that work resumes.
+6. Investigate an event-watermark cursor or an authenticated source adapter when a concrete reconnect or scale requirement warrants one. Preserve read-only source access and detect gaps before advancing checkpoints.
 
-1. The historical 34-project backfill completed in the November 6 iteration. The current frozen-source first-import memory qualification is separate and remains unqualified; see [the current evidence](hill-climb-20261118.md). Further first-import memory tuning is stopped after the bounded retry, per the user. Any new profiling experiment requires revisiting that instruction. Use profiling to reduce row-by-row cold import work; preserve secret filtering and terminal-run evidence. Add a projection-watermark-aware cursor over the verified generic orchestration event log, with prune-gap fallback to revision scans.
-2. Implement supported authenticated HTTP/WebSocket transport using inspected contracts, OS-keychain credential references and a real linked remote machine. Validate reconnect, retained-history catch-up and measured clock offset.
-3. Integrate live provider-limit snapshots through an authenticated read-only interface. Persist sampling windows before presenting quota waste; historical windows without snapshots remain unavailable.
-4. Add an efficient local redacted full-text index with transactional invalidation and purge/restore tests. Measure rare/common searches and million-event queries. Add query interruption, OpenAPI and complete stable filtering.
-5. Full-history serving, two 500-request mixed workloads, complete stored-value restores and installed automatic eviction are now qualified in the current report. Registered Parquet unions, exact eviction/restore comparisons, tombstones, corrections and transactional reader snapshots also pass synthetic regressions. Finish immutable-file lifecycle handling and retain native hot-query speed.
-6. Improve provider-session evidence for migrated history and individual model-call linkage where the source permits it. Keep native-subagent tokens separate from main-agent turns.
-7. Finish derived comparisons, environment/quality filters and complete operational metrics/soak tests. Machine/status global filters and labelled observed timed delegation chains are implemented; causal wait/dependency analysis still requires source evidence.
-
-No T3 fork is justified. Existing read contracts and usage-limit capability should be integrated first. A minimal optional read-only patch requires a specific source telemetry gap demonstrated by a failing test; none is proposed without that evidence.
-
-The November 6 council iteration adds bounded bulk-page memory behavior, provider-turn revision skipping, cache-write aggregate coverage, purge-before-hydration ordering and pre-cache Parquet restoration tests. The November 17 iteration adds registered cold eviction and unions; it does not implement the event cursor or remote authentication.
+The frozen-source first import now completes. The earlier whole-process memory goal remains open and memory tuning is paused.

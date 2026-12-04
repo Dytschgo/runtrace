@@ -412,6 +412,108 @@ fn legacy_migration_clock_default_is_removed_and_rust_supplies_the_instant() {
 }
 
 #[test]
+fn legacy_secondary_indexes_are_retired_with_wal_rows_and_constraints_intact() {
+    let (_tmp, mut c) = fixture();
+    c.storage.memory_limit_mb = 512;
+    let fingerprint = |conn: &duckdb::Connection| -> (i64, String) {
+        conn.query_row(
+            "SELECT count(*),sum(hash(id,thread_id,occurred_at,data)::HUGEINT)::VARCHAR FROM records",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).unwrap()
+    };
+    let before = {
+        let old = duckdb::Connection::open(&c.storage.duckdb_path).unwrap();
+        old.execute_batch(include_str!("../../../migrations/001_initial.sql"))
+            .unwrap();
+        old.execute_batch(
+            "SET threads=1; SET memory_limit='512MB'; SET checkpoint_threshold='-1';
+             INSERT INTO records SELECT md5(i::VARCHAR),'thread','local',i::VARCHAR,'p',
+               md5(i::VARCHAR)||md5((i+1)::VARCHAR)||repeat('x',128),null,
+               '2026-01-01T00:00:00Z','2026-01-01T00:00:00Z','partial','legacy','v1',
+               '2026-01-01T00:00:00Z',md5(i::VARCHAR),json_object('ordinal',i)
+             FROM range(160000) t(i);
+             CREATE INDEX records_kind_time ON records(kind,occurred_at);
+             CREATE INDEX records_thread ON records(thread_id)",
+        )
+        .unwrap();
+        assert!(old.execute_batch("SET memory_limit='32MB'").is_err());
+        old.execute_batch(
+            "CHECKPOINT;
+             UPDATE records SET thread_id='changed' WHERE source_id='1';
+             PRAGMA disable_checkpoint_on_shutdown",
+        )
+        .unwrap();
+        fingerprint(&old)
+    };
+    assert!(std::path::Path::new(&format!("{}.wal", c.storage.duckdb_path)).is_file());
+    let upgraded = Store::open(&c).unwrap();
+    upgraded.conn.execute_batch("CHECKPOINT").unwrap();
+    assert_eq!(fingerprint(&upgraded.conn), before);
+    let indexes: i64 = upgraded
+        .conn
+        .query_row(
+            "SELECT count(*) FROM duckdb_indexes() WHERE table_name='records'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(indexes, 0);
+    let constraints: i64 = upgraded
+        .conn
+        .query_row(
+            "SELECT count(*) FROM duckdb_constraints() WHERE table_name='records'
+         AND constraint_type IN ('PRIMARY KEY','UNIQUE')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(constraints, 2);
+}
+
+#[test]
+fn thread_cost_index_retirement_preserves_rollups_with_pending_wal() {
+    let (_tmp, config) = fixture();
+    let store = Store::open(&config).unwrap();
+    store.enable_analytics().unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO analytics_thread_costs(thread_id,n,units_total)
+         VALUES ('same-thread',1,11),('same-thread',1,22);
+         CREATE INDEX analytics_thread_cost_id ON analytics_thread_costs(thread_id);
+         CREATE INDEX analytics_status_thread_cost_id ON analytics_status_thread_costs(thread_id);
+         CHECKPOINT;
+         PRAGMA disable_checkpoint_on_shutdown;
+         UPDATE analytics_thread_costs SET units_total=23 WHERE units_total=22",
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&config).unwrap();
+    store.conn.execute_batch("CHECKPOINT").unwrap();
+    let count = |sql| {
+        store
+            .conn
+            .query_row(sql, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!(
+        count(
+            "SELECT count(*) FROM duckdb_indexes()
+        WHERE index_name IN ('analytics_thread_cost_id','analytics_status_thread_cost_id')"
+        ),
+        0
+    );
+    assert_eq!(
+        count(
+            "SELECT sum(units_total)::BIGINT FROM analytics_thread_costs
+        WHERE thread_id='same-thread'"
+        ),
+        34
+    );
+}
+
+#[test]
 fn large_tool_outputs_commit_without_exhausting_the_import_budget() {
     let (_tmp, mut c) = fixture();
     c.storage.memory_limit_mb = 128;
@@ -1805,6 +1907,50 @@ fn deferring_between_projects_preserves_commits_and_catches_up() {
     assert_eq!(resumed["partial_sync"], false);
     assert_eq!(resumed["projects_synced"], 2);
     assert_eq!(resumed["changed"], 1, "only the second project is new");
+}
+
+#[test]
+fn full_import_refreshes_thread_snapshot_after_source_changes() {
+    let (_tmp, c) = fixture();
+    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    let date = "2026-01-01T00:00:00Z";
+    source
+        .execute(
+            "INSERT INTO projection_projects VALUES ('z','Later',?,?,NULL)",
+            [date, date],
+        )
+        .unwrap();
+    let s = Store::open(&c).unwrap();
+    let mut checks = 0;
+    let report = importer::import_while(&c, &s, &Options::default(), || {
+        checks += 1;
+        if checks == 3 {
+            let thread = json!({"id":"late","projectId":"z","title":"Late thread",
+                                "createdAt":date,"updatedAt":date});
+            source
+                .execute(
+                    "INSERT INTO orchestration_v2_projection_threads VALUES (?,?,'z')",
+                    rusqlite::params![thread.to_string(), date],
+                )
+                .unwrap();
+        }
+        true
+    })
+    .unwrap();
+    assert_eq!(report["projects_synced"], 2);
+    let threads: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM records WHERE kind='thread' AND project_id='z'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(threads, 1);
+    assert_eq!(
+        importer::import(&c, &s, &Options::default()).unwrap()["changed"],
+        0
+    );
 }
 
 #[test]
@@ -3709,12 +3855,302 @@ fn review_old_relative_manifest_reanchors_against_verified_archive_directory() {
 }
 
 #[test]
-fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
+fn frozen_import_reuses_its_completed_snapshot_only_under_the_same_policy() {
+    for readers in [None, Some(4)] {
+        verify_checkpointed_import_replay(readers);
+    }
+}
+
+fn verify_checkpointed_import_replay(readers: Option<u16>) {
     let (_tmp, mut c) = fixture();
-    c.storage.memory_limit_mb = 128;
-    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    c.storage.memory_limit_mb = 112;
+    let options = Options {
+        archive_batches: true,
+        immutable_source_readers: readers,
+        ..Default::default()
+    };
+    let mut s = Store::open_frozen_import(&c).unwrap();
+    let first = importer::import_frozen(&c, &mut s, &options).unwrap();
+    assert_eq!(first["partial_sync"], false);
+    assert!(first["changed"].as_u64().unwrap() > 0);
+    let report_key = format!("import_report:{}", c.source.instance_id);
+    let committed = s.setting(&report_key).unwrap();
+    drop(s);
+
+    let mut s = Store::open_frozen_import(&c).unwrap();
+    let repeated = importer::import_frozen(&c, &mut s, &options).unwrap();
+    assert_eq!(repeated["changed"], 0);
+    assert_eq!(s.setting(&report_key).unwrap(), committed);
+
+    s.set("privacy:p", "metadata_only").unwrap();
+    let changed = importer::import_frozen(&c, &mut s, &options).unwrap();
+    assert_eq!(changed["partial_sync"], false);
+    assert!(changed["changed"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn first_import_builds_dense_search_postings_under_a_tight_budget() {
+    use std::fmt::Write;
+
+    let (_tmp, mut c) = fixture();
+    c.storage.memory_limit_mb = 64;
+    let mut source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
     source.execute_batch("CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,updated_at TEXT,type TEXT,status TEXT,payload_json TEXT)").unwrap();
     let date = t3ui_core::storage::now();
+    let transaction = source.transaction().unwrap();
+    {
+        let mut insert = transaction.prepare("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','r',?,'command_execution','completed',?)").unwrap();
+        for n in 0..1400 {
+            let source_id = format!("item-{n}");
+            let mut output = String::new();
+            // Distinct tokens in one hour exercise expansion and grouping,
+            // even though the raw text and regular analytics fit the budget.
+            for word in 0..800 {
+                write!(output, "word{n:04}part{word:04} ").unwrap();
+            }
+            if matches!(n, 10 | 1300) {
+                output.push_str("quartz witness quartz quartzite");
+            }
+            let payload = json!({"id":source_id,"threadId":"t","runId":"r",
+                "type":"command_execution","status":"completed","startedAt":date,
+                "completedAt":date,"output":output});
+            insert
+                .execute(rusqlite::params![source_id, date, payload.to_string()])
+                .unwrap();
+        }
+    }
+    transaction.commit().unwrap();
+    drop(source);
+
+    let mut store = Store::open_frozen_import(&c).unwrap();
+    store
+        .conn
+        .execute_batch("SET threads=1; SET preserve_insertion_order=false")
+        .unwrap();
+    let options = Options {
+        archive_batches: true,
+        ..Options::default()
+    };
+    assert_eq!(
+        importer::import_frozen(&c, &mut store, &options).unwrap()["partial_sync"],
+        false
+    );
+    for query in ["QUARTZ", "quartz witness"] {
+        let filter = Filter {
+            project: Some("p".into()),
+            q: Some(query.into()),
+            ..Filter::default()
+        };
+        let result = analytics::query(&store, "search", &filter).unwrap();
+        let rows = result["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let ids = rows
+            .iter()
+            .map(|row| row["source_id"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ids, ["item-10", "item-1300"].into_iter().collect());
+    }
+}
+
+#[test]
+fn default_first_imports_maintain_analytics_and_catch_concurrent_wal_commits() {
+    let (tmp, mut c) = fixture();
+    let writer = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    writer.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE orchestration_v2_projection_nodes(node_id TEXT PRIMARY KEY,run_id TEXT);
+         CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id TEXT PRIMARY KEY,thread_id TEXT,node_id TEXT,payload_json TEXT);
+         INSERT INTO orchestration_v2_projection_nodes VALUES ('node','r')",
+    ).unwrap();
+    let date = t3ui_core::storage::now();
+    let turn = json!({"id":"turn", "nodeId":"node", "status":"completed", "startedAt":date,
+    "completedAt":date, "model":"gpt-5", "turnTokenUsage":{
+        "usageScope":"main_agent","usageStatus":"complete","inputTokens":100,"outputTokens":50
+    }});
+    writer
+        .execute(
+            "INSERT INTO orchestration_v2_projection_provider_turns VALUES ('turn','t','node',?)",
+            [turn.to_string()],
+        )
+        .unwrap();
+    let write_message = |id: &str| {
+        let message = json!({"id":id,"threadId":"t","runId":"r","role":"assistant",
+            "text":"Synthetic snapshot message", "createdAt":date,"updatedAt":date,"streaming":false});
+        writer
+            .execute(
+                "INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?,'t','r',?)",
+                rusqlite::params![message.to_string(), date, id, date],
+            )
+            .unwrap();
+    };
+    for i in 0..40 {
+        write_message(&format!("snapshot-before-{i}"));
+    }
+    let service = Store::open(&c).unwrap();
+    let seed_quota = |store: &Store| {
+        store.conn.execute_batch(
+            "INSERT INTO quota_samples VALUES
+             ('fixture','hourly','2025-01-01T00:00:00Z',23,'2025-01-01T01:00:00Z',60,NULL,'fixture')"
+        ).unwrap();
+    };
+    seed_quota(&service);
+    service.enable_analytics().unwrap();
+    let mut poll = importer::CollectorSnapshot::default();
+    let mut admission_calls = 0;
+    let first = poll
+        .collect_while(&c, &service, false, || {
+            admission_calls += 1;
+            if admission_calls == 2 {
+                write_message("snapshot-after");
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(first["partial_sync"], false, "{first}");
+    let row_count = |store: &Store, sql: &str| -> i64 {
+        store.conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    };
+    let late_row = "SELECT count(*) FROM analytics_records WHERE source_id='snapshot-after'";
+    assert_eq!(row_count(&service, late_row), 0);
+    assert_eq!(
+        row_count(&service, "SELECT count(*) FROM analytics_costs"),
+        1
+    );
+    assert_eq!(
+        poll.collect_while(&c, &service, true, || true).unwrap()["changed"],
+        1
+    );
+    assert_eq!(row_count(&service, late_row), 1);
+    let unchanged = poll.collect_while(&c, &service, true, || true).unwrap();
+    assert_eq!(unchanged["changed"], 0);
+    assert_eq!(unchanged["source_unchanged"], true);
+
+    c.storage.duckdb_path = tmp.path().join("incremental.duckdb").display().to_string();
+    let incremental = Store::open(&c).unwrap();
+    seed_quota(&incremental);
+    incremental.enable_analytics().unwrap();
+    assert_eq!(
+        importer::import(&c, &incremental, &Options::default()).unwrap()["partial_sync"],
+        false
+    );
+
+    c.storage.duckdb_path = tmp.path().join("cli.duckdb").display().to_string();
+    c.storage.archive_path = tmp.path().join("cli-archive").display().to_string();
+    c.storage.memory_limit_mb = 112;
+    let mut cli = Store::open_frozen_import(&c).unwrap();
+    seed_quota(&cli);
+    cli.conn
+        .execute_batch("SET threads=1; SET preserve_insertion_order=false")
+        .unwrap();
+    let options = Options {
+        archive_batches: true,
+        ..Options::default()
+    };
+    assert_eq!(
+        importer::import_frozen(&c, &mut cli, &options).unwrap()["partial_sync"],
+        false
+    );
+    let api_digest = |store: &Store, route, q: Option<&str>, status: Option<&str>| {
+        let filter = Filter {
+            project: q.map(|_| "p".into()),
+            q: q.map(str::to_owned),
+            status: status.map(str::to_owned),
+            ..Filter::default()
+        };
+        let mut response = analytics::query(store, route, &filter).unwrap();
+        if let Some(rows) = response["data"].as_array_mut() {
+            if route == "search" {
+                assert!(!rows.is_empty());
+            }
+            for row in rows {
+                row.as_object_mut().unwrap().remove("captured_at");
+            }
+        }
+        // Physical sizes and observed sync timing depend on the ingest path.
+        for key in [
+            "duckdb_bytes",
+            "archive_bytes",
+            "cold_segments",
+            "import_reports",
+            "sync_progress",
+        ] {
+            response.as_object_mut().unwrap().remove(key);
+        }
+        for key in ["checkpoints", "project_checkpoints"] {
+            if let Some(rows) = response[key].as_array_mut() {
+                for row in rows {
+                    row.as_object_mut()
+                        .unwrap()
+                        .remove("last_successful_sync_at");
+                }
+            }
+        }
+        privacy::hash(&response.to_string())
+    };
+    for (route, q, status) in [
+        ("overview", None, None),
+        ("activity/hourly", None, None),
+        ("activity/hourly", None, Some("completed")),
+        ("cost/coverage", None, None),
+        ("usage/efficiency", None, None),
+        ("storage", None, None),
+        ("data-quality", None, None),
+        ("quota/windows", None, None),
+        ("timeline", None, None),
+        ("search", Some("snapsh"), None),
+        ("search", Some("snapshot message"), None),
+        ("search", Some("snapshot%message"), Some("completed")),
+    ] {
+        let expected = api_digest(&incremental, route, q, status);
+        assert_eq!(
+            api_digest(&service, route, q, status),
+            expected,
+            "collector {route} {q:?}"
+        );
+        assert_eq!(
+            api_digest(&cli, route, q, status),
+            expected,
+            "offline {route} {q:?}"
+        );
+    }
+    assert_eq!(
+        row_count(
+            &cli,
+            "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN (
+        'analytics_record_id','analytics_thread_id','analytics_source_id',
+        'analytics_cost_id')"
+        ),
+        4
+    );
+    write_message("snapshot-cli-catch-up");
+    let follow_up = importer::import_frozen(&c, &mut cli, &options).unwrap();
+    assert_eq!(follow_up["partial_sync"], false, "{follow_up}");
+    assert_eq!(follow_up["changed"], 1, "{follow_up}");
+    for table in ["records", "analytics_records"] {
+        assert_eq!(
+            row_count(
+                &cli,
+                &format!("SELECT count(*) FROM {table} WHERE source_id='snapshot-cli-catch-up'")
+            ),
+            1
+        );
+    }
+    assert_eq!(
+        importer::import_frozen(&c, &mut cli, &options).unwrap()["changed"],
+        0
+    );
+}
+
+#[test]
+fn initial_backfill_partitions_by_retention_and_keeps_logical_results() {
+    let (_tmp, mut c) = fixture();
+    c.storage.memory_limit_mb = 112;
+    let source = rusqlite::Connection::open(&c.source.sqlite_path).unwrap();
+    source.execute_batch("CREATE TABLE orchestration_v2_projection_turn_items(turn_item_id TEXT PRIMARY KEY,thread_id TEXT,run_id TEXT,updated_at TEXT,type TEXT,status TEXT,payload_json TEXT)").unwrap();
+    let recent = t3ui_core::storage::now();
+    let older = (t3ui_core::storage::clock()
+        - chrono::Duration::days(c.storage.hot_retention_days + 1))
+    .to_rfc3339();
     let source_id = |n| {
         let padding = t3ui_core::privacy::hash(&format!("neutral-source-{n}"));
         format!("tool-{n}:{padding}{padding}")
@@ -3722,9 +4158,14 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
             .take(128)
             .collect::<String>()
     };
+    let output = |n| {
+        let size = if n == 3004 { 32 * 1024 } else { 1024 };
+        format!("Neutral tool output {n} {}", "x".repeat(size))
+    };
     for n in 0..3005 {
         let id = source_id(n);
-        let payload = json!({"id":id,"threadId":"t","runId":"r","type":"command_execution","status":"completed","startedAt":date,"completedAt":date,"output":format!("Neutral small output {n} {}", "x".repeat(1024))});
+        let date = if n % 2 == 0 { &recent } else { &older };
+        let payload = json!({"id":id,"threadId":"t","runId":"r","type":"command_execution","status":"completed","startedAt":date,"completedAt":date,"output":output(n)});
         source.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,'t','r',?,'command_execution','completed',?)", rusqlite::params![id,date,payload.to_string()]).unwrap();
     }
     drop(source);
@@ -3736,16 +4177,27 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
     };
     let report = importer::import(&c, &s, &options).unwrap();
     assert_eq!(report["partial_sync"], false);
+    let indexes: i64 = s.conn.query_row(
+        "SELECT count(*) FROM duckdb_indexes() WHERE index_name IN ('records_kind_time','records_thread')",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(indexes, 0);
     let hot: i64 = s
         .conn
         .query_row("SELECT count(*) FROM records WHERE kind='tool'", [], |r| {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(
-        hot, 0,
-        "small recent outputs must not accumulate throughout offline backfill, including its final tail"
-    );
+    let cold: i64 = s
+        .conn
+        .query_row(
+            "SELECT count(*) FROM cold_record_keys WHERE kind='tool'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(hot, 1502);
+    assert_eq!(cold, 1503);
     let mut outputs = std::collections::HashMap::new();
     for offset in (0..3005).step_by(500) {
         let page = analytics::query(
@@ -3771,7 +4223,8 @@ fn offline_backfill_bounds_small_recent_batches_and_keeps_logical_results() {
     }
     assert_eq!(outputs.len(), 3005);
     for n in 0..3005 {
-        let expected = json!({"arguments":null,"result":format!("Neutral small output {n} {}", "x".repeat(1024)),"diff":null,"file":null}).to_string();
+        let expected =
+            json!({"arguments":null,"result":output(n),"diff":null,"file":null}).to_string();
         assert_eq!(outputs[&source_id(n)], expected);
     }
     assert_eq!(importer::import(&c, &s, &options).unwrap()["changed"], 0);

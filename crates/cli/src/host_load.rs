@@ -11,8 +11,43 @@ pub enum DeferReason {
     LoadUnavailable,
 }
 
+#[cfg(any(windows, test))]
+const MIB: u64 = 1024 * 1024;
+pub const WORKING_HEADROOM_MB: u32 = 512;
+
+#[cfg(any(windows, test))]
+fn memory_target(config: &BackgroundSync, total: u64, default_cap_mb: Option<u32>) -> u64 {
+    config.min_available_memory_mb.map_or_else(
+        || {
+            let normal = (total / 100 * 15).max(2048 * MIB);
+            default_cap_mb.map_or(normal, |mb| normal.min(u64::from(mb) * MIB))
+        },
+        |mb| u64::from(mb) * MIB,
+    )
+}
+
+#[test]
+fn recovery_and_in_flight_work_use_default_headroom_without_raising_the_target() {
+    let mut config = BackgroundSync::default();
+    let large = 64 * 1024 * MIB;
+    let small = 8 * 1024 * MIB;
+    assert!(memory_target(&config, large, None) > 9000 * MIB);
+    assert_eq!(memory_target(&config, large, Some(2560)), 2560 * MIB);
+    assert_eq!(memory_target(&config, small, Some(2560)), 2048 * MIB);
+    assert_eq!(
+        memory_target(&config, large, Some(WORKING_HEADROOM_MB)),
+        512 * MIB
+    );
+    config.min_available_memory_mb = Some(12288);
+    assert_eq!(memory_target(&config, large, Some(512)), 12288 * MIB);
+}
+
 #[cfg(windows)]
-pub fn busy(config: &BackgroundSync, sample_cpu: bool) -> Option<DeferReason> {
+pub fn busy(
+    config: &BackgroundSync,
+    sample_cpu: bool,
+    default_cap_mb: Option<u32>,
+) -> Option<DeferReason> {
     use std::time::Duration;
 
     if !config.enabled {
@@ -20,7 +55,7 @@ pub fn busy(config: &BackgroundSync, sample_cpu: bool) -> Option<DeferReason> {
     }
     // Check cheap signals first, including on project boundaries. CPU is
     // sampled before the pass so the import's own work cannot trip the gate.
-    if let Some(reason) = windows::quick_check(config) {
+    if let Some(reason) = windows::quick_check(config, default_cap_mb) {
         return Some(reason);
     }
     if !sample_cpu || config.max_cpu_percent == 100 {
@@ -33,7 +68,7 @@ pub fn busy(config: &BackgroundSync, sample_cpu: bool) -> Option<DeferReason> {
     let Some(after) = windows::cpu_times() else {
         return Some(DeferReason::LoadUnavailable);
     };
-    if let Some(reason) = windows::quick_check(config) {
+    if let Some(reason) = windows::quick_check(config, default_cap_mb) {
         return Some(reason);
     }
     match before.within_limit(after, config.max_cpu_percent) {
@@ -44,7 +79,7 @@ pub fn busy(config: &BackgroundSync, sample_cpu: bool) -> Option<DeferReason> {
 }
 
 #[cfg(not(windows))]
-pub fn busy(_: &BackgroundSync, _: bool) -> Option<DeferReason> {
+pub fn busy(_: &BackgroundSync, _: bool, _: Option<u32>) -> Option<DeferReason> {
     None
 }
 
@@ -60,7 +95,10 @@ mod windows {
         UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
     };
 
-    pub(super) fn quick_check(config: &BackgroundSync) -> Option<DeferReason> {
+    pub(super) fn quick_check(
+        config: &BackgroundSync,
+        default_cap_mb: Option<u32>,
+    ) -> Option<DeferReason> {
         if config.idle_seconds > 0 {
             let mut input = LASTINPUTINFO {
                 cbSize: size_of::<LASTINPUTINFO>() as u32,
@@ -84,11 +122,7 @@ mod windows {
             if unsafe { GlobalMemoryStatusEx(&mut memory) } == 0 {
                 return Some(DeferReason::LoadUnavailable);
             }
-            const MIB: u64 = 1024 * 1024;
-            let minimum = match config.min_available_memory_mb {
-                Some(mib) => u64::from(mib) * MIB,
-                None => (memory.ullTotalPhys / 100 * 15).max(2048 * MIB),
-            };
+            let minimum = memory_target(config, memory.ullTotalPhys, default_cap_mb);
             if memory.ullAvailPhys < minimum {
                 return Some(DeferReason::MemoryPressure);
             }

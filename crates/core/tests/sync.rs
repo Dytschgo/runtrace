@@ -36,6 +36,8 @@ fn a_hub_holds_exactly_the_peers_records_and_rereading_changes_nothing() {
     let (peer, hub) = (store(a.path()), store(b.path()));
     t3ui_core::fixture::build(&peer, "local", "2026-11-27T12:00:00Z").unwrap();
     t3ui_core::fixture::build(&hub, "local", "2026-11-27T12:00:00Z").unwrap();
+    peer.enable_analytics().unwrap();
+    hub.enable_analytics().unwrap();
     let hub_own = counts(&hub, "local");
 
     let (pages, changed) = pull_all(&peer, &hub, "laptop", 500);
@@ -67,6 +69,22 @@ fn a_hub_holds_exactly_the_peers_records_and_rereading_changes_nothing() {
             .unwrap()
     };
     assert_eq!(tokens(&hub, "laptop"), tokens(&peer, "local"));
+
+    let usage = |s: &Store, instance: &str| {
+        t3ui_core::analytics::query(
+            s,
+            "models",
+            &t3ui_core::analytics::Filter {
+                instance: Some(instance.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap()["data"]
+            .clone()
+    };
+    let peer_usage = usage(&peer, "local");
+    assert!(peer_usage.as_array().is_some_and(|rows| !rows.is_empty()));
+    assert_eq!(usage(&hub, "laptop"), peer_usage);
 
     let (_, again) = pull_all(&peer, &hub, "laptop", 500);
     assert_eq!(again, 0, "an overlapping re-read writes nothing");

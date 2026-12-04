@@ -1,5 +1,5 @@
 import { sourceKey } from '../../lib/entities';
-import { useMemo, type ComponentType } from 'react';
+import { memo, useMemo, type ComponentType } from 'react';
 import { Bot, MessageSquare, MessageSquareReply, MessagesSquare, Play, Repeat2, Terminal, XCircle, RefreshCw } from 'lucide-react';
 import { Counter } from '../../components/motion';
 import { ToolName } from '../../components/model';
@@ -22,7 +22,7 @@ export interface ThreadActivity { last: string; turns: number; tokens: number | 
 interface Tile { label: string; kind: string; page: PageName; icon: ComponentType<{ size?: number; 'aria-hidden'?: boolean | 'true' }>; hint?: string }
 
 /** The row of totals under the chart, each compared with the period before when capture covers it. */
-export function KeyTotals({ counts, previous, comparable, windowed, turnsSeen, unscopable, unknown, stale }: {
+function KeyTotalsView({ counts, previous, comparable, windowed, turnsSeen, unscopable, unknown, stale }: {
   counts: Load<Record<string, number>>; previous: Record<string, number> | undefined; comparable: boolean;
   windowed: boolean; turnsSeen: boolean; unscopable: boolean; unknown: { title: string; text: string } | null; stale: boolean;
 }) {
@@ -69,17 +69,19 @@ export function KeyTotals({ counts, previous, comparable, windowed, turnsSeen, u
 }
 
 /** The threads that ran in the window, most recent or biggest first, each with its turns, tokens and a sparkline. */
-export function RecentThreadsPanel({ threads, inWindow, activity, turns, agentsByThread, slots, projectName }: {
-  threads: ReturnType<typeof useThreads>; inWindow: ThreadRow[]; activity: Map<string, ThreadActivity>; turns: TurnRow[];
+/** The threads the panel lists: the most recent main threads, or the biggest of all in the window. */
+export function recentThreads(inWindow: ThreadRow[], activity: Map<string, ThreadActivity>, sort: 'recent' | 'tokens'): ThreadRow[] {
+  const lastSeen = (id: string, fallback: string) => activity.get(id)?.last ?? fallback;
+  if (sort === 'tokens') return [...inWindow].sort((a, b) => (activity.get(sourceKey(b.instance_id, b.source_id))?.tokens ?? 0) - (activity.get(sourceKey(a.instance_id, a.source_id))?.tokens ?? 0)).slice(0, 8);
+  return inWindow.filter((t) => t.type !== 'child').sort((a, b) => lastSeen(sourceKey(b.instance_id, b.source_id), b.occurred_at).localeCompare(lastSeen(sourceKey(a.instance_id, a.source_id), a.occurred_at))).slice(0, 6);
+}
+
+function RecentThreadsPanelView({ threads, recent, activity, turns, agentsByThread, slots, projectName }: {
+  threads: ReturnType<typeof useThreads>; recent: ThreadRow[]; activity: Map<string, ThreadActivity>; turns: TurnRow[];
   agentsByThread: Map<string, number>; slots: Map<string, string>; projectName: (instance: string, id: string) => string | null;
 }) {
   const { hrefPage, params, set } = useUrl();
   const sort = params.get('threads') === 'tokens' ? 'tokens' : 'recent';
-  const recent = useMemo(() => {
-    const lastSeen = (id: string, fallback: string) => activity.get(id)?.last ?? fallback;
-    if (sort === 'tokens') return [...inWindow].sort((a, b) => (activity.get(sourceKey(b.instance_id, b.source_id))?.tokens ?? 0) - (activity.get(sourceKey(a.instance_id, a.source_id))?.tokens ?? 0)).slice(0, 8);
-    return inWindow.filter((t) => t.type !== 'child').sort((a, b) => lastSeen(sourceKey(b.instance_id, b.source_id), b.occurred_at).localeCompare(lastSeen(sourceKey(a.instance_id, a.source_id), a.occurred_at))).slice(0, 6);
-  }, [inWindow, sort, activity]);
   const sparks = useMemo(() => {
     const wanted = new Set(recent.map((t) => sourceKey(t.instance_id, t.source_id)));
     const byThread = new Map<string, { at: string; v: number }[]>();
@@ -139,7 +141,7 @@ export function RecentThreadsPanel({ threads, inWindow, activity, turns, agentsB
 }
 
 /** The most used tools: every stored call when the service can count them, otherwise the latest calls loaded. */
-export function ToolsPanel({ aggregates, sample, picked }: {
+function ToolsPanelView({ aggregates, sample, picked }: {
   aggregates: ReturnType<typeof useToolAggregates>; sample: ReturnType<typeof useToolScan>; picked: Load<ToolStat[]> | null;
 }) {
   const { hrefPage } = useUrl();
@@ -170,7 +172,7 @@ export function ToolsPanel({ aggregates, sample, picked }: {
 }
 
 /** Delegation in the window, by the same definition as Agent Trees, with the three busiest delegating threads one click away. */
-export function DelegationPanel({ threads, agents, forest, window, model, picking, activity }: {
+function DelegationPanelView({ threads, agents, forest, window, model, picking, activity }: {
   threads: ReturnType<typeof useThreads>; agents: ReturnType<typeof useAgents>; forest: Forest | null; window: Filters; model: string | undefined;
   picking: boolean; activity: Map<string, ThreadActivity>;
 }) {
@@ -222,3 +224,9 @@ export function DelegationPanel({ threads, agents, forest, window, model, pickin
     </Panel>
   );
 }
+
+/* Skips a render when its props are unchanged: the Overview re-renders for every answer that arrives. */
+export const KeyTotals = memo(KeyTotalsView);
+export const RecentThreadsPanel = memo(RecentThreadsPanelView);
+export const ToolsPanel = memo(ToolsPanelView);
+export const DelegationPanel = memo(DelegationPanelView);

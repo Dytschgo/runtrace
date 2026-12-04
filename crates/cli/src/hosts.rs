@@ -60,6 +60,7 @@ mod tests {
 
     fn server() -> Server {
         Server {
+            idle_release_minutes: 5,
             host: "127.0.0.1".into(),
             port: 4399,
             allowed_hosts: vec![],

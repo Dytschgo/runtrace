@@ -19,11 +19,13 @@ export function AppLink({ href, className, children, title, ariaCurrent, ariaLab
   return <a href={href} className={className} style={style} onClick={onClick} title={title} aria-current={ariaCurrent} aria-label={ariaLabel} tabIndex={tabIndex}>{children}</a>;
 }
 
-export function Panel({ title, sub, hint, action, children, className = '', flush, id }: {
+export function Panel({ title, sub, hint, action, children, className = '', flush, id, ref }: {
   title?: ReactNode; sub?: ReactNode; hint?: ReactNode; action?: ReactNode; children: ReactNode; className?: string; flush?: boolean; id?: string;
+  /** The section element, for a panel that loads its data when it comes near the screen. */
+  ref?: (el: HTMLElement | null) => void;
 }) {
   return (
-    <section className={`panel ${className}`} id={id}>
+    <section className={`panel ${className}`} id={id} ref={ref}>
       {(title || action) && (
         <header className="panel-head">
           <div className="panel-title">
@@ -44,11 +46,14 @@ export function Hint({ children, label = 'How to read this' }: { children: React
   const id = useId();
   const [open, setOpen] = useState(false);
   // Hover and keyboard focus open it; a tap toggles it, so touch screens can read it too.
+  // The text sits beside the button rather than inside it, so the button's name never has to match what it shows.
   return (
-    <span className="hint" tabIndex={0} role="button" aria-label={label} aria-describedby={id} aria-expanded={open} data-open={open ? 'true' : undefined}
-      onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen((o) => !o); }} onBlur={() => setOpen(false)}
-      onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); }}>
-      <Info size={13} aria-hidden="true" />
+    <span className="hint" data-open={open ? 'true' : undefined}>
+      <span className="hint-btn" tabIndex={0} role="button" aria-label={label} aria-describedby={id} aria-expanded={open}
+        onClick={(e) => { e.preventDefault(); e.stopPropagation(); setOpen((o) => !o); }} onBlur={() => setOpen(false)}
+        onKeyDown={(e) => { if (e.key === 'Escape') setOpen(false); else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen((o) => !o); } }}>
+        <Info size={13} aria-hidden="true" />
+      </span>
       <span className="hint-pop" role="tooltip" id={id}>{children}</span>
     </span>
   );
@@ -183,13 +188,6 @@ export function Async<T>({ query, children, skeleton, isEmpty, empty, compact }:
   );
 }
 
-/** One figure: "…" while loading, "Not loaded" when its read failed, the value once ready. Never a 0 that was not measured. */
-export function StatValue<T>({ load, children }: { load: Load<T>; children: (data: T) => ReactNode }) {
-  if (load.state === 'loading') return <span role="status" aria-label="Loading">…</span>;
-  if (load.state === 'failed') return <NotLoaded />;
-  return <>{children(load.data)}</>;
-}
-
 export function NoRecords({ compact }: { compact?: boolean }) {
   return (
     <EmptyState title="No records match" compact={compact}>
@@ -275,7 +273,8 @@ export function Stat({ label, value, sub, tone }: { label: string; value: ReactN
       <dt>{label}</dt>
       <dd>
         <span className="stat-value">{value}</span>
-        {sub && <small>{sub}</small>}
+        {/* Always a line, so a figure whose note arrives later does not grow the row. */}
+        <small>{sub || ' '}</small>
       </dd>
     </div>
   );

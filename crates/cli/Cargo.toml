@@ -3,6 +3,10 @@ name = "runtrace"
 description = "Local analytics for coding agents, read from T3 Code history."
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+
+[features]
+update-test-fixtures = []
 
 [dependencies]
 t3ui-core = { path = "../core" }
@@ -14,18 +18,15 @@ chrono.workspace = true
 dirs = "7"
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
-tower-http = { version = "0.6", features = ["fs", "trace", "timeout"] }
+tower-http = { version = "0.6", features = ["fs", "trace", "timeout", "compression-br", "compression-gzip"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "3", features = ["json"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
-self-replace = "1"
 sha2 = "0.10"
 hex = "0.4"
 toml_edit = "0.22"
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }
-
-[dev-dependencies]
-tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse"] }

@@ -43,8 +43,9 @@
 
   --radius: 12px;
   --radius-sm: 7px;
-  --page: 1560px;
-  --gutter: clamp(16px, 3.4vw, 44px);
+  /* The page grows with the window up to an ultrawide; past 1560px each page lays its panels out for the room (app.css, "Wide screens"). */
+  --page: 3360px;
+  --gutter: clamp(16px, 3.4vw, max(44px, 1.6vw));
   --gap: clamp(1.5rem, 1rem + 1.6vw, 2.75rem);
   --row-pad: 0.78rem;
 

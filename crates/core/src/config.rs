@@ -13,6 +13,8 @@ pub struct Config {
     #[serde(default)]
     pub quota: Quota,
     #[serde(default)]
+    pub budget: crate::budget::Policy,
+    #[serde(default)]
     pub sync: Sync,
 }
 /// Several computers in one dashboard. A computer that shares lets one other Runtrace (the hub) read its history over the
@@ -59,15 +61,21 @@ pub fn valid_peer_name(name: &str) -> bool {
 pub struct Quota {
     #[serde(default = "default_true")]
     pub checks: bool,
-    /// Native Windows quota warnings, once per window at 20% and 5% remaining.
+    /// Native Windows warnings when the forecast supports a limit crossing before reset.
     #[serde(default = "default_true")]
     pub notifications: bool,
+    /// Optional notice at an observed percentage used, before the forecast warning.
+    pub early_notice_used_pct: Option<u8>,
+    #[serde(default)]
+    pub muted_providers: Vec<String>,
 }
 impl Default for Quota {
     fn default() -> Self {
         Self {
             checks: true,
             notifications: true,
+            early_notice_used_pct: None,
+            muted_providers: vec![],
         }
     }
 }
@@ -80,6 +88,12 @@ pub struct Update {
     pub repo: String,
     #[serde(default = "default_api")]
     pub api_base: String,
+    /// How long to wait for the installed program to become ready.
+    #[serde(default = "default_health_startup_seconds")]
+    pub health_startup_seconds: u64,
+    /// How long the same process must keep reporting ready after startup.
+    #[serde(default = "default_health_grace_seconds")]
+    pub health_grace_seconds: u64,
 }
 impl Default for Update {
     fn default() -> Self {
@@ -87,8 +101,16 @@ impl Default for Update {
             check: true,
             repo: default_repo(),
             api_base: default_api(),
+            health_startup_seconds: default_health_startup_seconds(),
+            health_grace_seconds: default_health_grace_seconds(),
         }
     }
+}
+fn default_health_startup_seconds() -> u64 {
+    60
+}
+fn default_health_grace_seconds() -> u64 {
+    30
 }
 fn default_repo() -> String {
     "Dytschgo/runtrace".into()
@@ -100,9 +122,16 @@ fn default_api() -> String {
 pub struct Server {
     pub host: String,
     pub port: u16,
+    /// Quiet minutes before the service releases query memory. Zero keeps it active.
+    #[serde(default = "default_idle_release_minutes")]
+    pub idle_release_minutes: u32,
     /// Additional exact HTTP authorities, including a non-default port. Binding stays loopback-only.
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+}
+
+fn default_idle_release_minutes() -> u32 {
+    5
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Dashboard {
@@ -124,6 +153,15 @@ pub struct Storage {
     #[serde(default)]
     pub purge_ledger_path: Option<String>,
 }
+
+impl Storage {
+    pub fn install_dir(&self) -> PathBuf {
+        let data = std::path::Path::new(&self.duckdb_path)
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."));
+        data.parent().unwrap_or(data).to_path_buf()
+    }
+}
 fn default_memory() -> u32 {
     512
 }
@@ -138,12 +176,18 @@ pub struct Source {
     pub display_name: String,
     pub sqlite_path: String,
     pub poll_seconds: u64,
+    #[serde(default = "default_idle_poll_seconds")]
+    pub idle_poll_seconds: u32,
     #[serde(default = "default_true")]
     pub collect_on_serve: bool,
     #[serde(default)]
     pub background: BackgroundSync,
     #[serde(default)]
     pub justrunit_sqlite_path: Option<String>,
+}
+
+fn default_idle_poll_seconds() -> u32 {
+    900
 }
 
 /// Windows resource checks for scheduled thread collection.
@@ -178,6 +222,11 @@ pub fn env(name: &str) -> Option<String> {
         .or_else(|_| std::env::var(format!("T3UI_{name}")))
         .ok()
         .filter(|v| !v.is_empty())
+}
+
+/// Fixture overrides require a separate opt-in as well as the override itself.
+pub fn fixture_env(name: &str) -> Option<String> {
+    env(name).filter(|_| std::env::var("RUNTRACE_TEST_FIXTURES").as_deref() == Ok("1"))
 }
 
 /// This person's Runtrace folder: RUNTRACE_HOME, else the system's per-user app data folder.
@@ -222,6 +271,7 @@ pub fn default_config(home: &std::path::Path) -> String {
 # Only this computer can reach the dashboard.
 host = "127.0.0.1"
 port = 4310
+idle_release_minutes = 5
 allowed_hosts = []
 
 [dashboard]
@@ -246,6 +296,7 @@ display_name = "Local T3"
 # Empty finds T3 Code's history in your home folder (.t3/userdata/statev2.sqlite).
 sqlite_path = ""
 poll_seconds = 60
+idle_poll_seconds = 900
 collect_on_serve = true
 
 [source.background]
@@ -263,6 +314,8 @@ repo = "Dytschgo/runtrace"
 "#
     )
 }
+/// The longest retention a setting may ask for. Longer spans pass the calendar's end in date arithmetic.
+pub const MAX_RETENTION_DAYS: i64 = 36_500;
 fn default_true() -> bool {
     true
 }
@@ -277,8 +330,26 @@ impl Config {
     pub fn load_from(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("Cannot read settings at {}: {e}", path.display()))?;
-        let mut c: Self = toml::from_str(&text)
+        Self::from_toml(&text, path)
+    }
+    /// Settings from the text of a settings file, checked as `load_from` checks them. `path` names the file in messages.
+    pub fn from_toml(text: &str, path: &std::path::Path) -> Result<Self> {
+        let mut c: Self = toml::from_str(text)
             .map_err(|e| anyhow::anyhow!("Settings at {} are not valid: {e}", path.display()))?;
+        c.budget.validate()?;
+        ensure!(
+            c.quota
+                .early_notice_used_pct
+                .is_none_or(|pct| (1..100).contains(&pct)),
+            "quota.early_notice_used_pct must be between 1 and 99"
+        );
+        ensure!(
+            c.quota
+                .muted_providers
+                .iter()
+                .all(|provider| crate::quota_alerts::valid_provider(provider)),
+            "quota.muted_providers must contain provider identifiers"
+        );
         // A temporary restore database must still obey this installation's purges.
         if c.storage.purge_ledger_path.is_none() {
             c.storage.purge_ledger_path = std::path::Path::new(&c.storage.duckdb_path)
@@ -321,6 +392,10 @@ impl Config {
             "poll_seconds must be at least 5"
         );
         ensure!(
+            c.source.idle_poll_seconds >= 5,
+            "idle_poll_seconds must be at least 5"
+        );
+        ensure!(
             (1..=100).contains(&c.source.background.max_cpu_percent),
             "source.background.max_cpu_percent must be between 1 and 100"
         );
@@ -331,6 +406,11 @@ impl Config {
         ensure!(
             c.storage.content_retention_days >= 0 && c.storage.hot_retention_days > 0,
             "Retention days must be nonnegative (hot > 0)"
+        );
+        ensure!(
+            c.storage.content_retention_days <= MAX_RETENTION_DAYS
+                && c.storage.hot_retention_days <= MAX_RETENTION_DAYS,
+            "Retention days must be at most {MAX_RETENTION_DAYS} (100 years)"
         );
         ensure!(
             (64..=8192).contains(&c.storage.memory_limit_mb),
@@ -369,5 +449,37 @@ impl Config {
             );
         }
         Ok(c)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn idle_release_minutes_defaults_and_accepts_zero() {
+        let template = super::default_config(std::path::Path::new("neutral"));
+        let parse = |value: &str| {
+            toml::from_str::<Config>(&template.replace("idle_release_minutes = 5\n", value))
+                .unwrap()
+                .server
+                .idle_release_minutes
+        };
+        assert_eq!(parse(""), 5);
+        assert_eq!(parse("idle_release_minutes = 0\n"), 0);
+        assert_eq!(parse("idle_release_minutes = 17\n"), 17);
+    }
+
+    #[test]
+    fn idle_poll_seconds_defaults_and_accepts_an_override() {
+        let template = super::default_config(std::path::Path::new("neutral"));
+        let parse = |value: &str| {
+            toml::from_str::<Config>(&template.replace("idle_poll_seconds = 900\n", value))
+                .unwrap()
+                .source
+                .idle_poll_seconds
+        };
+        assert_eq!(parse(""), 900);
+        assert_eq!(parse("idle_poll_seconds = 450\n"), 450);
     }
 }
