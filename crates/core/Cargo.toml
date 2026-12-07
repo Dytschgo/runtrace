@@ -9,7 +9,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
-duckdb = { version = "1.20000.1", features = ["bundled", "json", "parquet", "vscalar"] }
+duckdb = { version = "~1.20000.2", features = ["bundled", "json", "parquet", "vscalar"] }
 flate2 = "1"
 parquet = { version = "=60.2.0", default-features = false, features = ["arrow", "zstd"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
