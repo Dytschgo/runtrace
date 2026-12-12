@@ -209,7 +209,7 @@ pub fn hello_peer(peer: &Peer) -> Result<Value> {
     Ok(hello)
 }
 
-/// Reads everything new from one peer. A second, full pass runs when the counts show something was missed.
+/// Reconcile a moving peer with one incremental retry before a full repair.
 fn pull(
     peer: &Peer,
     s: &Store,
@@ -234,6 +234,7 @@ fn pull(
         None => s.set(&key, machine)?,
     }
     let (mut pages, mut changed, mut full) = (0usize, 0usize, false);
+    let mut previous_counts: Option<Value> = None;
     loop {
         let stored = s.setting(&sync::cursor_key(&peer.name)).unwrap_or_default();
         let mut cursor = sync::Cursor::parse(&stored)?.rewound();
@@ -265,7 +266,14 @@ fn pull(
         let held = sync::held(s, &peer.name)?;
         let missing = sync::missing(theirs, &held);
         let extra = sync::missing(&held, theirs);
-        if missing.is_empty() || full {
+        // The peer can commit between the terminal page and its summary.
+        // Retry from the durable cursor. Only rewind the entire store if
+        // the deficit persists against a stable target. If the peer is
+        // still moving, report incomplete and resume on the next poll.
+        let moving = previous_counts
+            .as_ref()
+            .is_some_and(|counts| counts != theirs);
+        if missing.is_empty() || full || moving {
             return Ok(json!({
                 "state": if missing.is_empty() && extra.is_empty() { "synced" } else { "incomplete" },
                 "missing_kinds": missing,
@@ -279,7 +287,11 @@ fn pull(
                 "at": t3ui_core::storage::now(),
             }));
         }
-        tracing::warn!(operation = "sync_pull", peer = %peer.name, missing = ?missing, "Counts differ; reading everything again");
+        if previous_counts.is_none() {
+            previous_counts = Some(theirs.clone());
+            continue;
+        }
+        tracing::warn!(operation = "sync_pull", peer = %peer.name, missing = ?missing, "Counts still differ after catch-up; reading everything again");
         s.set(&sync::cursor_key(&peer.name), "")?;
         full = true;
     }

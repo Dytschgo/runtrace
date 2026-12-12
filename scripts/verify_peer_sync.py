@@ -27,6 +27,7 @@ peers = [
     "bad-data",
     "extra",
     "flap",
+    "moving",
 ]
 seen = {p: 0 for p in peers}
 
@@ -73,8 +74,36 @@ class Mock(http.server.BaseHTTPRequestHandler):
                 reply["next"] = (
                     stamp + "|" + hashlib.sha256(b"local\0thread\0t1").hexdigest()
                 )
+            if p == "moving":
+                # A late commit between a terminal page and its summary.
+                count = getattr(self.server, "moving_pages", 0) + 1
+                self.server.moving_pages = count
+                for i in range(1, min(count, 2) + 1):
+                    stamp = f"2026-12-05T01:02:0{i}.000Z"
+                    reply["records"].append(
+                        dict(
+                            kind="thread",
+                            source_id=f"t{i}",
+                            thread_id=f"t{i}",
+                            project_id="p",
+                            occurred_at=stamp,
+                            source_updated_at=stamp,
+                            captured_at=stamp,
+                            capture_source="t3_sqlite_v2",
+                            capture_quality="complete",
+                            source_version="test",
+                            data={"title": str(i)},
+                        )
+                    )
+                    reply["next"] = (
+                        stamp
+                        + "|"
+                        + hashlib.sha256(f"local\0thread\0t{i}".encode()).hexdigest()
+                    )
         else:
             reply = dict(protocol=1, counts={})
+            if p == "moving":
+                reply["counts"] = {"thread": 2}
             if p == "bad-count":
                 reply["counts"] = {"thread": -1}
             if p == "missing-count":
@@ -161,6 +190,12 @@ checks = false
                 v["state"] == "pulling" for v in status.values()
             ):
                 continue
+            if first is None:
+                assert status["moving"]["state"] == "synced", status["moving"]["state"]
+                assert status["moving"]["pages"] == 2
+                assert status["moving"]["full_pass"] is False, (
+                    "A concurrent write triggered a full replay"
+                )
             if first is None and status["flap"]["state"] == "synced":
                 first = status["flap"]["last_synced_at"]
             if seen["flap"] >= 2 and status["flap"]["state"] == "incomplete":
