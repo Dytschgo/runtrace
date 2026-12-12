@@ -207,7 +207,12 @@ these fields under `data` per instance and project or thread. Aggregate cost
 sums priced, local, and estimated turns, excluding hourly session-log
 blocks. It is null when no turn has a cost. `GET /api/v1/cost/coverage`
 counts every model-turn record by status, including missing usage and model
-identities and legacy session-log blocks.
+identities and legacy session-log blocks. Each status row includes
+`session_log_blocks` within its `count`. Subtract these blocks for the provider
+breakdown. The Cost headline and priced fraction both use the overview row.
+Count priced, local and both estimated categories in the numerator. Omit the
+percentage when there are no provider turns. A legacy-only window can
+therefore have coverage records and no provider turns.
 
 Use `GET /api/v1/cost/progress` to track the local request-evidence scan.
 `GET /health/ready` includes the same object as `request_usage`. HTTP

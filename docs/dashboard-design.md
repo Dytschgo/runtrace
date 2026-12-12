@@ -158,7 +158,7 @@ Everything is under `dashboard/`, plus this file.
 
 Tailwind was removed because it was unused, and `@testing-library/*`, `jsdom`, `@axe-core/playwright` and the two Geist packages were added.
 
-The overview browser test used to write `../docs/screenshots/overview.png`, which this work does not own. It now writes `dashboard/test-results/overview.png`. The README screenshot still shows the old design and needs refreshing by the owner of that file.
+The overview browser test used to write `../docs/screenshots/overview.png`, which this work does not own. It now writes `overview.png` inside the test-specific Playwright output directory. The README screenshot still shows the old design and needs refreshing by the owner of that file.
 
 ## Checks
 

@@ -1,6 +1,10 @@
 # Development and verification
 
-Verified environment: Rust 1.95, Node 24, Windows x64. Cargo.lock and package-lock.json pin dependencies. The default bundled Windows build links DuckDB statically and is verified without a separate DLL. Custom dynamic builds require the matching DLL beside the binary or on PATH. A Cargo check alone does not prove runtime startup.
+CI uses Node 24 and stable Rust. Linux qualification has also run with Rust 1.95 and Node 26. Keep the checkout separate from the installed executable and live storage. Use a fresh temporary directory for each synthetic test run.
+
+## Windows checkout
+
+The Windows qualification used Rust 1.95 and Node 24 on x64. Cargo.lock and package-lock.json pin dependencies. The default bundled Windows build links DuckDB statically and is verified without a separate DLL. Custom dynamic builds require the matching DLL beside the binary or on PATH. A Cargo check alone does not prove runtime startup.
 
 Keep the source checkout separate from installed files: the intended development location is `D:/Code/Runtrace/source`, while `bin`, `config`, `data` and `backups` belong to the live installation. Do not merge the checkout into the installation root or copy its live-data junction. Before project commands, dot-source `scripts/scratch-env.ps1 -Task <task-name>` so all six build/cache/scratch paths stay on D:.
 
@@ -38,7 +42,7 @@ $env:T3UI_EXECUTABLE='D:/Code/Runtrace/bin/t3ui.exe'
 python scripts/smoke.py
 ```
 
-Browser tests exercise the built app against a synthetic fixture history (below), plus deterministic failure/empty states. Screenshots are written to dashboard/test-results; the reviewed overview is copied to docs/screenshots/overview.png. Synthetic Rust fixtures contain no real conversations or credentials. MCP smoke subprocesses explicitly decode UTF-8 on Windows.
+Browser tests exercise the built app against a synthetic fixture history (below), plus deterministic failure/empty states. Screenshots stay under the configured Playwright output folder. Updating a documentation image is a separate step. Synthetic Rust fixtures contain no real conversations or credentials. MCP smoke subprocesses explicitly decode UTF-8 on Windows.
 
 core/importer.rs is the verified source adapter. Storage, privacy, analytics, quota and compression have separate modules; API/MCP live in the CLI crate. Add versioned migrations for analytics changes. Never migrate or write the T3 source DB. Source diagnostics print row positions/schema errors, not captured content.
 
@@ -77,6 +81,13 @@ cargo cyclonedx --format json --target all
 ```
 
 ## Browser tests on the fixture
+
+Build the dashboard first, then the locked release executable. From `dashboard/`, install Chromium with `npx playwright install chromium`. For an existing system browser set `RUNTRACE_CHROMIUM` to the executable path. Run `bash scripts/browser-gate.sh smoke` for pull request checks or `bash scripts/browser-gate.sh full` for the complete release suite. Both commands refuse a live base URL and fail on skips, flaky results or focused tests. The Linux release job exercises the actual embedded binary before packaging. The fixture checks the process ID and the served index.
+
+On Linux, run `python3 scripts/check_idle_recovery.py target/release/runtrace` from the repository root to test an idle wake failure. It creates a disposable database on its own port, waits one minute for parking, temporarily moves only that file, and checks the HTTP and CLI responses through recovery.
+
+For targeted testing use the Playwright CLI directly.
+
 
 `npx playwright test` builds a small synthetic history and tests against it, so a run gives the same result on any day and at any hour. It needs the release binary and the built dashboard of this checkout:
 
@@ -127,7 +138,7 @@ The dashboard tooling reads these environment variables.
 
 Offline `runtrace import` uses one database worker by default. An initial import uses at most 112 MB of DuckDB memory, and an incremental import uses the configured storage budget to accommodate WAL replay and existing indexes. `--memory-limit-mb` (64–8192) and `--threads` (1–16) explicitly override the offline choices. `import --verify` keeps its previous at-most-128 MB default because it runs analytics rather than a backfill. The import JSON report includes the effective `import_memory_limit_mb` and `import_threads`. The database memory budget is not a process working-set cap. A 64 MB experiment failed checkpointing and a 96 MB late replay failed native work; do not infer that a smaller budget always works. The 112 MB candidate passes eight-batch late-checkpoint checks but its full import exceeds 400 MB; this remains an unqualified candidate, not a process-memory cap.
 
-Imports commit at 1,000 changed rows or roughly 4 MiB of retained content, whichever arrives first. The content boundary prevents large tool outputs from remaining pinned for an entire 1,000-row transaction. Regression coverage checks every byte of 64 one-megabyte results at a 128 MB database budget and verifies an unchanged second import. Full-history memory qualification remains unproved after the bounded retry; see hill-climb-20261118.md. Windows MSVC binaries embed the segment-heap setting, which lowers measured working set in paired partial runs but does not prevent late native database-budget failures.
+Imports commit at 1,000 changed rows or roughly 4 MiB of retained content, whichever arrives first. The content boundary prevents large tool outputs from remaining pinned for an entire 1,000-row transaction. Regression coverage checks every byte of 64 one-megabyte results at a 128 MB database budget and verifies an unchanged second import. Full-history memory qualification remains unproved after the bounded retry; see history/hill-climb-20261118.md. Windows MSVC binaries embed the segment-heap setting, which lowers measured working set in paired partial runs but does not prevent late native database-budget failures.
 
 Collection (`serve` or `collect`) runs cold maintenance when the last successful check is at least one hour old. `archive compact` runs it explicitly with the service stopped. The default moves rows older than 30 days, preserving immutable Parquet files behind a transactional manifest. Reads begin their transaction before loading that manifest and install temporary logical views; do not query native tables directly for user-facing history. `cold_record_keys` supplies lightweight source freshness and membership without parsing old payloads. A corrected hot row shadows cold history, and the latest published generation wins after its next eviction. Failed publication rolls back hot deletion; unregistered files are ignored. Content expiry and purge are logical for existing immutable files, not physical erasure or automatic orphan cleanup.
 
@@ -194,6 +205,6 @@ Updater rollback copies contain their own checksummed cold segments. Copied data
 The source installer and update-fixture builder also honor `CARGO_TARGET_DIR`. A relative value is resolved against the source checkout. Isolated update builds explicitly use their temporary target; shared qualification builds use a distinct binary name in the selected target. When copying an executable for a verification command, select it from that configured target rather than assuming `source/target` contains the latest build.
 
 
-The 18 November local qualification installs the recorded candidate under `D:/Code/Runtrace/bin`, retaining the separate source checkout. Logon startup invokes that exact installed executable with its installed configuration. The existing Tailscale HTTPS port now forwards directly to loopback 4310; the relay process is stopped and its script is retained for rollback. A verified pre-transition database/WAL/executable/configuration generation is preserved under the installed backups directory. The real-session observer is armed, but registration alone earns no logon/reboot credit. See the current hill-climb report for proof and the user's deferred sign-in cycle.
+The historical 18 November Windows qualification installed the recorded candidate under `D:/Code/Runtrace/bin`, retaining the separate source checkout. Logon startup invokes that exact installed executable with its installed configuration. The existing Tailscale HTTPS port now forwards directly to loopback 4310; the relay process is stopped and its script is retained for rollback. A verified pre-transition database/WAL/executable/configuration generation is preserved under the installed backups directory. The real-session observer is armed, but registration alone earns no logon/reboot credit. See the current hill-climb report for proof and the user's deferred sign-in cycle.
 
 Serve-time quota sampling owns a serial worker independent of import/maintenance. It starts immediately, uses a fresh connection per attempt and waits at most 60 seconds after each completed attempt. Failures and worker panics retry on fresh connections; `health/ready.quota_sampler` distinguishes pass progress from provider freshness. Quota history, offsets and the cold manifest are read in the same transaction. One transaction guard commits on success and owns rollback on error/panic. Provider `checked_at`, source timestamps and unavailable reasons still determine actual metric coverage. Test homes and caches are explicit parameters in focused native tests; do not redirect global user homes to create fixtures.

@@ -1,6 +1,6 @@
 # M8 dashboard quality harness
 
-Measures metric **M8** from `docs/hill-climb-delusional.md`: the mean of four sub-scores, each 0–100, mapped linearly
+Measures metric **M8** from `docs/history/hill-climb-delusional.md`: the mean of four sub-scores, each 0–100, mapped linearly
 onto 1–10 with **M8 = clamp(1 + 9 × (mean − 50) / 50, 1, 10)** (mean ≤ 50 → 1, mean 100 → 10).
 
 ## What is measured

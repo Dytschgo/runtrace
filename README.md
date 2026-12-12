@@ -165,7 +165,7 @@ Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.3.0 && gi
 
 ## More
 
-[Metrics](docs/metrics.md) · [Data model](docs/data-model.md) · [Quota tracking](docs/quota-tracking.md) · [Operations](docs/operations.md) · [Known limitations](docs/known-limitations.md) · [Roadmap](docs/roadmap.md)
+[Documentation index](docs/README.md) · [Metrics](docs/metrics.md) · [Data model](docs/data-model.md) · [Quota tracking](docs/quota-tracking.md) · [Operations](docs/operations.md) · [Known limitations](docs/known-limitations.md) · [Roadmap](docs/roadmap.md)
 
 ## License
 

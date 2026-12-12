@@ -54,6 +54,10 @@ While idle, the collector waits `source.idle_poll_seconds` between rounds, 15 mi
 
 `GET /health/ready` reports `memory_mode` (`active` or `idle`), `last_use_at` (UTC, or `null` before the first request), `duckdb_memory_limit_mb`, and the current collector interval in `poll_seconds`. The reported limit is `null` when the database is closed between jobs. Runtrace checks whether DuckDB accepts a 32 MB budget when entering idle. If DuckDB refuses, `duckdb_idle_limit_error` gives the reason. An in-memory store keeps an open connection and aims for a 32 MB limit between jobs. The service log records the cause of a failed collector round. Health probes do not reset the quiet period. A dashboard left open can keep the service active through its regular API refreshes. Set `server.idle_release_minutes = 0` to keep the active budget.
 
+### Database wake recovery
+
+A parked database is healthy. Probes leave it parked. If a foreground request cannot reopen it, `GET /health/ready` returns HTTP 503 with `ready: false` and the UTC timestamp `database_wake_failed_at`. Liveness remains independent. The browser homepage offers Retry and API requests return `database_unavailable`. Check storage availability and service logs. A normal dashboard request retries opening the database. Readiness returns to HTTP 200 after the read succeeds. A probe alone cannot establish recovery. Use the matching CLI for degraded status detection. The JSON status report separates process state from readiness. A missing database file prevents identity verification, so the CLI reports the occupied port without claiming ownership until the file returns.
+
 ## Settings and environment
 
 `--config` selects the settings file explicitly. Otherwise Runtrace checks `RUNTRACE_CONFIG`, then `config/default.toml` in the current directory, then `config.toml` in the per-user Runtrace directory. Restart after editing the file. The [checkout example](../config/default.toml) lists the supported keys.
@@ -206,4 +210,4 @@ The explicit maintenance configuration at D:/Code/Runtrace/config/maintenance.to
 
 Older snapshot restores rebuild missing search data.
 
-Full snapshots stream native row order with insertion-order preservation and verify every column in bounded ranges before publication. Unexpected ordering/schema/value differences fail closed. Replay of the current purge ledger precedes cache hydration. The completed-dataset snapshot and restore are qualified using the existing offline 4 GB maintenance budget; normal serving stays at 512 MB. See hill-climb-20261106.md for measured durations.
+Full snapshots stream native row order with insertion-order preservation and verify every column in bounded ranges before publication. Unexpected ordering/schema/value differences fail closed. Replay of the current purge ledger precedes cache hydration. The completed-dataset snapshot and restore are qualified using the existing offline 4 GB maintenance budget; normal serving stays at 512 MB. See history/hill-climb-20261106.md for measured durations.
