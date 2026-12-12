@@ -301,6 +301,10 @@ impl Store {
     /// Restore only the native connection. Startup migrations and archive
     /// recovery already ran under the same uninterrupted writer lease.
     pub fn reconnect_idle(&mut self, c: &Config, mb: u32, threads: u32) -> Result<()> {
+        anyhow::ensure!(
+            std::path::Path::new(&c.storage.duckdb_path).is_file(),
+            "Parked database is missing"
+        );
         let conn = Connection::open_with_flags(
             &c.storage.duckdb_path,
             duckdb::Config::default()
@@ -311,6 +315,10 @@ impl Store {
         )?;
         crate::time_sql::register(&conn)?;
         crate::search_index::register(&conn)?;
+        // Keep the placeholder until the reopened database can actually serve reads.
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
         self.conn = conn;
         Ok(())
     }

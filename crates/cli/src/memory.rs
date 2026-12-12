@@ -38,10 +38,12 @@ struct State {
     collecting: bool,
     quiet_since: Instant,
     last_use: Option<SystemTime>,
+    wake_failed_at: Option<SystemTime>,
 }
 
 #[derive(Serialize)]
 pub(crate) struct Report {
+    pub wake_failed_at: Option<chrono::DateTime<chrono::Utc>>,
     pub memory_mode: &'static str,
     pub last_use_at: Option<chrono::DateTime<chrono::Utc>>,
     pub duckdb_memory_limit_mb: Option<u32>,
@@ -104,6 +106,7 @@ impl Memory {
                 collecting: false,
                 quiet_since: Instant::now(),
                 last_use: None,
+                wake_failed_at: None,
             }),
             job_done: Condvar::new(),
             quiet: Duration::from_secs(u64::from(config.server.idle_release_minutes) * 60),
@@ -128,6 +131,7 @@ impl Memory {
         Report {
             memory_mode: if state.idle { "idle" } else { "active" },
             last_use_at: state.last_use.map(Into::into),
+            wake_failed_at: state.wake_failed_at.map(Into::into),
             duckdb_memory_limit_mb: (!state.disconnected).then_some(state.limit_mb),
             duckdb_idle_limit_error: state.idle_limit_error.clone(),
         }
@@ -144,7 +148,11 @@ impl Memory {
         tokio::task::spawn_blocking(move || {
             let mut state = memory.state.lock().unwrap();
             if state.idle {
-                state.wake(&memory.config, ACTIVE_THREADS)?;
+                if let Err(error) = state.wake(&memory.config, ACTIVE_THREADS) {
+                    state.wake_failed_at = Some(SystemTime::now());
+                    return Err(error);
+                }
+                state.wake_failed_at = None;
                 state.idle = false;
                 memory.activity.send_modify(|mode| {
                     mode.idle = false;
@@ -303,7 +311,15 @@ impl State {
             return self.reconnect(config, mb, threads);
         }
         self.limit(mb)?;
-        self.threads(threads)
+        self.threads(threads)?;
+        if self.wake_failed_at.is_some() {
+            self.control.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM records LIMIT 1)",
+                [],
+                |r| r.get::<_, bool>(0),
+            )?;
+        }
+        Ok(())
     }
 
     fn threads(&self, threads: u32) -> Result<()> {
@@ -438,6 +454,32 @@ mod tests {
             .unwrap();
         store.enable_analytics().unwrap();
         (temp, Memory::new(&config, store))
+    }
+
+    #[tokio::test]
+    async fn failed_wake_stays_unready_until_a_successful_read() {
+        let (_temp, memory) = setup(1);
+        elapse(&memory);
+        memory.release_if_quiet(|| {});
+        let db = std::path::Path::new(&memory.config.storage.duckdb_path);
+        let saved = db.with_extension("saved");
+        assert!(memory.report().wake_failed_at.is_none());
+        std::fs::rename(db, &saved).unwrap();
+        assert!(memory.request().await.is_err());
+        let failure = memory.report().wake_failed_at.unwrap();
+        assert!(!db.exists());
+        std::fs::rename(&saved, db).unwrap();
+        // A probe must neither wake storage nor mask the failure.
+        assert_eq!(memory.report().wake_failed_at, Some(failure));
+        assert!(memory.report().duckdb_memory_limit_mb.is_none());
+        assert_eq!(memory.activity().borrow().wakes, 0);
+        let lease = memory.request().await.unwrap();
+        assert!(memory.report().wake_failed_at.is_none());
+        assert_eq!(memory.activity().borrow().wakes, 1);
+        drop(lease);
+        elapse(&memory);
+        memory.release_if_quiet(|| {});
+        assert!(memory.report().duckdb_memory_limit_mb.is_none());
     }
 
     fn elapse(memory: &Memory) {

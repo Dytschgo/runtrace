@@ -37,13 +37,20 @@ pub fn health(c: &Config) -> Option<Value> {
         .timeout_global(Some(Duration::from_millis(1500)))
         .build()
         .into();
-    agent
+    // An unavailable database still belongs to a running service. Stop and
+    // restart must be able to identify that process even while it is degraded.
+    let mut response = agent
         .get(format!("{}/health/ready", url(c)))
+        .config()
+        .http_status_as_error(false)
+        .build()
         .call()
-        .ok()?
-        .body_mut()
-        .read_json::<Value>()
-        .ok()
+        .ok()?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_json::<Value>().ok()?;
+    (status == 200
+        || (status == 503 && body["ready"] == false && body["database_wake_failed_at"].is_string()))
+    .then_some(body)
 }
 
 /// What answers on this install's port. Every command decides from this one answer.
@@ -318,6 +325,8 @@ pub fn status(c: &Config, config_path: &Path, as_json: bool) {
             "{}",
             serde_json::json!({
                 "state": service.name(),
+                "ready": h["ready"],
+                "database_wake_failed_at": h["database_wake_failed_at"],
                 "url": url(c),
                 "version": h["version"],
                 "pid": h["pid"],

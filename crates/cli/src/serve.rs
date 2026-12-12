@@ -320,11 +320,14 @@ where
                     collector_poll_seconds
                 };
                 async move {
-                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":quota_status.lock().unwrap().to_json(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
+                    let body = json!({"ready":report.wake_failed_at.is_none(),"database_wake_failed_at":report.wake_failed_at,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":quota_status.lock().unwrap().to_json(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
                     #[cfg(feature = "update-test-fixtures")]
                     let (http, body) = update::test_faults::readiness(body).await;
                     #[cfg(not(feature = "update-test-fixtures"))]
                     let http = axum::http::StatusCode::OK;
+                    let http = if report.wake_failed_at.is_some() {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else { http };
                     (http, axum::Json(body))
                 }
             }),
@@ -383,6 +386,20 @@ where
                     }
                     Err(error) => {
                         tracing::error!(operation = "memory_wake", %error);
+                        if request.uri().path() == "/"
+                            && request
+                                .headers()
+                                .get("accept")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.contains("text/html"))
+                        {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                                axum::response::Html(include_str!("wake-failed.html")),
+                            )
+                                .into_response();
+                        }
                         (
                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
                             axum::Json(json!({"error":{"code":"database_unavailable"}})),
