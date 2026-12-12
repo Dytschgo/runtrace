@@ -77,6 +77,19 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo build --release --locked -p runtrace --target ${{ matrix.target }}
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+      - name: Check the embedded dashboard before packaging
+        if: runner.os == 'Linux'
+        working-directory: dashboard
+        env:
+          RUNTRACE_EXE: ${{ github.workspace }}/target/${{ matrix.target }}/release/runtrace
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          bash scripts/browser-gate.sh full
       - name: Package
         shell: bash
         run: |

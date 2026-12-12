@@ -9,7 +9,11 @@ export default defineConfig({
   testDir: './tests',
   outputDir: process.env.RUNTRACE_TEST_OUTPUT ?? 'test-results',
   globalSetup: live ? undefined : './tests/global-setup.ts',
-  use: { baseURL: live ?? `http://127.0.0.1:${port}`, headless: true, timezoneId: 'Europe/Zurich' },
+  use: {
+    launchOptions: { executablePath: process.env.RUNTRACE_CHROMIUM },
+    baseURL: live ?? `http://127.0.0.1:${port}`,
+    headless: true, timezoneId: 'Europe/Zurich',
+  },
   reporter: 'list',
   projects: [
     { name: 'journeys', testIgnore: /frames\.spec\.ts/ },

@@ -80,7 +80,7 @@ test('verified tokens match the API and cover the models that report them', asyn
   await expect(page.locator('tbody tr', { hasText: named!.model! }).first().locator('[title$="tokens"]').first()).toHaveAttribute('title', `${display(named!.total_tokens!)} tokens`);
 });
 
-test('dashboard screenshot and narrow layout', async ({ page, request }) => {
+test('dashboard screenshot and narrow layout', async ({ page, request }, testInfo) => {
   const overview = await api(request, 'overview');
   await page.goto('/?range=all');
   const prompts = countOf(overview.data, 'prompt');
@@ -88,7 +88,7 @@ test('dashboard screenshot and narrow layout', async ({ page, request }) => {
   await expect(page.locator('.stats strong').first()).toHaveAttribute('title', display(prompts));
   await expect(page.locator('.stats strong').last()).toHaveAttribute('title', display(countOf(overview.data, 'tool')));
   await page.waitForLoadState('networkidle');
-  await page.screenshot({ path: 'test-results/overview.png', fullPage: true });
+  await page.screenshot({ path: testInfo.outputPath('overview.png'), fullPage: true });
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole('heading', { name: 'Overview', exact: true })).toBeVisible();

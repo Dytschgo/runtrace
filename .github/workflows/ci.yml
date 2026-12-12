@@ -22,6 +22,8 @@ jobs:
             rust:
               - 'crates/**'
               - 'migrations/**'
+              - 'scripts/check_idle_recovery.py'
+              - '.github/workflows/release.yml'
               - 'config/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -87,3 +89,22 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: npm test
+  browser:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.dashboard == 'true'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: npm ci && npm run build && npx playwright install --with-deps chromium
+        working-directory: dashboard
+      - run: cargo build --release --locked -p runtrace
+      - run: cargo test --release --locked -p runtrace --bin runtrace failed_wake
+      - run: python3 scripts/check_idle_recovery.py target/release/runtrace
+      - run: bash scripts/browser-gate.sh smoke
+        working-directory: dashboard
