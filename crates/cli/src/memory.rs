@@ -71,6 +71,7 @@ struct Background<'a> {
 #[derive(Clone, Copy)]
 enum Job {
     Collector,
+    Peer,
     Quota,
     Other,
 }
@@ -176,6 +177,11 @@ impl Memory {
         self.background_job(Job::Quota, job)
     }
 
+    /// Peer commits can trigger a checkpoint, including while the dashboard is idle.
+    pub(crate) fn sync_peer<T>(&self, job: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        self.background_job(Job::Peer, |store, _, _| job(store))
+    }
+
     /// Collection needs the configured budget even when the dashboard is quiet.
     /// One sampler can share the writer's instance while collection is in flight.
     pub(crate) fn collect<T>(&self, job: impl FnOnce(&Store, u32, bool) -> Result<T>) -> Result<T> {
@@ -194,10 +200,10 @@ impl Memory {
             state = self.job_done.wait(state).unwrap();
         }
         if state.idle && state.jobs == 0 {
-            let (mb, threads) = if collector {
-                (self.active_mb, ACTIVE_THREADS)
-            } else {
-                (self.active_mb.min(BACKGROUND_MB), 1)
+            let (mb, threads) = match kind {
+                Job::Collector => (self.active_mb, ACTIVE_THREADS),
+                Job::Peer => (self.active_mb, 1),
+                Job::Quota | Job::Other => (self.active_mb.min(BACKGROUND_MB), 1),
             };
             if state.disconnected {
                 state.reconnect(&self.config, mb, threads)?;
@@ -319,7 +325,6 @@ impl State {
 
     fn park(&mut self, config: &Config, entering_idle: bool) {
         self.control.analytics_revision().release_history();
-        let working_mb = self.limit_mb;
         let file_backed = config.storage.duckdb_path != ":memory:";
         if entering_idle || !file_backed {
             let target = config.storage.memory_limit_mb.min(PARKED_MB);
@@ -329,11 +334,11 @@ impl State {
             }
         }
         // The buffer limit excludes native allocations that can stay resident
-        // even after DuckDB accepts 32 MB. Close the instance after checkpointing
-        // with the normal budget so these allocations can be reclaimed too.
+        // even after DuckDB accepts 32 MB. Checkpoint with the configured storage
+        // budget: the smaller job budget can invalidate the database mid-checkpoint.
         if file_backed {
             let result = self
-                .limit(working_mb)
+                .limit(config.storage.memory_limit_mb)
                 .and_then(|_| self.control.disconnect_idle());
             match result {
                 Ok(()) => self.disconnected = true,
@@ -402,13 +407,17 @@ mod tests {
     use serde_json::{Value, json};
 
     fn setup(minutes: u32) -> (tempfile::TempDir, Arc<Memory>) {
+        setup_with_budget(minutes, 256)
+    }
+
+    fn setup_with_budget(minutes: u32, mb: u32) -> (tempfile::TempDir, Arc<Memory>) {
         let temp = tempfile::tempdir().unwrap();
         let mut config = Config::from_toml(
             &t3ui_core::config::default_config(temp.path()),
             &temp.path().join("config.toml"),
         )
         .unwrap();
-        config.storage.memory_limit_mb = 256;
+        config.storage.memory_limit_mb = mb;
         config.server.idle_release_minutes = minutes;
         let store = Store::open_exclusive(&config).unwrap();
         let date = "2026-11-30T12:00:00Z";
@@ -527,6 +536,71 @@ mod tests {
         assert_eq!(memory.report().duckdb_memory_limit_mb, Some(256));
         drop(reader);
         drop(usage);
+    }
+
+    #[tokio::test]
+    async fn idle_job_checkpoints_with_the_configured_budget_before_parking() {
+        let (_temp, memory) = setup(1);
+        elapse(&memory);
+        memory.release_if_quiet(|| {});
+        assert!(memory.state.lock().unwrap().disconnected);
+
+        memory
+            .background(|store, _, idle| {
+                assert!(idle);
+                store.conn.execute_batch(
+                    "SET checkpoint_threshold='-1';
+                 CREATE TABLE checkpoint_pressure AS SELECT
+                   md5(i::VARCHAR)||md5((i+1)::VARCHAR)||repeat('x',128) AS code
+                 FROM range(64000) t(i);
+                 CREATE INDEX checkpoint_pressure_code ON checkpoint_pressure(code)",
+                )?;
+                // Use a small job budget to put the checkpoint under pressure without a large fixture.
+                memory.state.lock().unwrap().limit(22)?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(memory.state.lock().unwrap().disconnected);
+        let _request = memory.request().await.unwrap();
+        let reader = memory.connect().unwrap();
+        let rows: i64 = reader
+            .conn
+            .query_row("SELECT count(*) FROM checkpoint_pressure", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 64000);
+    }
+
+    #[test]
+    fn idle_peer_writes_use_the_configured_budget_with_one_worker() {
+        let (_temp, memory) = setup_with_budget(1, 512);
+        let configured_limit: String = memory
+            .connect()
+            .unwrap()
+            .conn
+            .query_row("SELECT current_setting('memory_limit')", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        elapse(&memory);
+        memory.release_if_quiet(|| {});
+
+        memory
+            .sync_peer(|store| {
+                let (limit, threads): (String, u32) = store.conn.query_row(
+                    "SELECT current_setting('memory_limit'), current_setting('threads')",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                assert_eq!(limit, configured_limit);
+                assert_eq!(threads, 1);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(memory.report().duckdb_memory_limit_mb, None);
     }
 
     #[test]

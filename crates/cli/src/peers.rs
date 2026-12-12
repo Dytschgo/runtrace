@@ -330,8 +330,8 @@ pub fn spawn_pulls(c: &Config, memory: Arc<Memory>, admission: Arc<Mutex<()>>) -
                     st[&peer.name]["pages"] = json!(pages);
                     st[&peer.name]["changed"] = json!(changed);
                 };
-                let result = memory
-                    .background(|writer, _, _| pull(peer, writer, &admission, &report_progress));
+                let result =
+                    memory.sync_peer(|writer| pull(peer, writer, &admission, &report_progress));
                 let (entry, next) = match result {
                     Ok(report) => (report, poll),
                     Err(error) => {
