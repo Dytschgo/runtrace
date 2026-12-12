@@ -364,6 +364,17 @@ pub(crate) fn verify_selected_table(
                 .all(|((n, t), (an, at))| n == an && (t == at || (t == "JSON" && at == "VARCHAR"))),
         "Snapshot column schema differs"
     );
+    // Cold metadata rows do not carry record documents. Check a larger range
+    // per scan so repeated Parquet reads do less work for the same comparison.
+    let batch_rows = if matches!(
+        table,
+        "events" | "quota_samples" | "quota_events" | "cold_restore_probe"
+    ) && schema.iter().all(|(_, ty)| ty != "JSON")
+    {
+        1024
+    } else {
+        128
+    };
     let columns: Vec<String> = schema.into_iter().map(|(name, _)| name).collect();
     let projection = columns
         .iter()
@@ -376,7 +387,7 @@ pub(crate) fn verify_selected_table(
     let mut archived=conn.prepare(&format!("SELECT {projection} FROM read_parquet('{quoted_path}',file_row_number=true) WHERE file_row_number>=? AND file_row_number<? ORDER BY file_row_number"))?;
     let mut offset = 0i64;
     let mut different = 0i64;
-    let mut positions=conn.prepare(&format!("SELECT rowid FROM {table} WHERE rowid>=? AND rowid<? AND ({predicate}) ORDER BY rowid LIMIT 128"))?;
+    let mut positions=conn.prepare(&format!("SELECT rowid FROM {table} WHERE rowid>=? AND rowid<? AND ({predicate}) ORDER BY rowid LIMIT {batch_rows}"))?;
     let mut cursor = first;
     while cursor < end {
         let ids: Vec<i64> = positions
@@ -552,5 +563,35 @@ mod tests {
             .unwrap();
         assert!(verify_streamed_table(&conn, "records", &path).unwrap() > 0);
         conn.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn metadata_comparison_checks_every_page_after_deleted_rows() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = duckdb::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TABLE cold_restore_probe AS SELECT i AS id, i AS value FROM range(2500) t(i);
+             DELETE FROM cold_restore_probe WHERE id % 7 = 0",
+        )
+        .unwrap();
+        let path = temp
+            .path()
+            .join("metadata.parquet")
+            .to_string_lossy()
+            .replace('\'', "''");
+        conn.execute_batch(&format!(
+            "COPY (SELECT * FROM cold_restore_probe ORDER BY rowid) TO '{path}' (FORMAT PARQUET)"
+        ))
+        .unwrap();
+        assert_eq!(
+            verify_streamed_table(&conn, "cold_restore_probe", &path).unwrap(),
+            0
+        );
+        conn.execute_batch("UPDATE cold_restore_probe SET value = NULL WHERE id = 2498")
+            .unwrap();
+        assert_eq!(
+            verify_streamed_table(&conn, "cold_restore_probe", &path).unwrap(),
+            1
+        );
     }
 }

@@ -692,7 +692,7 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         let selected:Vec<&dyn duckdb::ToSql>=ids.iter().map(|id|id as &dyn duckdb::ToSql).collect();
         read(&format!("SELECT {fields} FROM {fetch_source} WHERE id IN ({placeholders}) ORDER BY {time_key} DESC NULLS LAST,id"),&selected)?
       }
-    } else if scope.materialized && f.id.is_none() && limit>=1000
+    } else if scope.materialized && f.id.is_none() && (limit>=1000 || (name=="tool-calls" && limit>=500))
         && matches!(name,"agents"|"threads"|"model-turns"|"tool-calls") {
       // Keep wide previews and turn facts out of the TopN. The position is
       // valid for the entire read snapshot, even when a writer corrects a row.
