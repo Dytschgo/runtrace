@@ -5,30 +5,20 @@ import { BudgetPanel } from '../components/Budget';
 import { IntegrationsPanel } from '../components/Integrations';
 import { LiveBudgetPanel } from '../components/LiveBudget';
 import { QuotaNotificationsPanel } from '../components/QuotaNotifications';
+import { PeerSyncPanel } from '../components/PeerSync';
 import { AppLink, Async, Command, PageHeader, Panel, Segmented, SelectField, SkeletonRows, Tag, Tokens, Unknown } from '../components/ui';
 import { getJson } from '../lib/api';
-import { useFilters, useHealth, useThreads, useUsage } from '../lib/data';
+import { useCollectorReadiness, useFilters, useHealth, useThreads, useUsage } from '../lib/data';
 import { fmtDateTime, fmtInt, fmtRelative } from '../lib/format';
+import { readPeers } from '../lib/peerSync';
 import { browserTimezone, DEFAULTS, TIMEZONES, updateSettings, useSettings } from '../lib/settings';
 import type { Entity, Envelope } from '../lib/types';
-
-function useReady() {
-  return useQuery({
-    queryKey: ['ready'],
-    retry: false,
-    queryFn: async ({ signal }) => {
-      const r = await fetch('/health/ready', { signal });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      return (await r.json()) as { ready: boolean };
-    },
-  });
-}
 
 export default function Settings() {
   const { instance, status } = useFilters();
   const { timezone, density, pageSize } = useSettings();
   const health = useHealth();
-  const ready = useReady();
+  const ready = useCollectorReadiness();
   // The per-machine aggregate names each instance and counts its threads. Threads are read whole only when it is unavailable.
   const machines = useUsage('machines', { instance, status });
   const threads = useThreads({ instance, status }, machines.isError);
@@ -79,6 +69,8 @@ export default function Settings() {
             {() => <div className="instance-grid">{instanceIds.map((id) => <Instance key={id} id={id} threads={threadCount(id)} tz={timezone} totalTokens={machines.data?.find((m) => m.identity === id)?.total_tokens} />)}</div>}
           </Async>
         </Panel>
+
+      <PeerSyncPanel peers={readPeers(ready.data?.sync?.peers)} timezone={timezone} stale={ready.isError} />
 
       <Panel title="Service" sub="This page is served by the local process">
         <dl className="facts">

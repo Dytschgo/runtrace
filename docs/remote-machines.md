@@ -16,7 +16,7 @@ This turns sharing on, creates a token and prints the command to run on the hub,
 runtrace sync add laptop http://laptop:4311 3f9c…
 ```
 
-Run that on the hub. It checks the peer answers before saving it, restarts Runtrace and starts the first pull, which reads the peer's whole history and can take a few minutes. Check progress with:
+Run that on the hub. It checks the peer answers before saving it, restarts Runtrace and starts the first pull, which reads the peer's whole history and can take a few minutes. Open **Settings** to see the last successful pull and whether the record counts match. From a terminal, check progress with:
 
 ```sh
 runtrace sync status
@@ -31,7 +31,7 @@ Other commands: `runtrace sync unshare` stops sharing (the token is kept), and `
 - The peer opens a second listener, by default on port 4311 (`[sync] listen` in its settings). It answers only three read-only routes, all behind the token: who it is, a page of its records, and how many records of each kind it holds. The dashboard and its API stay on 127.0.0.1.
 - A peer shares only its own history, never records it pulled from somewhere else, so computers cannot loop.
 - The hub writes each page and its position in one transaction, so a pull that stops resumes where it left off. Each pull starts 15 minutes before that position, to catch records the peer committed late. Rewriting an unchanged record does nothing.
-- After each pull the hub compares its counts with the peer's. If the peer holds more of any kind, the hub reads its whole history again.
+- After each pull the hub compares record counts by kind. If the peer holds more of any kind, the hub makes one full pass. If counts still differ in either direction, the pull is incomplete. Extra records on the hub stay there. An incomplete or failed attempt retains the last successful pull time for this service session.
 - If a peer starts answering as a different installation than before (it has a permanent machine id), the hub stops pulling from it instead of mixing two computers' history under one name.
 - A peer that cannot be reached is retried with a growing wait, up to an hour, without holding up the hub's own collection or other peers.
 
@@ -51,6 +51,12 @@ The connection is plain HTTP. Use it over [Tailscale](https://tailscale.com) or 
 ## Offline snapshot (no network)
 
 Without a network connection between the computers, copy a consistent backup of the other computer's T3 database (made with SQLite's backup API, never just the main file of a live database) and import it under its own identity with a separate settings file that sets `source.instance_id`, `source.display_name` and `source.sqlite_path`, running imports one at a time against the same Runtrace database.
+
+## Checking a sync problem
+
+A successful pull means the hub received the peer’s stored history and the counts agree. The peer’s own collector can still be paused or waiting for resources. Run `runtrace status` on the sharing computer if recent work is missing.
+
+For a local regression check, build the release binary and run `python scripts/verify_peer_sync.py target/release/runtrace` from the repository root (append `.exe` on Windows). The check uses a disposable database with collection off and a loopback peer that sends malformed pages, stalls a cursor and changes its counts. The hub should reject invalid responses and preserve the time of the last successful pull.
 
 ## Multi-device qualification
 

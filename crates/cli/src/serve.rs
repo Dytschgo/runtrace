@@ -55,7 +55,7 @@ where
             Ok(report)
         });
     // Other computers: pulls from added peers, and the listener a hub reads this computer from.
-    let peer_status = peers::spawn_pulls(&c, memory.clone());
+    let peer_status = peers::spawn_pulls(&c, memory.clone(), writer_admission.clone());
     let sync_health = {
         let peer_status = peer_status.clone();
         let sharing = c.sync.share.then(|| c.sync.listen.clone());

@@ -367,7 +367,7 @@ export function useCollectorReadiness() {
     queryFn: async ({ signal }) => {
       const response = await fetch('/health/ready', { signal });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return await response.json() as { poll_seconds?: number; collector?: CollectorHealth };
+      return await response.json() as { ready?: boolean; poll_seconds?: number; collector?: CollectorHealth; sync?: { peers?: unknown } };
     },
   });
 }

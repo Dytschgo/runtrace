@@ -7,6 +7,7 @@ import {
   Network, RefreshCw, Coins, Scale, Search, Settings as SettingsIcon, ShieldCheck, Wrench, X, Folder } from 'lucide-react';
 import { useCollectorReadiness, useFilters, useHealth, useLatestRecord, useMinute, useModels, useProjects, useQuota, useThreads, useUsage } from '../lib/data';
 import { collectionNotice } from '../lib/collection';
+import { readPeers } from '../lib/peerSync';
 import { QUOTA_LOW } from '../lib/quota';
 import { cleanSearch, PAGE_SCOPE, RUN_STATUSES, readDate, zoomOutPatch } from '../lib/filters';
 import { fmtDateTime, fmtRelative, localParts, repairText, zonedDayStart } from '../lib/format';
@@ -16,6 +17,7 @@ import { applyPatch, CHORDS, focusRequest, PAGES, pushSearch, useUrl, type PageN
 import { Logo } from './Logo';
 import { UpdateNotice } from './UpdateNotice';
 import { CostProgressNotice } from './CostProgressNotice';
+import { PeerSyncNotice } from './PeerSync';
 import { TimeSlider } from './TimeSlider';
 import { AppLink, Segmented, SelectField } from './ui';
 
@@ -355,6 +357,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <button type="button" className="link-btn" onClick={() => readiness.refetch()}>Check again</button>
           <button type="button" className="icon-btn collector-close" aria-label="Hide this notice" title="Hide this notice" onClick={() => setDismissed(noticeKey)}><X size={14} aria-hidden="true" /></button>
         </div>}
+        <PeerSyncNotice peers={readPeers(readiness.data?.sync?.peers)} stale={readiness.isError} />
         {/* Only where cost or token figures depend on the scan: Cost, the Overview and a thread's "why was this expensive". */}
         {!health.isError && <CostProgressNotice enabled={page === 'Cost' || page === 'Overview' || (page === 'Threads' && !!threadId)} />}
         </div>

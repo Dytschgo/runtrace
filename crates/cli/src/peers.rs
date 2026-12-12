@@ -200,15 +200,30 @@ pub fn hello_peer(peer: &Peer) -> Result<Value> {
         hello["protocol"],
         sync::PROTOCOL
     );
+    ensure!(
+        hello["machine_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "Missing peer identity"
+    );
     Ok(hello)
 }
 
 /// Reads everything new from one peer. A second, full pass runs when the counts show something was missed.
-pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<Value> {
+fn pull(
+    peer: &Peer,
+    s: &Store,
+    admission: &Mutex<()>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<Value> {
     let started = std::time::Instant::now();
     let agent = agent();
     let hello = hello_peer(peer)?;
     let machine = hello["machine_id"].as_str().unwrap_or_default();
+    let instance = hello["instance_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("Missing peer instance")?;
     let key = format!("sync_machine:{}", peer.name);
     match s.setting(&key) {
         Some(known) if known != machine => bail!(
@@ -231,21 +246,30 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
                 "/sync/v1/records",
                 &[("after", after.as_str()), ("limit", limit.as_str())],
             )?;
-            changed += sync::import_page(s, &peer.name, &page)?;
+            let (next, done) = sync::page_cursor(&page, &cursor, instance)?;
+            // Local collection and peer imports update the same derived tables.
+            // Serialize publication only, never the network round trip.
+            {
+                let _permit = admission.lock().unwrap_or_else(|err| err.into_inner());
+                changed += sync::import_page(s, &peer.name, &page)?;
+            }
             pages += 1;
             progress(pages, changed);
-            cursor = sync::Cursor::parse(page["next"].as_str().unwrap_or_default())?;
-            if page["done"].as_bool().unwrap_or(true) {
+            cursor = next;
+            if done {
                 break;
             }
         }
-        let theirs = get(&agent, peer, "/sync/v1/summary", &[])?["counts"].clone();
+        let summary = get(&agent, peer, "/sync/v1/summary", &[])?;
+        let theirs = sync::peer_counts(&summary)?;
         let held = sync::held(s, &peer.name)?;
-        let missing = sync::missing(&theirs, &held);
+        let missing = sync::missing(theirs, &held);
+        let extra = sync::missing(&held, theirs);
         if missing.is_empty() || full {
             return Ok(json!({
-                "state": if missing.is_empty() { "synced" } else { "incomplete" },
+                "state": if missing.is_empty() && extra.is_empty() { "synced" } else { "incomplete" },
                 "missing_kinds": missing,
+                "extra_kinds": extra,
                 "changed": changed,
                 "pages": pages,
                 "full_pass": full,
@@ -264,7 +288,7 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
 pub type Status = Arc<Mutex<Value>>;
 
 /// Pulls every peer on the collector's schedule. A peer that cannot be reached waits longer, up to an hour, on its own.
-pub fn spawn_pulls(c: &Config, memory: Arc<Memory>) -> Status {
+pub fn spawn_pulls(c: &Config, memory: Arc<Memory>, admission: Arc<Mutex<()>>) -> Status {
     let status: Status = Arc::new(Mutex::new(json!({})));
     if c.sync.peers.is_empty() {
         return status;
@@ -283,33 +307,36 @@ pub fn spawn_pulls(c: &Config, memory: Arc<Memory>) -> Status {
                 if std::time::Instant::now() < due {
                     continue;
                 }
-                {
+                let last_success = {
                     let mut st = shared.lock().unwrap();
                     let last = st[&peer.name]["last_synced_at"].clone();
                     st[&peer.name] = json!({"state":"pulling","pages":0,"changed":0,"last_synced_at":last,"url":peer.url});
-                }
+                    last
+                };
                 let report_progress = |pages: usize, changed: usize| {
                     let mut st = shared.lock().unwrap();
                     st[&peer.name]["pages"] = json!(pages);
                     st[&peer.name]["changed"] = json!(changed);
                 };
-                let result = memory.background(|writer, _, _| pull(peer, writer, &report_progress));
+                let result = memory
+                    .background(|writer, _, _| pull(peer, writer, &admission, &report_progress));
                 let (entry, next) = match result {
                     Ok(report) => (report, poll),
                     Err(error) => {
                         let next = (delay.max(poll) * 2).min(3600);
                         tracing::warn!(operation = "sync_pull", peer = %peer.name, error = %error);
-                        let last = shared.lock().unwrap()[&peer.name]["last_synced_at"].clone();
                         (
-                            json!({"state":"unreachable","error":error.to_string(),"retry_seconds":next,"last_synced_at":last}),
+                            json!({"state":"unreachable","error":error.to_string(),"retry_seconds":next}),
                             next,
                         )
                     }
                 };
                 let mut entry = entry;
-                if entry["state"] != "unreachable" {
-                    entry["last_synced_at"] = entry["at"].clone();
-                }
+                entry["last_synced_at"] = if entry["state"] == "synced" {
+                    entry["at"].clone()
+                } else {
+                    last_success
+                };
                 entry["url"] = json!(peer.url);
                 shared.lock().unwrap()[&peer.name] = entry;
                 wait.insert(
@@ -549,8 +576,8 @@ pub fn status_command(c: &Config) -> Result<()> {
                 state["last_synced_at"].as_str().unwrap_or("?")
             ),
             Some("incomplete") => format!(
-                "incomplete: the peer has more {} records than were read",
-                state["missing_kinds"]
+                "incomplete: fewer records here for {}, more here for {}",
+                state["missing_kinds"], state["extra_kinds"]
             ),
             Some("pulling") => format!(
                 "pulling: {} records written so far ({} pages)",
