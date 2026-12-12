@@ -297,7 +297,7 @@ export function useToolAnalysis(f: Filters, forceAll = false) {
   const scope = apiParams('tool-calls', f).toString();
   const [progress, setProgress] = useState<{ scope: string; rows: number }>({ scope, rows: 0 });
   const full = useToolScan(f, TOOL_ALL, wantsFull, (rows) => setProgress({ scope, rows }));
-  const failed = wantsFull && full.isError && !full.isFetching;
+  const failed = wantsFull && !full.isFetching && (full.isError || full.data?.failed === true);
   return {
     query: full.data ? full : sample,
     reading: wantsFull && full.isFetching,
