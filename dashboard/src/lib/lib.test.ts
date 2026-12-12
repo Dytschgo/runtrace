@@ -272,6 +272,9 @@ describe('url', () => {
 describe('api', () => {
   const respond = (rows: unknown[]) => new Response(JSON.stringify({ data: rows }), { status: 200 });
 
+  const respondIds = (values: number[]) => respond(values.map(id => ({ id: String(id) })));
+  const readId = (row: { id: string }) => Number(row.id);
+
   it('classifies failures so the UI can offer the right recovery', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new TypeError('network')));
     await expect(getJson('overview')).rejects.toMatchObject({ kind: 'offline' });
@@ -282,9 +285,12 @@ describe('api', () => {
     vi.unstubAllGlobals();
   });
   it('stops scanning at the cap and says the result is incomplete', async () => {
-    const f = vi.fn(async (url: string) => respond(Array.from({ length: Number(new URL(url, 'http://x').searchParams.get('limit')) }, (_, i) => i)));
+    const f = vi.fn(async (url: string) => {
+      const p = new URL(url, 'http://x').searchParams;
+      return respondIds(Array.from({ length: Number(p.get('limit')) }, (_, i) => Number(p.get('offset')) + i));
+    });
     vi.stubGlobal('fetch', f);
-    const r = await scanPages<number, number>('tool-calls', new URLSearchParams(), (x) => x, 700);
+    const r = await scanPages('tool-calls', new URLSearchParams(), readId, 700);
     expect(r).toMatchObject({ scanned: 700, complete: false });
     expect(f).toHaveBeenCalledTimes(2);
     vi.unstubAllGlobals();
@@ -296,10 +302,10 @@ describe('api', () => {
       const offset = Number(u.searchParams.get('offset'));
       if (limit > 200) return new Response('{}', { status: 400 });
       const total = 300;
-      return respond(Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, i) => offset + i));
+      return respondIds(Array.from({ length: Math.max(0, Math.min(limit, total - offset)) }, (_, i) => offset + i));
     });
     vi.stubGlobal('fetch', f);
-    const r = await scanPages<number, number>('tool-calls', new URLSearchParams(), (x) => x, 10_000);
+    const r = await scanPages('tool-calls', new URLSearchParams(), readId, 10_000);
     expect(r).toMatchObject({ complete: true, scanned: 300 });
     expect(r.rows).toEqual(Array.from({ length: 300 }, (_, i) => i));
     vi.unstubAllGlobals();
@@ -310,9 +316,9 @@ describe('api', () => {
       calls += 1;
       const offset = Number(new URL(url, 'http://x').searchParams.get('offset'));
       if (offset > 0) return new Response('{}', { status: 400 });
-      return respond(Array.from({ length: 500 }, (_, i) => i));
+      return respondIds(Array.from({ length: 500 }, (_, i) => i));
     }));
-    const r = await scanPages<number, number>('tool-calls', new URLSearchParams(), (x) => x, 10_000);
+    const r = await scanPages('tool-calls', new URLSearchParams(), readId, 10_000);
     expect(r).toMatchObject({ complete: false, failed: true, scanned: 500 });
     expect(calls).toBeGreaterThan(1);
     vi.unstubAllGlobals();
@@ -370,7 +376,7 @@ describe('api', () => {
   });
   it('still reports a failure when no page could be read', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 400 })));
-    await expect(scanPages<number, number>('tool-calls', new URLSearchParams(), (x) => x, 10_000)).rejects.toMatchObject({ kind: 'invalid' });
+    await expect(scanPages('tool-calls', new URLSearchParams(), readId, 10_000)).rejects.toMatchObject({ kind: 'invalid' });
     vi.unstubAllGlobals();
   });
   it('retries without include_content for a service that rejects the option', async () => {
@@ -381,8 +387,8 @@ describe('api', () => {
     vi.unstubAllGlobals();
   });
   it('reports a complete scan when a short page arrives', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => respond([1, 2])));
-    expect(await scanPages<number, number>('threads', new URLSearchParams(), (x) => x, 700)).toMatchObject({ scanned: 2, complete: true });
+    vi.stubGlobal('fetch', vi.fn(async () => respondIds([1, 2])));
+    expect(await scanPages('threads', new URLSearchParams(), readId, 700)).toMatchObject({ scanned: 2, complete: true });
     vi.unstubAllGlobals();
   });
   it('walks the capped hourly endpoint forward so the newest hours are not lost', async () => {

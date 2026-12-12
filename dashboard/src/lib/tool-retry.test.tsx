@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { renderHook, waitFor, act } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { expect, it, vi } from 'vitest';
-import { useToolAnalysis } from './data';
+import { useLiveTurns, useToolAnalysis } from './data';
 
 it('offers a real retry when a full scan returned only its first page', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -30,6 +30,32 @@ it('offers a real retry when a full scan returned only its first page', async ()
     await waitFor(() => expect(result.current.query.data?.complete).toBe(true));
     expect(result.current.query.data?.scanned).toBe(1300);
     expect(result.current.failed).toBe(false);
+  } finally {
+    client.clear();
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps recent turns when the next history page is unreadable', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal('fetch', async (url: string) => {
+    const p = new URL(url, 'http://local').searchParams;
+    const offset = Number(p.get('offset'));
+    if (!p.has('offset')) return Response.json({ data: [] });
+    if (!p.has('since') && offset) return new Response('<html>');
+    const length = Math.max(0, Math.min(Number(p.get('limit')), 5001 - offset));
+    return Response.json({ data: Array.from({ length }, (_, i) => ({
+      id: String(offset + i), instance_id: 'east', kind: 'model_turn', data: { total_tokens: 1 },
+    })) });
+  });
+  try {
+    const { result } = renderHook(() => useLiveTurns({}), {
+      wrapper: ({ children }: { children: ReactNode }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    await waitFor(() => expect(result.current.all.isFetched).toBe(true), { timeout: 5000 });
+    expect(result.current.rows).toHaveLength(5001);
+    expect(result.current.coverage(result.current.coversFrom)).toBe('ready');
+    expect(result.current.coverage(-Infinity)).toBe('failed');
   } finally {
     client.clear();
     vi.unstubAllGlobals();

@@ -79,26 +79,20 @@ const ahead = (pageSize: number) => (pageSize >= 2_000 ? 2 : 4);
  * query memory, and the size recovers afterwards. Once rows are in hand, a page that still fails ends the
  * scan as partial rather than discarding them.
  */
-export async function scanPages<E, R>(
+export async function scanPages<E extends { id: string }, R>(
   route: string, params: URLSearchParams, map: (e: E) => R, max: number, signal?: AbortSignal, pageSize = 500, onProgress?: (rows: number) => void,
 ): Promise<ScanResult<R>> {
   const rows: R[] = [];
   const ids = new Set<string>();
   const partial = () => ({ rows, scanned: rows.length, complete: false, failed: true });
   let offset = 0;
-  const take = (page: E[], limit: number) => {
-    const count = Math.min(page.length, limit);
-    for (let i = 0; i < count; i++) {
-      const e = page[i];
-      const id = (e as { id?: unknown }).id;
-      if (typeof id === 'string') {
-        const seen = ids.size;
-        ids.add(id);
-        if (ids.size === seen) continue;
-      }
+  const take = (page: E[]) => {
+    for (const e of page) {
+      if (ids.has(e.id)) continue;
+      ids.add(e.id);
       rows.push(map(e));
     }
-    offset += count;
+    offset += page.length;
   };
   let size = pageSize;
   let width = 1;
@@ -139,12 +133,12 @@ export async function scanPages<E, R>(
         break;
       }
       const page = result.value?.data;
-      if (!Array.isArray(page)) {
+      if (!Array.isArray(page) || page.length > limit || page.some(e => typeof e?.id !== 'string' || !e.id.trim())) {
         if (rows.length) return partial();
         throw new ApiError('server', 'The analytics service returned an invalid page.');
       }
       const before = rows.length;
-      take(page, limit);
+      take(page);
       onProgress?.(rows.length);
       if (rows.length >= max) break;
       if (page.length < limit) return { rows, complete: true, scanned: rows.length };

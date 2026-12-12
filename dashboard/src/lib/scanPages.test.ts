@@ -135,3 +135,16 @@ describe('scanPages', () => {
     expect(calls.filter(c => c.offset === 500)).toHaveLength(1);
   });
 });
+
+it.each([null, {}, { id: '' }, { id: 17 }, 'bad'])('rejects an invalid record %j without losing earlier pages', async row => {
+  const malformed = () => Response.json({ data: [row] });
+  await expect(service(malformed).scan()).rejects.toMatchObject({ kind: 'server' });
+  const result = await service((offset, limit) => offset ? malformed() : page(0, limit)).scan();
+  expect(result).toMatchObject({ complete: false, failed: true, scanned: 500 });
+  expect(result.rows).toEqual(ids(500));
+});
+
+it('never silently drops an oversized response and reports a complete scan', async () => {
+  const { scan } = service((offset, limit) => page(offset, offset ? 0 : limit + 1));
+  await expect(scan()).rejects.toMatchObject({ kind: 'server' });
+});

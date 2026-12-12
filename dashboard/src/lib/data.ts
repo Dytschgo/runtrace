@@ -3,7 +3,7 @@ import { hasTurnUsage } from './entities';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { tokensByKey, type ThreadTokens, type ToolCoverage, type ToolStat, type ToolSummary } from './analytics';
-import { getEntities, getJson, scanHourly, scanPages } from './api';
+import { ApiError, getEntities, getJson, scanHourly, scanPages } from './api';
 import type { CollectorHealth } from './collection';
 import { costPollInterval, parseCostProgress, progressSignature, type CostProgress } from './costProgress';
 import { toAgent, toThread, toTool, toTurn, type TurnRow } from './entities';
@@ -160,13 +160,21 @@ export function useAgents(f: Pick<Filters, 'project' | 'instance' | 'status'>, e
 const TURN_MAX = 50_000;
 /** Turns come lean: only the fields a chart or list reads, with the provider already worked out. About half the bytes of the stored record. */
 const LEAN = { shape: 'lean' } as const;
+
+// A failed history scan cannot replace a successful recent window with a shorter prefix.
+async function readTurns(params: URLSearchParams, signal: AbortSignal) {
+  const result = await scanPages('model-turns', params, toTurn, TURN_MAX, signal, BIG_PAGE);
+  if (result.failed) throw new ApiError('server', 'Could not read the rest of the model turns.');
+  return result;
+}
+
 /** Provider turns hold no content and come lean, so they are cheap to read whole. */
 export function useModelTurns(f: Filters, enabled = true) {
   const params = apiParams('model-turns', f, LEAN);
   return useQuery({
     queryKey: ['model-turns', params.toString()],
     enabled,
-    queryFn: ({ signal }) => scanPages('model-turns', params, toTurn, TURN_MAX, signal, BIG_PAGE),
+    queryFn: ({ signal }) => readTurns(params, signal),
   });
 }
 
@@ -184,7 +192,7 @@ export function useLiveTurns(f: Pick<Filters, 'project' | 'instance' | 'status'>
   const recent = useQuery({
     queryKey: ['turns-recent', recentParams.toString()],
     enabled,
-    queryFn: ({ signal }) => scanPages('model-turns', recentParams, toTurn, TURN_MAX, signal, BIG_PAGE),
+    queryFn: ({ signal }) => readTurns(recentParams, signal),
   });
   // The whole history can wait while what is on screen loads, as long as the recent turns cover the window.
   const all = useModelTurns({ project: f.project, instance: f.instance, status: f.status }, enabled && !recent.isPending && !holdHistory);
