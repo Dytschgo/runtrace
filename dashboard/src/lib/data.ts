@@ -314,7 +314,6 @@ export function useTimelinePage(f: Filters, limit: number, offset: number, kind?
   return useQuery({
     queryKey: ['timeline', params.toString()],
     queryFn: ({ signal }) => getEntities<Entity>('timeline', params, signal),
-    placeholderData: keepPreviousData,
   });
 }
 
