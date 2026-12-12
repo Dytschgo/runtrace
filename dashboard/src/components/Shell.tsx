@@ -50,6 +50,8 @@ function useQuotaHigh() {
 function Nav() {
   const { page, hrefPage } = useUrl();
   const quotaHigh = useQuotaHigh();
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => setExpanded(false), [page]);
   const row = useRef<HTMLElement>(null);
   const ink = useRef<HTMLSpanElement>(null);
   // The ink slides between pages. It is measured because the current item is wider than the rest.
@@ -70,16 +72,21 @@ function Nav() {
     return () => ro.disconnect();
   }, [page]);
   return (
-    <nav aria-label="Main navigation" className="nav" ref={row}>
-      {NAV.map((it) => (
-        <AppLink key={it.page} href={hrefPage(it.page)} className={it.gap ? 'nav-link nav-gap' : 'nav-link'} ariaCurrent={page === it.page ? 'page' : undefined} ariaLabel={it.page === 'Quota and Resets' && quotaHigh ? `${it.page}, a limit is nearly reached` : it.page}>
-          {it.page === 'Quota and Resets' && quotaHigh && <span className="nav-alert" aria-hidden="true" />}
-          <span aria-hidden="true">{it.icon}</span>
-          {page === it.page ? <span className="nav-name" aria-hidden="true">{it.page}</span> : <span className="nav-tip" aria-hidden="true">{it.page}</span>}
-        </AppLink>
-      ))}
-      <span className="nav-ink" ref={ink} aria-hidden="true" />
-    </nav>
+    <div className="page-nav">
+      <button type="button" className="nav-toggle btn btn-quiet" aria-expanded={expanded} aria-controls="main-nav" onClick={() => setExpanded(!expanded)}>
+        {expanded ? 'Close pages' : 'All pages'}
+      </button>
+      <nav id="main-nav" aria-label="Main navigation" className={expanded ? 'nav nav-expanded' : 'nav'} ref={row} onClick={(event) => { if ((event.target as Element).closest('a')) setExpanded(false); }}>
+        {NAV.map((it) => (
+          <AppLink key={it.page} href={hrefPage(it.page)} className={it.gap ? 'nav-link nav-gap' : 'nav-link'} ariaCurrent={page === it.page ? 'page' : undefined} ariaLabel={it.page === 'Quota and Resets' && quotaHigh ? `${it.page}, a limit is nearly reached` : it.page}>
+            {it.page === 'Quota and Resets' && quotaHigh && <span className="nav-alert" aria-hidden="true" />}
+            <span aria-hidden="true">{it.icon}</span>
+            {page === it.page ? <span className="nav-name" aria-hidden="true">{it.page}</span> : <span className="nav-tip" aria-hidden="true">{it.page}</span>}
+          </AppLink>
+        ))}
+        <span className="nav-ink" ref={ink} aria-hidden="true" />
+      </nav>
+    </div>
   );
 }
 
@@ -282,6 +289,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const now = useMinute();
   const notice = collectionNotice(readiness.data?.collector, readiness.data?.poll_seconds, now);
   // Hidden for this state until it changes, so a new problem is still shown.
+  const wakeFailed = readiness.error?.message === 'database_unavailable';
   const noticeKey = readiness.isError ? 'unavailable' : notice ? `${notice.state}|${notice.title}` : '';
   const [dismissed, setDismissed] = useState<string | null>(() => { try { return sessionStorage.getItem('runtrace.noticeHidden'); } catch { return null; } });
   useEffect(() => { try { if (dismissed) sessionStorage.setItem('runtrace.noticeHidden', dismissed); } catch { /* only a convenience */ } }, [dismissed]);
@@ -349,7 +357,12 @@ export function Shell({ children }: { children: ReactNode }) {
         )}
         {/* It floats over the foot of the window rather than pushing the page down when it arrives after the page drew. */}
         <div className="notice-stack">
-        {!health.isError && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
+        {!health.isError && wakeFailed && <div className="collector-notice" role="alert">
+          <strong>Database unavailable</strong>
+          <span>Runtrace couldn’t reopen storage. Previously loaded values may be out of date.</span>
+          <button type="button" className="link-btn" onClick={() => location.reload()}>Retry database</button>
+        </div>}
+        {!health.isError && !wakeFailed && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
           <strong>{readiness.isError ? 'Collection status is unavailable.' : notice?.title}</strong>
           <span>{readiness.isError ? 'The service is reachable, but its collector status could not be read.' : notice?.detail}</span>
           {notice?.lastSync && <span>Last successful read {fmtDateTime(notice.lastSync, timezone)}.</span>}

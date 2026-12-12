@@ -381,6 +381,10 @@ export function useCollectorReadiness() {
   return useQuery({ queryKey: ['collector-ready'], refetchInterval: 15_000, retry: false,
     queryFn: async ({ signal }) => {
       const response = await fetch('/health/ready', { signal });
+      if (response.status === 503) {
+        const failure = await response.json().catch(() => null);
+        if (failure?.database_wake_failed_at) throw new Error('database_unavailable');
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       return await response.json() as { ready?: boolean; poll_seconds?: number; collector?: CollectorHealth; sync?: { peers?: unknown } };
     },
@@ -450,20 +454,18 @@ export function useCostOverview(f: Filters) {
   const params = apiParams('overview', f);
   return useQuery({
     queryKey: ['overview-raw', params.toString()],
-    placeholderData: keepPreviousData,
     refetchInterval: liveEvery(f),
     queryFn: async ({ signal }) => (await getJson<Envelope<KindCount & Record<string, unknown>>>('overview', params, signal)).data?.find((r) => r.kind === 'model_turn') ?? null,
   });
 }
 
-/** Every provider turn in scope counted by pricing status, including the ones with no usage or no model. */
+/** Coverage includes legacy session blocks. Each status reports how many to exclude from provider turns. */
 export function useCostCoverage(f: Filters) {
   const params = apiParams('cost/coverage', f);
   return useQuery({
     queryKey: ['cost/coverage', params.toString()],
-    placeholderData: keepPreviousData,
     refetchInterval: liveEvery(f),
-    queryFn: async ({ signal }) => (await getJson<Envelope<{ cost_status: string; count: number }>>('cost/coverage', params, signal)).data ?? [],
+    queryFn: async ({ signal }) => (await getJson<Envelope<{ cost_status: string; count: number; session_log_blocks?: number }>>('cost/coverage', params, signal)).data ?? [],
   });
 }
 

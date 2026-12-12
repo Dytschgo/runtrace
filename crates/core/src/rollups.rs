@@ -526,6 +526,7 @@ pub(crate) fn read(
             'unknown',coalesce(sum(n) FILTER(WHERE status IS NULL OR status NOT IN ('completed','cancelled','failed','running')),0))::VARCHAR
             FROM h WHERE kind='tool' GROUP BY hour_key ORDER BY hour_key LIMIT 500".to_string(),
         "cost/coverage" => "SELECT json_object('cost_status',cost_status,'count',sum(n),
+            'session_log_blocks',coalesce(sum(n) FILTER(WHERE capture_source='session_logs'),0),
             'reconciled',coalesce(sum(n) FILTER(WHERE request_reconciliation='reconciled'),0),
             'unreconciled',coalesce(sum(n) FILTER(WHERE request_reconciliation='unreconciled'),0))::VARCHAR
             FROM h WHERE kind='model_turn' GROUP BY cost_status ORDER BY cost_status".to_string(),

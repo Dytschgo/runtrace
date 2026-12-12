@@ -604,6 +604,19 @@ mod tests {
                 .sum::<i64>(),
             captured
         );
+        let blocks: i64 = s.conn.query_row(
+            "SELECT count(*) FROM records WHERE kind='model_turn' AND capture_source='session_logs'",
+            [], |r| r.get(0)).unwrap();
+        assert!(blocks > 0);
+        assert_eq!(
+            coverage["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["session_log_blocks"].as_i64().unwrap())
+                .sum::<i64>(),
+            blocks
+        );
         crate::cold::compact(&c, &s).unwrap();
         assert_eq!(coverage, query("cost/coverage", &Default::default()));
     }

@@ -108,7 +108,11 @@ export default function ActivityPage() {
           /></div>
         }
       >
-        <Async query={feed} skeleton={<SkeletonRows rows={10} label="Loading events" />} isEmpty={(d) => !d.length && kind === 'all' && offset === 0}>
+        <Async query={feed} skeleton={<SkeletonRows rows={10} label="Loading events" />} empty={
+          <EmptyState compact title="No events in this view">
+            <button className="btn" onClick={() => set({ range: 'all', since: null, until: null, zs: null, ze: null, track: null, rp: null, up: null, project: null, instance: null, model: null, run_status: null, pick: null, offset: null })}>Show all activity</button>
+          </EmptyState>
+        } isEmpty={(d) => !d.length && kind === 'all' && offset === 0}>
           {(rows) => (
             <>
               {rows.length ? (
@@ -131,7 +135,7 @@ export default function ActivityPage() {
               ) : offset > 0 ? (
                 <EmptyState compact title="No records on this page" />
               ) : (
-                <EmptyState compact title={`No ${KIND[kind].label.toLowerCase()} records in this view`}><p>Widen the time window or show all kinds.</p></EmptyState>
+                <EmptyState compact title={`No ${KIND[kind].label.toLowerCase()} records in this view`}><button className="btn" onClick={() => set({ kind: null, offset: null })}>Show all kinds</button></EmptyState>
               )}
               <div className="table-foot">
                 <Pager
