@@ -84,7 +84,7 @@ fn quiet(path: &Path) {
 
 fn known(ids: &[&str]) -> Known {
     Known {
-        sessions: ids.iter().map(|s| s.to_lowercase()).collect(),
+        sessions: ids.iter().map(|s| session_key(s)).collect(),
         ..Default::default()
     }
 }
@@ -213,6 +213,13 @@ fn claude_counts_each_reply_once_and_redacts() {
     );
     assert_eq!(sink.of("project").len(), 1);
     assert_eq!(sink.of("instance").len(), 1);
+}
+
+#[test]
+fn windows_session_paths_match_whatever_their_separators() {
+    let known = known(&[r"C:\Users\A\.pi\agent\sessions\x.jsonl"]);
+    assert!(known.session(r"c:/users/a/.pi\agent/sessions\x.jsonl"));
+    assert!(!known.session(r"C:\Users\A\.pi\agent\sessions\y.jsonl"));
 }
 
 #[test]

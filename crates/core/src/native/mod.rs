@@ -231,10 +231,10 @@ impl Known {
             while let Some(row) = rows.next()? {
                 let id: String = row.get(0)?;
                 if let Some((_, native)) = id.split_once(":native-thread:") {
-                    known.sessions.insert(native.to_lowercase());
+                    known.sessions.insert(session_key(native));
                 }
                 if let Some(native) = row.get::<_, Option<String>>(1)? {
-                    known.sessions.insert(native.to_lowercase());
+                    known.sessions.insert(session_key(&native));
                 }
             }
         }
@@ -244,12 +244,9 @@ impl Known {
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 if let Ok(Value::Object(cursor)) = serde_json::from_str(&row.get::<_, String>(0)?) {
-                    known.sessions.extend(
-                        cursor
-                            .values()
-                            .filter_map(Value::as_str)
-                            .map(str::to_lowercase),
-                    );
+                    known
+                        .sessions
+                        .extend(cursor.values().filter_map(Value::as_str).map(session_key));
                 }
             }
         }
@@ -269,8 +266,13 @@ impl Known {
         Ok(known)
     }
     fn session(&self, id: &str) -> bool {
-        self.sessions.contains(&id.to_lowercase())
+        self.sessions.contains(&session_key(id))
     }
+}
+
+/// Most sessions are named by an id, Pi's by the path of its file.
+fn session_key(id: &str) -> String {
+    path_key(id).to_lowercase()
 }
 
 /// Windows paths differ only by case and separator; the same folder must stay one project.

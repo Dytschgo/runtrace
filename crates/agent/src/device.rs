@@ -203,6 +203,14 @@ fn describe(text: &str) {
     }
 }
 
+/// It writes its status about once a minute, and at most five minutes apart while it retries.
+fn stale(text: &str) -> bool {
+    text.split(' ')
+        .next()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .is_some_and(|at| chrono::Utc::now().signed_duration_since(at).num_minutes() >= 15)
+}
+
 pub fn status() -> Result<()> {
     let path = config()?;
     let pair = load(&path)?;
@@ -215,7 +223,14 @@ pub fn status() -> Result<()> {
         Err(error) => println!("Hub: {}", privacy::redact(&format!("{error:#}")).0),
     }
     match fs::read_to_string(path.with_extension("status")) {
-        Ok(text) => describe(&text),
+        Ok(text) => {
+            describe(&text);
+            if stale(&text) {
+                println!(
+                    "That is a while ago: it is reading a lot of history, or it has stopped. `connect` starts it again."
+                );
+            }
+        }
         Err(_) => println!("No sync has finished yet."),
     }
     println!("Program: {}", std::env::current_exe()?.display());
@@ -353,13 +368,22 @@ pub fn start(root: &Path, target: &Path, config: &Path) -> Result<()> {
         "Cannot register login"
     );
     // Without its own streams the agent would keep an installer's output open for as long as it runs.
-    background_command(target)
-        .arg("--run")
-        .arg(config)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
+    let launch = |flags: u32| {
+        std::os::windows::process::CommandExt::creation_flags(
+            std::process::Command::new(target)
+                .arg("--run")
+                .arg(config)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+            flags,
+        )
+        .spawn()
+    };
+    // A terminal can end everything started in it when it closes. Leave its job where Windows allows that.
+    const NO_WINDOW: u32 = 0x0800_0000;
+    const BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    launch(NO_WINDOW | BREAKAWAY_FROM_JOB).or_else(|_| launch(NO_WINDOW))?;
     fs::write(root.join("installed.txt"), command)?;
     Ok(())
 }
@@ -575,6 +599,17 @@ mod tests {
         assert!(parse("rtc1-x").is_err());
         assert!(parse(&code[1..]).is_err());
         assert!(parse(&format!("rtc1-{token}-{}", hex::encode("a\"b\nhttps://x"))).is_err());
+    }
+
+    #[test]
+    fn an_old_status_is_pointed_out() {
+        let line = |minutes: i64| {
+            let at = chrono::Utc::now() - chrono::Duration::minutes(minutes);
+            format!("{} synced\n{{}}\n", at.to_rfc3339())
+        };
+        assert!(!stale(&line(2)));
+        assert!(stale(&line(60)));
+        assert!(!stale("unreadable"));
     }
 
     #[cfg(unix)]
