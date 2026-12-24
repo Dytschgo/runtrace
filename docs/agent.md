@@ -1,35 +1,65 @@
-# Runtrace Agent
+# Runtrace agent
 
-Run the full Runtrace service on the hub. On each other computer the agent reads T3 SQLite in read-only mode and makes outbound HTTPS requests. It has no listening port, dashboard, DuckDB database or keychain access. Use the dashboard machine filter to check the machine ID. The old `sync status` command reports pull peers only.
+The hub runs the whole of Runtrace. Every other computer runs `runtrace-agent`, which reads the local history of the coding agent CLIs and of T3 Code, read-only, and sends it to the hub over HTTPS. It has no listening port, dashboard, analytics database or keychain access.
 
-## Prepare a pairing on the hub
+## Connect a computer
 
-1. Build a compatible hub locally with `cargo build --release --locked -p runtrace`. The hub must have the push receiver in this revision. Keep the existing private TLS proxy, Host allowance and loopback binding. Ensure the proxy forwards POST requests to `/sync/v1/push`.
-2. Run the following in a private directory using the path to this checkout's script. Use a unique lowercase ID, up to 32 letters, digits or dashes. The folder must be new.
+1. Give the hub an HTTPS address, for example `tailscale serve --bg --https=12443 http://127.0.0.1:4310`. Everyone who can reach that address can open the dashboard, so keep it on a private network. A different proxy must forward `/sync/v1/` with the original Host header.
+2. On the hub, run `runtrace device add <name> --url https://<address>`. The name becomes the machine in the dashboard: 1 to 32 lowercase letters, digits or dashes. The address is needed once. A new address restarts Runtrace; adding, renewing or removing a computer does not.
+3. Run the printed command on the other computer. It downloads the agent, checks its published checksum, asks the hub whether the code is accepted, installs, starts and reports what it found.
 
-   ```sh
-   python3 scripts/pair_agent.py laptop https://hub.example.ts.net:12443 ~/laptop-pair
-   ```
+The code contains the credential for that one machine name, and lets its holder send history under it. It ends up in the shell's history; to replace it, run `runtrace device add <name> --renew` and connect again with the new code.
 
-3. Review the capture policy. The default sends redacted text up to 90 days old and older metadata. Redaction cannot guarantee removal of every secret. For no conversation bodies choose `policy = "metadata_only"`. Titles, project aliases, identifiers and usage metadata can still travel. List sensitive T3 project IDs in `exclude_projects` before the first scan. Local capture overrides and purges from another full installation are **not** automatically transferred. The receiver respects hub purges and its own retention limit.
-4. Append the contents of the generated `hub.toml` to the hub's private configuration and restart that service during the approved deployment. Each token grants write access to one machine ID. Keep both files private. Transfer only `agent.toml` over a trusted channel. To revoke access remove that entry and restart the hub. To rotate the token replace it in both files and restart both processes. Keep one active sender per ID.
+With a program you built yourself (`cargo build --release --locked -p runtrace-agent`), run `runtrace-agent connect <code>`.
 
-## Install on a device
+| | Files | Starts with |
+|---|---|---|
+| Windows | `%LOCALAPPDATA%\RuntraceAgent` | the `RuntraceAgent` value of the user's Run key |
+| macOS | `~/Library/Application Support/RuntraceAgent` | the LaunchAgent `ch.runtrace.agent` |
+| Linux | `~/.local/share/runtrace-agent` | the systemd user service `runtrace-agent.service` |
 
-Build on the target OS with `cargo build --release --locked -p runtrace-agent`, or supply the matching trusted executable from `target/release`. A prebuilt agent needs neither Rust nor the Runtrace checkout. By default it looks for `.t3/userdata/statev2.sqlite` in the user's home. Set `sqlite_path` to an absolute path in the pairing file for another T3 profile.
+It runs while its user is logged in. On a Linux server without a login session, run `loginctl enable-linger` once. On Windows, double-clicking the program with an `agent.toml` beside it also installs it.
 
-- **Windows** — Place `agent.toml` beside `runtrace-agent.exe` and double-click the executable. It installs per user under `%LOCALAPPDATA%\RuntraceAgent`, registers the GUI executable directly under the Run value `RuntraceAgent`, and starts it. Check `installed.txt` and `agent.status` there. Double-click a new build to stage it for the next sign-in. It keeps the existing pairing. Remove obsolete versioned executables only once they are no longer running. To disable login remove the Run value and sign out. The separate full CLI's older login entry needs a fresh `runtrace autostart on` after updating that CLI. Its hidden launcher requires Windows Script Host and VBScript. The agent has no such dependency.
-- **Linux with systemd or macOS** — Run `python3 scripts/install_agent.py ./runtrace-agent ./agent.toml` as the signed-in user. The installer enables and starts a systemd user service or a LaunchAgent. For updates omit the pairing argument. Files live under `~/.local/share/runtrace-agent` or `~/Library/Application Support/RuntraceAgent`. Disable with `systemctl --user disable --now runtrace-agent.service` on Linux. On macOS boot out `gui/$UID/ch.runtrace.agent` with launchctl and remove the matching plist under `~/Library/LaunchAgents`.
+## Everyday use
 
-After verifying the installation, remove redundant pairing files from transfer locations. Keep the installed directory private. Inspect `agent.status` for the last scan time and `synced` or `retrying`. This file records scans, not continuous reachability. Compare counts and a recent thread on the hub.
+```sh
+runtrace-agent status       # the hub, the last sync, what was found, or why it is retrying
+runtrace-agent connect      # without a code: install this version over the older one
+runtrace-agent disconnect   # stop it and remove the agent with all its files
+```
 
-## Recovery and limits
+On the hub: `runtrace device list`, `runtrace device remove <name>` (what was sent stays), `runtrace device allow-mcp <name>`.
 
-- The agent checks SQLite and its WAL every minute and rescans on changes or a new UTC day. Network and source failures retry after 5 seconds, backing off to 5 minutes. An unchanged scan may send nothing. A status of retrying can also mean the pairing is invalid on the hub. Check the URL, token, service availability, T3 schema and source path.
-- The cache beside the installed pairing holds source IDs, revision hashes and at most one pending batch. It grows with the number of records. The agent commits the batch and its revision changes together, retries those bytes before continuing, and clears them only on a matching receipt. The hub upserts by machine, kind and source ID. Keep the source history while offline. Changes removed from T3 before scanning or queuing cannot be recovered. Active projects only are scanned. Deletions in T3 do not delete hub history.
-- A page normally ends at 1,000 rows or about 4 MiB of content. A serialized page over 64 MiB stops progress. A damaged source project may also interrupt a scan. With the service stopped, run `runtrace-agent --once /path/to/agent.toml` for one pass or `--repair` for a complete reread after restoring a hub or correcting source data without changing timestamps. Drain outstanding work before changing hub, source, ID or policy. Those changes require a new cache. Retain the previous cache privately until reconciled.
-- No agent upload of session logs, local quota samples, JustRunIt requests or encrypted content. Historical records already on the hub remain there. Keep the full installation if these new local measurements are required.
+To update, run the install command again without the code. The settings stay.
 
-## Mainframe cutover checklist
+## Settings
 
-Keep the current pull and full installation until a Windows test has exercised login, no-focus Git launches, restart, offline catch-up and upgrade. Test with a synthetic profile and separate hub first. Compare a representative history with an isolated hub copy before production. Reconcile exclusions and prior purges. Record counts by kind and newest thread per machine. For the actual switch, finish a final pull, stop the old sender and disable its login, then replace its entire `[[sync.peers]]` entry with `[[sync.agents]]` using **local** as the name. Do not use a second ID. Restart the hub and enable the paired agent. Compare counts and current activity again. Keep the original database, configuration and backups. To reverse, stop the agent, restore the saved pull entry in place of the pairing, restart the hub and re-enable the previous full installation.
+`agent.toml` in the folder above. Run `runtrace-agent connect` after a change.
+
+| Setting | Meaning |
+|---|---|
+| `policy` | `redacted_only` (default) removes recognised secrets before anything is sent and sends text of the last 90 days. `metadata_only` sends no conversation text. Titles, project names and usage are sent under both. |
+| `exclude_projects` | Project IDs that are never sent |
+| `native` | `false` sends only T3 Code's history |
+| `sqlite_path` | Another T3 Code database. Without it, the usual place is used if it exists |
+
+After changing `policy`, `exclude_projects` or `sqlite_path`, also delete `agent.cache.sqlite` there first: everything is then sent again under the new settings. The hub keeps one copy of each record, so nothing is counted twice.
+
+## Query the hub from a connected computer
+
+After `runtrace device allow-mcp <name>` on the hub, register the agent as a stdio MCP server, for example `claude mcp add --scope user runtrace -- <path from status> mcp`. It offers the same tools as [`runtrace mcp serve`](mcp.md) on the hub, for all machines, including spend reservations. It is off until allowed.
+
+## How it works
+
+- T3 Code's sessions are read from its database, and the CLIs' own copies of them are skipped, so each session counts once. Usage that the hub already imported from this machine's session logs is not sent again.
+- It looks for changed files every minute. A turn that is still running is sent when it ends, or after 30 minutes without a change.
+- At most 1,000 records are queued at a time. The queue and the note of what was sent are saved together, and cleared only when the hub confirms the exact bytes. After a failure it retries after 5 seconds, then up to every 5 minutes.
+- If T3's database disappears after its history was sent, syncing stops with an error instead of counting T3's sessions a second time from the CLIs' files.
+- `runtrace-agent --once <agent.toml>` makes one pass, and `--repair` sends everything again after a hub was restored. Stop the background agent first.
+
+## Limits
+
+- Deleting history on a computer does not delete it on the hub, and purges made elsewhere are not transferred. The hub's own purges are respected.
+- Quota readings, per-request billing evidence and encrypted content are not sent. Costs of agent machines are estimated from turn totals.
+- Local redaction cannot promise to find every secret.
+- An older hub accepts only T3 Code's history. Update the hub first.

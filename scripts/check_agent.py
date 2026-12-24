@@ -37,6 +37,7 @@ def check(root, hub, agent):
 [server]
 host = "127.0.0.1"
 port = {port}
+allowed_hosts = ["localhost:{port}"]
 [dashboard]
 assets_path = ""
 [storage]
@@ -79,7 +80,7 @@ checks = false
     def send(name="local", mode="--once", success=True):
         path = root / (name + ".toml")
         path.write_text(f'name="{name}"\ndisplay_name="{name}"\nurl="{url}"\n'
-                        f'token="{tokens[name]}"\nsqlite_path="{source.as_posix()}"\n', encoding="utf-8")
+                        f'token="{tokens[name]}"\nsqlite_path="{source.as_posix()}"\nnative=false\n', encoding="utf-8")
         result = subprocess.run([agent, mode, path], cwd=root, env=env, timeout=90, capture_output=True)
         assert (result.returncode == 0) == success, (name, mode, result.returncode)
 
@@ -159,7 +160,7 @@ checks = false
         # The same process should retry after five seconds without any manual restart.
         for _ in range(200):
             assert daemon.poll() is None
-            if (root / "local.status").read_text().strip().endswith("synced"):
+            if (root / "local.status").read_text().split("\n")[0].endswith("synced"):
                 break
             time.sleep(.1)
         else:
@@ -177,10 +178,11 @@ checks = false
         for row in machines.values():
             assert row["observed_prompts"] == 2 and row["observed_tool_calls"] == 1100
         assert hashlib.sha256(source.read_bytes()).digest() == source_hash
+        check_device(root, hub, agent, env, port, request)
         server.terminate()
         server.wait(timeout=15)
         send()  # Warm scan makes no network requests.
-        print("PASS exclusions, metadata only, offline, wrong receipt, automatic reconnect, process lock, redaction, credential isolation, replay, catch-up, repair, two machines, warm scan")
+        print("PASS exclusions, metadata only, offline, wrong receipt, automatic reconnect, process lock, redaction, credential isolation, replay, catch-up, repair, two machines, warm scan, connect, native history, MCP, new code, removal")
     finally:
         if daemon is not None and daemon.poll() is None:
             daemon.kill()
@@ -189,6 +191,81 @@ checks = false
         if server is not None and server.poll() is None:
             server.kill()
             server.wait()
+
+
+def check_device(root, hub, agent, env, port, request):
+    """A computer without T3 Code, from `runtrace device add` to `runtrace-agent disconnect`."""
+    home, app = root / "device", root / "device" / "agent"
+    session = home / ".claude/projects/p/01840000-0000-7000-8000-00000000000a.jsonl"
+    session.parent.mkdir(parents=True)
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    common = dict(sessionId=session.stem, cwd=str(home / "project"), timestamp=now, version="2")
+    session.write_text("".join(json.dumps(common | line, separators=(",", ":")) + "\n" for line in [
+        dict(type="user", uuid="u1", message=dict(role="user", content="Test PASSWORD=super-secret")),
+        dict(type="assistant", uuid="a1", parentUuid="u1", requestId="r1", message=dict(
+            id="m1", role="assistant", model="claude-opus-5-6", stop_reason="end_turn",
+            content=[dict(type="text", text="Done")], usage=dict(input_tokens=5, output_tokens=7))),
+    ]), encoding="utf-8")
+    device = {k: v for k, v in env.items() if k != "RUNTRACE_TEST_FIXTURES" and not k.startswith("XDG_")}
+    device.update(HOME=str(home), RUNTRACE_AGENT_HOME=str(app))
+    if os.name == "nt":
+        device["RUNTRACE_AGENT_NO_START"] = "1"
+    else:
+        # Stands in for the login service: it runs the installed program once.
+        tools = root / "tools"
+        tools.mkdir()
+        for name in ("systemctl", "launchctl"):
+            (tools / name).write_text('#!/bin/sh\ncase "$*" in *restart*|*bootstrap*) '
+                                      '"$RUNTRACE_AGENT_HOME/runtrace-agent" --once "$RUNTRACE_AGENT_HOME/agent.toml";; esac\n')
+            (tools / name).chmod(0o700)
+        device["PATH"] = f"{tools}{os.pathsep}{device['PATH']}"
+
+    def run(program, *args, env, ok=True, **kw):
+        result = subprocess.run([program, *args], cwd=root, env=env, timeout=120, text=True, capture_output=True, **kw)
+        assert (result.returncode == 0) == ok, (args[0], result.returncode, result.stderr)
+        return result.stdout + result.stderr
+
+    def code(*args):
+        text = run(hub, "device", "add", "mac", *args, env=env)
+        token, rest = next(w for w in text.split() if w.startswith("rtc1-")).split("-")[1:]
+        assert bytes.fromhex(rest).decode() == f"mac\nhttps://localhost:{port}"
+        return token, f"rtc1-{token}-" + f"mac\nhttp://127.0.0.1:{port}".encode().hex()
+
+    push = "/sync/v1/push"
+    assert run(agent, "status", env=device, ok=False).count("not connected") == 1
+    token, connection = code()  # The running hub accepts it without a restart.
+    run(agent, "connect", f"rtc1-{'0' * 64}-" + connection.split("-")[2], env=device, ok=False)
+    assert not app.exists(), "a refused code must install nothing"
+    text = run(agent, "connect", connection, env=device)
+    assert "Connected to" in text and token not in text
+    installed = next(app.glob("agent-*.exe" if os.name == "nt" else "runtrace-agent"))
+    settings = app / "agent.toml"
+    if os.name == "nt":
+        settings.write_text(settings.read_text() + f"history_home = '{home}'\n")
+        run(agent, "--once", settings, env=device)
+    else:
+        assert settings.stat().st_mode & 0o077 == 0 and "claude" in text
+    machines = {row["identity"]: row for row in request("/api/v1/usage/machines")[1]["data"]}
+    assert machines["mac"]["observed_prompts"] == 1, machines["mac"]
+    found = request("/api/v1/search?instance=mac&q=PASSWORD&include_content=true")[1]
+    assert "super-secret" not in json.dumps(found)
+    assert "synced" in (app / "agent.status").read_text()
+    call = json.dumps(dict(jsonrpc="2.0", id=1, method="tools/call",
+                           params=dict(name="usage_by_machine", arguments={}))) + "\n"
+    assert "allow-mcp" in run(installed, "mcp", env=device, input=call)
+    run(hub, "device", "allow-mcp", "mac", env=env)
+    answer = json.loads(run(installed, "mcp", env=device, input=call))
+    assert "mac" in answer["result"]["content"][0]["text"]
+    assert "last contact" in run(hub, "device", "list", env=env)
+    renewed, connection = code("--renew")
+    assert request(push, None, token)[0] == 401 and request(push, None, renewed)[0] == 200
+    run(agent, "connect", connection, env=device)
+    if os.name != "nt":
+        assert "Up to date" in run(installed, "status", env=device)
+    run(hub, "device", "remove", "mac", env=env)
+    assert "does not accept" in run(installed, "status", env=device)
+    run(agent, "disconnect", env=device)
+    assert not app.exists() and session.exists()
 
 
 if __name__ == "__main__":

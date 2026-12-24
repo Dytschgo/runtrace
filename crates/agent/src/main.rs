@@ -42,8 +42,12 @@ mod config {
         pub content_retention_days: i64,
     }
 }
+mod capture;
 #[path = "../../core/src/importer/decode.rs"]
 mod decode;
+mod device;
+#[path = "../../core/src/native/mod.rs"]
+mod native;
 #[path = "../../core/src/importer/projection_reader.rs"]
 mod projections;
 use anyhow::{Context, Result, ensure};
@@ -74,6 +78,58 @@ struct Pair {
     policy: Option<String>,
     #[serde(default)]
     exclude_projects: Vec<String>,
+    /// Off leaves only T3 Code's history.
+    #[serde(default = "yes")]
+    native: bool,
+    /// Another home folder to look for the CLIs' history in.
+    history_home: Option<String>,
+}
+fn yes() -> bool {
+    true
+}
+fn content_policy(pair: &Pair) -> &str {
+    pair.policy.as_deref().unwrap_or("redacted_only")
+}
+
+/// What the hub says to a computer it accepts.
+#[derive(serde::Deserialize)]
+struct Hello {
+    /// The hub can store history that did not come from T3 Code.
+    #[serde(default)]
+    native: bool,
+    /// Usage up to here was already imported on the hub in another way.
+    native_since: Option<String>,
+    #[serde(default)]
+    mcp: bool,
+}
+
+fn http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .into()
+}
+
+fn hello(http: &ureq::Agent, pair: &Pair) -> Result<Hello> {
+    let reply = http
+        .get(format!("{}/sync/v1/push", pair.url.trim_end_matches('/')))
+        .header("authorization", format!("Bearer {}", pair.token))
+        .call();
+    match reply {
+        Ok(mut reply) => Ok(reply.body_mut().read_json()?),
+        Err(ureq::Error::StatusCode(401)) => {
+            anyhow::bail!("The hub does not accept this code. It may have been removed there.")
+        }
+        // A hub from before this question existed takes T3 history only.
+        Err(ureq::Error::StatusCode(404 | 405)) => Ok(Hello {
+            native: false,
+            native_since: None,
+            mcp: false,
+        }),
+        Err(error) => Err(error.into()),
+    }
 }
 
 impl Pair {
@@ -93,7 +149,7 @@ impl Pair {
             self.token.len() == 64 && self.token.bytes().all(|b| b.is_ascii_hexdigit()),
             "Invalid credential"
         );
-        let policy = self.policy.as_deref().unwrap_or("redacted_only");
+        let policy = content_policy(self);
         ensure!(
             matches!(policy, "metadata_only" | "redacted_only"),
             "Unsupported policy"
@@ -155,12 +211,7 @@ impl Sender {
             bound == fingerprint,
             "Cache belongs to a different pairing or policy"
         );
-        let http = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .timeout_global(Some(Duration::from_secs(120)))
-            .build()
-            .into();
+        let http = http();
         Ok(Self { db, http, pair })
     }
 
@@ -228,8 +279,24 @@ impl Sender {
         self.drain()
     }
 
+    /// Whether T3 Code is used here. Once its history was sent, or when a path to it was set, a missing database is an
+    /// error: without it, T3's sessions could be counted a second time from the CLIs' files.
+    fn t3(&self, path: &str) -> Result<bool> {
+        if Path::new(path).exists() || !self.pair.native || self.pair.sqlite_path.is_some() {
+            return Ok(true);
+        }
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM revisions WHERE kind='thread' AND source NOT LIKE 'native-%')",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
     fn scan(&self, c: &Config) -> Result<()> {
         self.drain()?;
+        if !self.t3(&c.source.sqlite_path)? {
+            return Ok(());
+        }
         let source = open_source(c, false)?;
         let projects=source.prepare(
             "SELECT project_id FROM projection_projects WHERE deleted_at IS NULL ORDER BY project_id"
@@ -281,15 +348,27 @@ struct Page<'a> {
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().unwrap_or_default();
-    #[cfg(windows)]
-    if mode.is_empty() {
-        return install_windows();
+    let mode = mode.to_string_lossy();
+    match mode.as_ref() {
+        #[cfg(windows)]
+        "" => return device::double_click(),
+        "connect" => {
+            return device::connect(args.next().map(|c| c.to_string_lossy().into_owned()));
+        }
+        "status" => return device::status(),
+        "disconnect" => return device::disconnect(),
+        "mcp" => return device::mcp(),
+        "--version" => {
+            println!("runtrace-agent {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "--once" | "--run" | "--repair" => {}
+        _ => {
+            print!("{}", device::HELP);
+            return Ok(());
+        }
     }
     let path = PathBuf::from(args.next().context("Expected pairing file")?).canonicalize()?;
-    ensure!(
-        mode == "--once" || mode == "--run" || mode == "--repair",
-        "Invalid mode"
-    );
     ensure!(
         path.extension().is_some_and(|s| s == "toml"),
         "Expected TOML configuration"
@@ -300,7 +379,7 @@ fn run() -> Result<()> {
         .write(true)
         .open(path.with_extension("lock"))?;
     lock.try_lock()?;
-    let pair: Pair = toml::from_str(&fs::read_to_string(&path)?)?;
+    let pair = device::load(&path)?;
     let c = pair.settings()?;
     let cache = path.with_extension("cache.sqlite");
     if let Ok(source) = fs::canonicalize(&c.source.sqlite_path) {
@@ -316,102 +395,94 @@ fn run() -> Result<()> {
     }
     let mut delay = 5;
     let mut last = None;
+    let mut hub: Option<(std::time::Instant, Hello)> = None;
     loop {
-        let stamp = |p: &str| {
-            fs::metadata(p)
-                .and_then(|m| Ok((m.modified()?, m.len())))
-                .ok()
+        let result = pass(&sender, &c, &mut last, &mut hub);
+        let (state, detail) = match &result {
+            Ok(found) => ("synced", found.clone()),
+            // The queue is unaffected. The reason helps a person who runs `status`.
+            Err(error) => ("retrying", privacy::redact(&format!("{error:#}")).0),
         };
-        let src = &c.source.sqlite_path;
-        let current = (
-            stamp(src),
-            stamp(&format!("{src}-wal")),
-            chrono::Utc::now().date_naive(),
-        );
-        if last.as_ref() != Some(&current) {
-            let result = sender.scan(&c);
-            let state = if result.is_ok() { "synced" } else { "retrying" };
-            fs::write(
-                path.with_extension("status"),
-                format!("{} {state}\n", chrono::Utc::now().to_rfc3339()),
-            )?;
-            if mode != "--run" {
-                return result;
-            }
-            if result.is_err() {
-                std::thread::sleep(Duration::from_secs(delay));
-                delay = (delay * 2).min(300);
-                last = None;
-                continue;
-            }
-            delay = 5;
-            last = Some(current);
+        fs::write(
+            path.with_extension("status"),
+            format!(
+                "{} {state}\n{}\n",
+                chrono::Utc::now().to_rfc3339(),
+                detail.replace(['\r', '\n'], " ")
+            ),
+        )?;
+        if mode != "--run" {
+            return result.map(|_| ());
         }
-        std::thread::sleep(Duration::from_secs(60));
-    }
-}
-fn main() {
-    if run().is_err() {
-        eprintln!("Runtrace agent could not sync. Check pairing, source and hub availability.");
-        std::process::exit(1);
+        if result.is_err() {
+            std::thread::sleep(Duration::from_secs(delay));
+            delay = (delay * 2).min(300);
+            last = None;
+            hub = None;
+        } else {
+            delay = 5;
+            std::thread::sleep(Duration::from_secs(60));
+        }
     }
 }
 
-// Double-click the GUI executable alongside agent.toml. Use versioned files
-// because Windows keeps a running executable locked until sign-out.
-#[cfg(windows)]
-fn install_windows() -> Result<()> {
-    use sha2::{Digest, Sha256};
-    let exe = std::env::current_exe()?;
-    let root = dirs::data_local_dir()
-        .context("No local app data")?
-        .join("RuntraceAgent");
-    fs::create_dir_all(&root)?;
-    let config = root.join("agent.toml");
-    let first = !config.exists();
-    if first {
-        let content = fs::read_to_string(exe.with_file_name("agent.toml"))?;
-        toml::from_str::<Pair>(&content)?.settings()?;
-        fs::write(&config, content)?;
-    }
-    let bytes = fs::read(&exe)?;
-    let target = root.join(format!(
-        "agent-{}.exe",
-        &hex::encode(Sha256::digest(&bytes))[..16]
-    ));
-    if !target.exists() {
-        let staged = target.with_extension("tmp");
-        fs::write(&staged, bytes)?;
-        fs::rename(staged, &target)?;
-    }
-    let command = format!(r#""{}" --run "{}""#, target.display(), config.display());
-    ensure!(
-        command.encode_utf16().count() < 260,
-        "Login command too long"
+type Stamp = Option<(std::time::SystemTime, u64)>;
+
+/// Sends what is new since the last pass. Returns what was found, for the status file.
+fn pass(
+    sender: &Sender,
+    c: &Config,
+    last: &mut Option<(Stamp, Stamp, chrono::NaiveDate)>,
+    hub: &mut Option<(std::time::Instant, Hello)>,
+) -> Result<String> {
+    let stamp = |p: &str| {
+        fs::metadata(p)
+            .and_then(|m| Ok((m.modified()?, m.len())))
+            .ok()
+    };
+    let src = &c.source.sqlite_path;
+    let current = (
+        stamp(src),
+        stamp(&format!("{src}-wal")),
+        chrono::Utc::now().date_naive(),
     );
-    ensure!(
-        background_command("reg.exe")
-            .args([
-                "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "RuntraceAgent",
-                "/t",
-                "REG_SZ",
-                "/d",
-                &command,
-                "/f"
-            ])
-            .status()?
-            .success(),
-        "Cannot register login"
-    );
-    if first || !config.with_extension("status").exists() {
-        background_command(target)
-            .arg("--run")
-            .arg(config)
-            .spawn()?;
+    if last.as_ref() != Some(&current) {
+        sender.scan(c)?;
+        *last = Some(current);
     }
-    fs::write(root.join("installed.txt"), command)?;
-    Ok(())
+    // A test run must never read the real history of whoever runs it.
+    let fixtures = std::env::var("RUNTRACE_TEST_FIXTURES").as_deref() == Ok("1")
+        && sender.pair.history_home.is_none();
+    if !sender.pair.native || fixtures {
+        return Ok(String::new());
+    }
+    // Asked again now and then, so a hub that was updated or changed its mind is noticed.
+    if hub
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(600))
+    {
+        *hub = Some((
+            std::time::Instant::now(),
+            hello(&sender.http, &sender.pair)?,
+        ));
+    }
+    let hub = &hub.as_ref().expect("just asked").1;
+    if !hub.native {
+        return Ok(String::new());
+    }
+    let report = capture::scan(sender, src, hub.native_since.as_deref())?;
+    Ok(serde_json::to_string(&report.harnesses)?)
+}
+
+fn main() {
+    // A program without a console window still answers in the terminal it was typed into.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    if let Err(error) = run() {
+        eprintln!("{}", privacy::redact(&format!("{error:#}")).0);
+        std::process::exit(1);
+    }
 }

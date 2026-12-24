@@ -20,3 +20,11 @@ hex = "0.4"
 tracing = "0.1"
 dirs = "7"
 toml = "0.8"
+memchr = "2"
+zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile = "3"

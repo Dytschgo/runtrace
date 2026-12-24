@@ -76,7 +76,7 @@ jobs:
           key: ${{ matrix.target }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
-      - run: cargo build --release --locked -p runtrace --target ${{ matrix.target }}
+      - run: cargo build --release --locked -p runtrace -p runtrace-agent --target ${{ matrix.target }}
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with:
@@ -96,6 +96,7 @@ jobs:
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
           mkdir out
           cp "target/${{ matrix.target }}/release/runtrace$ext" "out/runtrace-${{ matrix.target }}$ext"
+          cp "target/${{ matrix.target }}/release/runtrace-agent$ext" "out/runtrace-agent-${{ matrix.target }}$ext"
       - name: The program runs and carries the dashboard
         if: matrix.target != 'x86_64-apple-darwin'
         shell: bash
@@ -126,7 +127,7 @@ jobs:
           merge-multiple: true
       - name: Checksums and installers
         run: |
-          cp install.ps1 install.sh out/
+          cp install.ps1 install.sh install-agent.ps1 install-agent.sh out/
           cd out && sha256sum runtrace-* > SHA256SUMS && cat SHA256SUMS
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/')
@@ -154,6 +155,8 @@ jobs:
           ```sh
           curl -fsSL @BASE@/install.sh | RUNTRACE_RELEASE_BASE=@BASE@ sh
           ```
+
+          Connected computers update their agent the same way, with `install-agent.ps1` or `install-agent.sh`.
 
           A nightly build reports the version of the last stable release and moves to the next stable release through
           the normal Update button.

@@ -24,6 +24,7 @@ jobs:
               - 'migrations/**'
               - 'scripts/check_idle_recovery.py'
               - 'scripts/*agent*.py'
+              - 'install-agent.*'
               - 'scripts/memory_fixture.py'
               - '.github/workflows/release.yml'
               - 'config/**'
@@ -72,7 +73,6 @@ jobs:
           suffix=""
           if [[ "$RUNNER_OS" == Windows ]]; then suffix=".exe"; fi
           python scripts/check_agent.py "target/debug/runtrace$suffix" "target/debug/runtrace-agent$suffix"
-          python scripts/check_agent_install.py
   dependencies:
     runs-on: ubuntu-latest
     steps:

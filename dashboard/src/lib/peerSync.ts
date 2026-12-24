@@ -30,3 +30,15 @@ export function readPeers(value: unknown): PeerSyncStatus[] {
     };
   });
 }
+
+/** A computer whose background agent sends its history here. */
+export interface ConnectedDevice { name: string; lastContactAt: string | null; mcp: boolean }
+
+export function readDevices(value: unknown): ConnectedDevice[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  return Object.entries(value as Record<string, { last_contact_at?: unknown; mcp?: unknown } | null>).map(([name, d]) => ({
+    name,
+    lastContactAt: typeof d?.last_contact_at === 'string' ? d.last_contact_at : null,
+    mcp: d?.mcp === true,
+  }));
+}

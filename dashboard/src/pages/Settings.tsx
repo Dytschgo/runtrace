@@ -5,12 +5,12 @@ import { BudgetPanel } from '../components/Budget';
 import { IntegrationsPanel } from '../components/Integrations';
 import { LiveBudgetPanel } from '../components/LiveBudget';
 import { QuotaNotificationsPanel } from '../components/QuotaNotifications';
-import { PeerSyncPanel } from '../components/PeerSync';
+import { DevicesPanel, PeerSyncPanel } from '../components/PeerSync';
 import { AppLink, Async, Command, PageHeader, Panel, Segmented, SelectField, SkeletonRows, Tag, Tokens, Unknown } from '../components/ui';
 import { getJson } from '../lib/api';
 import { useCollectorReadiness, useFilters, useHealth, useThreads, useUsage } from '../lib/data';
 import { fmtDateTime, fmtInt, fmtRelative } from '../lib/format';
-import { readPeers } from '../lib/peerSync';
+import { readDevices, readPeers } from '../lib/peerSync';
 import { browserTimezone, DEFAULTS, TIMEZONES, updateSettings, useSettings } from '../lib/settings';
 import type { Entity, Envelope } from '../lib/types';
 
@@ -69,6 +69,8 @@ export default function Settings() {
             {() => <div className="instance-grid">{instanceIds.map((id) => <Instance key={id} id={id} threads={threadCount(id)} tz={timezone} totalTokens={machines.data?.find((m) => m.identity === id)?.total_tokens} />)}</div>}
           </Async>
         </Panel>
+
+      <DevicesPanel devices={readDevices(ready.data?.sync?.agents)} timezone={timezone} />
 
       <PeerSyncPanel peers={readPeers(ready.data?.sync?.peers)} timezone={timezone} stale={ready.isError} />
 

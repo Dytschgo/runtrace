@@ -2,7 +2,9 @@
 
 ## Integration and telemetry
 
-- Collection reads supported T3 SQLite projections. A directly authenticated HTTP or WebSocket source adapter remains unimplemented.
+- Collection reads T3 Code's SQLite projections and the files the CLIs keep themselves. These formats are not published, so a CLI update can change them; a file that cannot be read is counted in the collection report and skipped.
+- Not captured: Amp (its history is on Amp's servers), Cursor chats typed in the editor, OpenCode's newer second set of tables, and Craft Agent. Copilot CLI and Crush sessions have no token counts. Copilot, OpenCode, Crush and Qwen Code were implemented from their public sources and checked against synthetic files, not a long real history.
+- A session is left to T3 Code when T3 knows it or its parent. T3 leaves the requests Codex makes to compact a conversation out of its totals; sessions read directly include them.
 - Provider-turn usage is the normalized total for a turn. Resolved model is available when the projection or turn-usage metadata supplies it. Some turns have incomplete telemetry or an unpublished price. Cost is a standard API list-price estimate. Per-request pricing requires reconciliation to the turn totals, and ambiguous long-context tiers or cache-write durations are marked estimated. First-token time, provider-internal retries and native-subagent token breakdowns remain unavailable.
 - Historical messages without a terminal run are withheld. Missing historical tool capture is reported as partial. Attempt counts depend on explicit run-attempt ordinals. Just Run It correlation uses matching T3 thread IDs when the optional database is configured.
 - The first per-request pricing scan of local session logs took 3,317 seconds (about 55 minutes) on the Round 2 machine. This was timed separately from the first T3 import. Pricing coverage improves as evidence arrives. [Round 2 measurements](history/hill-climb-delusional-log.md)

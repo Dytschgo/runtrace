@@ -2,6 +2,8 @@
 
 Run `runtrace mcp serve` for newline-delimited JSON-RPC over stdio (protocol version 2024-11-05). Logs go to stderr. Stop with EOF. It opens the database directly when free and falls back to the local HTTP analytics API when the server owns DuckDB's writer lock. Start the server first for concurrent dashboard and MCP access.
 
+A [connected computer](agent.md#query-the-hub-from-a-connected-computer) can use `runtrace-agent mcp` instead, once the hub allows it.
+
 ```json
 {"mcpServers":{"runtrace":{"command":"runtrace","args":["mcp","serve"]}}}
 ```

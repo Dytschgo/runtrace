@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use t3ui_core::{
-    config::{Config, Peer},
+    config::{Agent, Config, Peer},
     storage::Store,
     sync,
 };
@@ -364,7 +364,7 @@ pub fn spawn_pulls(c: &Config, memory: Arc<Memory>, admission: Arc<Mutex<()>>) -
 
 // ---- `runtrace sync` ----
 
-fn edit(
+pub(crate) fn edit(
     config_path: &Path,
     f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<Config> {
@@ -375,7 +375,8 @@ fn edit(
     f(&mut doc)?;
     let new = doc.to_string();
     let backup = config_path.with_extension("toml.before-sync");
-    std::fs::write(&backup, &text)?;
+    // A copy keeps the file's permissions: it holds the tokens of other computers.
+    std::fs::copy(config_path, &backup)?;
     std::fs::write(config_path, &new)?;
     match Config::load_from(config_path) {
         Ok(c) => {
@@ -390,7 +391,7 @@ fn edit(
     }
 }
 
-fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
+pub(crate) fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
     if !doc.contains_key("sync") {
         let mut t = toml_edit::Table::new();
         t.decor_mut()
@@ -401,7 +402,7 @@ fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
 }
 
 /// Restarts a running service so it picks up the new settings.
-fn apply(old: &Config, new: &Config, config_path: &Path) -> Result<()> {
+pub(crate) fn apply(old: &Config, new: &Config, config_path: &Path) -> Result<()> {
     if crate::control::running(old).is_some() {
         crate::control::stop(old)?;
         crate::control::start(new, config_path, false)?;
@@ -608,32 +609,155 @@ pub fn status_command(c: &Config) -> Result<()> {
     Ok(())
 }
 
+/// The computers that may push here, reread when the settings file changes, so adding one needs no restart.
+pub(crate) struct Agents {
+    config_path: std::path::PathBuf,
+    list: Mutex<(FileStamp, Vec<Agent>)>,
+    seen: Mutex<std::collections::BTreeMap<String, String>>,
+    since: Mutex<std::collections::HashMap<String, Option<String>>>,
+}
+
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+impl Agents {
+    pub(crate) fn new(c: &Config, config_path: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            config_path: config_path.into(),
+            // Read again at the first request: the file may have changed since the settings were loaded.
+            list: Mutex::new((None, c.sync.agents.clone())),
+            seen: Mutex::default(),
+            since: Mutex::default(),
+        })
+    }
+
+    fn current(&self) -> Vec<Agent> {
+        let mut list = self.list.lock().unwrap();
+        let stamp = file_stamp(&self.config_path);
+        if stamp.is_some() && stamp != list.0 {
+            // A file that is being edited, or is wrong, changes nothing until it is right again.
+            if let Ok(c) = Config::load_from(&self.config_path) {
+                *list = (stamp, c.sync.agents);
+            }
+        }
+        list.1.clone()
+    }
+
+    fn admit(&self, headers: &axum::http::HeaderMap) -> Option<Agent> {
+        let token = headers
+            .get("authorization")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))?;
+        let agent = self
+            .current()
+            .into_iter()
+            .find(|a| sync::same_token(token, &a.token))?;
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(agent.name.clone(), t3ui_core::storage::now());
+        Some(agent)
+    }
+
+    /// Every connected computer and when it last spoke to this hub since the service started.
+    pub(crate) fn health(&self) -> Value {
+        let seen = self.seen.lock().unwrap();
+        self.list
+            .lock()
+            .unwrap()
+            .1
+            .iter()
+            .map(|a| {
+                (
+                    a.name.clone(),
+                    json!({"last_contact_at": seen.get(&a.name), "mcp": a.mcp}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    fn native_since(&self, memory: &Memory, name: &str) -> Result<Option<String>> {
+        if let Some(known) = self.since.lock().unwrap().get(name) {
+            return Ok(known.clone());
+        }
+        let since = memory.sync_peer(|s| t3ui_core::native_import::since(s, name))?;
+        self.since
+            .lock()
+            .unwrap()
+            .insert(name.into(), since.clone());
+        Ok(since)
+    }
+}
+
+/// What a computer asks before it sends anything: whether it is accepted, and what this hub can take.
+pub(crate) fn hello_route(agents: Arc<Agents>, memory: Arc<Memory>) -> axum::routing::MethodRouter {
+    use axum::{Json, extract::Request, http::StatusCode as Code};
+    axum::routing::get(move |request: Request| {
+        let (agents, memory) = (agents.clone(), memory.clone());
+        async move {
+            let agent = agents.admit(request.headers()).ok_or(Code::UNAUTHORIZED)?;
+            let name = agent.name.clone();
+            let since = tokio::task::spawn_blocking(move || agents.native_since(&memory, &name))
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            Ok::<_, Code>(Json(json!({
+                "protocol": 1,
+                "machine": agent.name,
+                "native": true,
+                "native_since": since,
+                "mcp": agent.mcp,
+            })))
+        }
+    })
+}
+
+/// MCP for a connected computer that `runtrace device allow-mcp` named. It answers as `runtrace mcp` does here.
+pub(crate) fn mcp_route(c: &Config, agents: Arc<Agents>) -> axum::routing::MethodRouter {
+    use axum::{Json, extract::Request, http::StatusCode as Code};
+    let base = format!("http://127.0.0.1:{}/api/v1", c.server.port);
+    axum::routing::post(move |request: Request| {
+        let (agents, base) = (agents.clone(), base.clone());
+        async move {
+            let agent = agents.admit(request.headers()).ok_or(Code::UNAUTHORIZED)?;
+            if !agent.mcp {
+                return Err(Code::FORBIDDEN);
+            }
+            let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
+            let message: Value = serde_json::from_slice(&bytes).map_err(|_| Code::BAD_REQUEST)?;
+            tokio::task::spawn_blocking(move || crate::mcp::answer(&base, &message))
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .map(Json)
+                .ok_or(Code::BAD_REQUEST)
+        }
+    })
+}
+
 /// Authenticate before reading the body or opening a parked database. The
 /// credential determines the namespace. Clients cannot choose a destination.
 pub(crate) fn push_route(
-    c: &Config,
+    agents: Arc<Agents>,
     memory: Arc<Memory>,
     admission: Arc<Mutex<()>>,
 ) -> axum::routing::MethodRouter {
     use axum::{Json, extract::Request, http::StatusCode as Code};
-    let agents = Arc::new(c.sync.agents.clone());
     axum::routing::post(move |request: Request| {
         let memory = memory.clone();
         let admission = admission.clone();
         let agents = agents.clone();
         async move {
-            let token = request
-                .headers()
-                .get("authorization")
-                .and_then(|h| h.to_str().ok())
-                .and_then(|s| s.strip_prefix("Bearer "))
-                .ok_or(Code::UNAUTHORIZED)?;
             let name = agents
-                .iter()
-                .find(|a| sync::same_token(token, &a.token))
+                .admit(request.headers())
                 .ok_or(Code::UNAUTHORIZED)?
-                .name
-                .clone();
+                .name;
             let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024)
                 .await
                 .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;

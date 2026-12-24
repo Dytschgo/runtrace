@@ -1,6 +1,6 @@
 # Several computers
 
-Use the [outbound agent](agent.md) for a device that only sends T3 history. The hub runs the dashboard and owns the analytics database. The rest of this guide describes the older full installation on both computers. Never configure both transports for one machine ID.
+Use the [outbound agent](agent.md) for a computer that only sends its history. It is the simpler choice. The hub runs the dashboard and owns the analytics database. The rest of this guide describes the older full installation on both computers. Never configure both transports for one machine ID.
 
 ## Full installations
 

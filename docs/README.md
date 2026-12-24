@@ -4,7 +4,7 @@ Start with the [installation guide](../README.md). The pages below describe the 
 
 | Task | Guide |
 | --- | --- |
-| Run, monitor or recover a service | [Operations](operations.md) · [Several computers](remote-machines.md) |
+| Run, monitor or recover a service | [Operations](operations.md) · [Connected computers](agent.md) · [Two full installations](remote-machines.md) |
 | Interpret totals and coverage | [Metrics](metrics.md) · [Quota](quota-tracking.md) · [Dashboard contract](dashboard-contract.md) |
 | Understand collection and storage | [Architecture](architecture.md) · [Data model](data-model.md) · [Data dictionary](data-dictionary.md) |
 | Build and test | [Development](development.md) · [Dashboard design](dashboard-design.md) |
