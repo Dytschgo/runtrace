@@ -35,7 +35,8 @@ if a.variant == 'all':
                         *(['--reopen-checkpoints'] if a.reopen_checkpoints else [])], check=True)
     sys.exit(0)
 
-root = Path(tempfile.mkdtemp(prefix='runtrace-index-probe-'))
+scratch = tempfile.TemporaryDirectory(prefix='runtrace-index-probe-')
+root = Path(scratch.name)
 dll = ctypes.CDLL(str(Path(a.dll).resolve()))
 
 class Result(ctypes.Structure):
@@ -138,3 +139,5 @@ finally:
     dll.duckdb_disconnect(ctypes.byref(conn))
     dll.duckdb_close(ctypes.byref(db))
 print(json.dumps(report), flush=True)
+
+scratch.cleanup()

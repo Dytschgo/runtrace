@@ -1,15 +1,14 @@
-import { hasTurnUsage } from '../lib/entities';
 import { Fragment, useMemo, useState } from 'react';
 import { modelIcon, toolIcon } from '../lib/icons';
 import { Bot, ChevronRight, Coins, FileText, Globe, MessageSquare, MessageSquareReply, Play, Wrench, type LucideIcon } from 'lucide-react';
 import { ActivityHeatmap } from '../components/heatmap';
 import { ColumnChart } from '../components/bars';
 import { Pager } from '../components/DataTable';
-import { AppLink, Async, ChartPanel, EmptyState, NoRecords, PageHeader, Panel, plural, Segmented, Skeleton, SkeletonRows, Stat, StatRow, StatusBadge, NotYetPage } from '../components/ui';
+import { AppLink, Async, ChartPanel, EmptyState, NoRecords, PageHeader, Panel, plural, Segmented, SkeletonRows, Stat, StatRow, StatusBadge, NotYetPage } from '../components/ui';
 import { bucketActivity, buildHeatmap } from '../lib/analytics';
 import { useFilters, useHourly, useOverview, useTimelinePage } from '../lib/data';
 import { isFuture } from '../lib/filters';
-import { contentField, parseContent, toTool, toTurn } from '../lib/entities';
+import { contentField, hasTurnUsage, parseContent, sourceKey, toTool, toTurn } from '../lib/entities';
 import { fmtClock, fmtCompact, fmtDay, fmtInt, isKnown, cleanText, repairText } from '../lib/format';
 import { useSettings } from '../lib/settings';
 import type { Entity } from '../lib/types';
@@ -62,8 +61,6 @@ export default function ActivityPage() {
   const daily = useMemo(() => bucketActivity(hourly.data ?? [], timezone, 'day').points, [hourly.data, timezone]);
 
   const total = totals.data ? (kind === 'all' ? Object.values(totals.data).reduce((a, b) => a + b, 0) : totals.data[kind] ?? 0) : undefined;
-  const rows = feed.data ?? [];
-  const shownRows = rows;
 
   if (isFuture(f)) return <NotYetPage title="Activity" />;
 
@@ -106,17 +103,21 @@ export default function ActivityPage() {
         action={
           <div className="feed-filter"><Segmented
             label="Record kind" value={kind}
-            onChange={(v) => set({ kind: v === 'all' ? null : v }, { replace: true })}
+            onChange={(v) => set({ kind: v === 'all' ? null : v, offset: null }, { replace: true })}
             options={FEED_KINDS.map((k) => ({ value: k, label: k === 'all' ? 'All' : KIND[k].label + 's' }))}
           /></div>
         }
       >
-        <Async query={feed} skeleton={<SkeletonRows rows={10} label="Loading events" />} isEmpty={(d) => !d.length && kind === 'all'}>
-          {() => (
+        <Async query={feed} skeleton={<SkeletonRows rows={10} label="Loading events" />} empty={
+          <EmptyState compact title="No events in this view">
+            <button className="btn" onClick={() => set({ range: 'all', since: null, until: null, zs: null, ze: null, track: null, rp: null, up: null, project: null, instance: null, model: null, run_status: null, pick: null, offset: null })}>Show all activity</button>
+          </EmptyState>
+        } isEmpty={(d) => !d.length && kind === 'all' && offset === 0}>
+          {(rows) => (
             <>
-              {shownRows.length ? (
+              {rows.length ? (
                 <ol className="feed">
-                  {groupFeed(shownRows, kind === 'all').map((g, i, all) => {
+                  {groupFeed(rows, kind === 'all').map((g, i, all) => {
                     const first = g.rows[0];
                     const day = fmtDay(first.occurred_at, timezone);
                     const newDay = i === 0 || fmtDay(all[i - 1].rows[0].occurred_at, timezone) !== day;
@@ -131,7 +132,11 @@ export default function ActivityPage() {
                     );
                   })}
                 </ol>
-              ) : <EmptyState compact title={`No ${KIND[kind].label.toLowerCase()} records in this view`}><p>Widen the time window or show all kinds.</p></EmptyState>}
+              ) : offset > 0 ? (
+                <EmptyState compact title="No records on this page" />
+              ) : (
+                <EmptyState compact title={`No ${KIND[kind].label.toLowerCase()} records in this view`}><button className="btn" onClick={() => set({ kind: null, offset: null })}>Show all kinds</button></EmptyState>
+              )}
               <div className="table-foot">
                 <Pager
                   offset={offset} limit={limit} shown={rows.length}
@@ -151,28 +156,28 @@ type Href = (page: 'Threads', extra: Record<string, string>) => string;
 
 /** In the all-kinds feed, the work one run did between messages folds into one line, so prompts and answers carry the story. */
 function groupFeed(rows: Entity[], fold: boolean): { rows: Entity[]; run?: Entity; start?: boolean }[] {
-  // In All, the records of one run read as one block in the order they happened: prompt, the work, then the answer.
-  // Blocks stay newest first. Records with no run keep their own place.
-  let ordered = rows;
-  const starts = new Set<string>();
-  if (fold) {
-    const blocks = new Map<string, Entity[]>();
-    for (const r of rows) { const k = r.run_id || r.id; (blocks.get(k) ?? blocks.set(k, []).get(k)!).push(r); }
-    const rank = (r: Entity) => (r.kind === 'prompt' ? 0 : r.kind === 'answer' ? 2 : 1);
-    ordered = [...blocks.values()].flatMap((b) => {
-      const sorted = [...b].sort((x, y) => Date.parse(x.occurred_at) - Date.parse(y.occurred_at) || rank(x) - rank(y));
-      starts.add(sorted[0].id);
-      return sorted;
-    });
+  if (!fold) return rows.map(r => ({ rows: [r], start: true }));
+
+  // Insertion order keeps the newest block first. Each record without a run stands alone.
+  const blocks = new Map<string | Entity, Entity[]>();
+  for (const r of rows) {
+    const key = r.run_id ? sourceKey(r.instance_id, r.run_id) : r;
+    const block = blocks.get(key);
+    if (block) block.push(r);
+    else blocks.set(key, [r]);
   }
-  const out: { rows: Entity[]; run?: Entity; start?: boolean }[] = [];
+  const rank = (r: Entity) => (r.kind === 'prompt' ? 0 : r.kind === 'answer' ? 2 : 1);
   const isWork = (r: Entity) => r.kind === 'tool' || r.kind === 'model_turn' || r.kind === 'run';
-  for (const r of ordered) {
-    const last = out[out.length - 1];
-    // The run a prompt started shows as that prompt's model, not as a line of its own.
-    if (fold && last && r.kind === 'run' && last.rows[0].kind === 'prompt' && !last.run && r.run_id && r.run_id === last.rows[0].run_id) { last.run = r; continue; }
-    if (fold && last && !starts.has(r.id) && isWork(r) && isWork(last.rows[0]) && (r.run_id || r.thread_id) === (last.rows[0].run_id || last.rows[0].thread_id)) last.rows.push(r);
-    else out.push({ rows: [r], start: fold ? starts.has(r.id) : true });
+  const out: { rows: Entity[]; run?: Entity; start: boolean }[] = [];
+  for (const block of blocks.values()) {
+    block.sort((x, y) => Date.parse(x.occurred_at) - Date.parse(y.occurred_at) || rank(x) - rank(y));
+    for (const r of block) {
+      const start = r === block[0];
+      const last = out.at(-1);
+      if (!start && last && r.kind === 'run' && last.rows[0].kind === 'prompt' && !last.run) last.run = r;
+      else if (!start && last && isWork(r) && isWork(last.rows[0])) last.rows.push(r);
+      else out.push({ rows: [r], start });
+    }
   }
   return out;
 }
@@ -189,7 +194,7 @@ function FeedRow({ r, run, tz, href, nested, start = true }: { r: Entity; run?: 
     <li data-kind={r.kind} className={nested ? 'feed-nested' : start ? undefined : 'feed-cont'}>
       <span className="feed-icon" aria-hidden="true">{model ? <ModelGlyph model={model} /> : <Icon size={13} />}</span>
       <span className="feed-kind">{K?.label ?? r.kind}</span>
-      <span className="feed-text">{r.thread_id ? <AppLink href={href('Threads', { id: r.thread_id })}>{text}</AppLink> : text}</span>
+      <span className="feed-text">{r.thread_id ? <AppLink href={href('Threads', { id: r.thread_id, instance: r.instance_id })}>{text}</AppLink> : text}</span>
       <span className="feed-side">
         {(r.kind === 'tool' || r.kind === 'run' || r.kind === 'agent' || r.kind === 'model_turn') && typeof r.data?.status === 'string' && r.data.status !== 'completed' && <StatusBadge status={r.data.status} />}
         {run && typeof run.data?.status === 'string' && run.data.status !== 'completed' && <StatusBadge status={run.data.status} />}

@@ -66,8 +66,7 @@ fn read() -> Result<Value> {
 fn read() -> Result<Value> {
     use std::{
         io::Read,
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
+        process::Stdio,
         time::{Duration, Instant},
     };
     const SCRIPT: &str = r#"
@@ -87,9 +86,8 @@ $pairs=@(foreach($event in $events) {
 })
 ConvertTo-Json -InputObject $pairs -Compress
 "#;
-    let mut child = Command::new("powershell.exe")
+    let mut child = t3ui_core::background_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .creation_flags(0x08000000)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

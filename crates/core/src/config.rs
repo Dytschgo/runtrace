@@ -29,6 +29,16 @@ pub struct Sync {
     /// The token a hub must send. `runtrace sync share` creates it.
     pub token: String,
     pub peers: Vec<Peer>,
+    pub agents: Vec<Agent>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    pub name: String,
+    pub token: String,
+    /// Lets this computer's own agents query the hub over MCP, not only send to it.
+    #[serde(default)]
+    pub mcp: bool,
 }
 impl Default for Sync {
     fn default() -> Self {
@@ -37,6 +47,7 @@ impl Default for Sync {
             listen: "0.0.0.0:4311".into(),
             token: String::new(),
             peers: vec![],
+            agents: vec![],
         }
     }
 }
@@ -184,6 +195,9 @@ pub struct Source {
     pub background: BackgroundSync,
     #[serde(default)]
     pub justrunit_sqlite_path: Option<String>,
+    /// Also read the history each coding CLI keeps itself, for sessions T3 Code did not start.
+    #[serde(default = "default_true")]
+    pub native: bool,
 }
 
 fn default_idle_poll_seconds() -> u32 {
@@ -292,8 +306,10 @@ store_stream_chunks = false
 
 [source]
 instance_id = "local"
-display_name = "Local T3"
-# Empty finds T3 Code's history in your home folder (.t3/userdata/statev2.sqlite).
+display_name = "This computer"
+# Read the history that Claude Code, Codex and other coding CLIs keep in your home folder.
+native = true
+# T3 Code's history. Empty finds it in your home folder if you use T3 Code; "none" never looks for it.
 sqlite_path = ""
 poll_seconds = 60
 idle_poll_seconds = 900
@@ -446,6 +462,23 @@ impl Config {
                 peer.url.starts_with("http://") || peer.url.starts_with("https://"),
                 "Peer {:?} needs a URL starting with http:// or https://",
                 peer.name
+            );
+        }
+        let mut tokens = std::collections::HashSet::new();
+        for agent in &c.sync.agents {
+            ensure!(
+                valid_peer_name(&agent.name)
+                    && agent.name != c.source.instance_id
+                    && names.insert(&agent.name),
+                "Each push agent needs its own machine name, distinct from hub and pull peers"
+            );
+            ensure!(
+                agent.token.len() == 64
+                    && agent.token.bytes().all(|b| b.is_ascii_hexdigit())
+                    && tokens.insert(&agent.token)
+                    && agent.token != c.sync.token
+                    && !c.sync.peers.iter().any(|peer| peer.token == agent.token),
+                "Each push agent needs a unique 32-byte hex token"
             );
         }
         Ok(c)

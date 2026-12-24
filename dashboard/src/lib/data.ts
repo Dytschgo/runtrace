@@ -3,10 +3,10 @@ import { hasTurnUsage } from './entities';
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { keepPreviousData, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { tokensByKey, type ThreadTokens, type ToolCoverage, type ToolStat, type ToolSummary } from './analytics';
-import { getEntities, getJson, scanHourly, scanPages } from './api';
+import { ApiError, getEntities, getJson, scanHourly, scanPages } from './api';
 import type { CollectorHealth } from './collection';
 import { costPollInterval, parseCostProgress, progressSignature, type CostProgress } from './costProgress';
-import { toAgent, toThread, toTool, toTurn, type TurnRow } from './entities';
+import { toAgent, toThread, toTool, toTurn, turnMs, type TurnRow } from './entities';
 import { apiParams, resolveFilters, type Filters, DEFAULT_RANGE } from './filters';
 import { fromQueries, type Load, type LoadState } from './load';
 import { assignModelColors } from './modelColors';
@@ -160,13 +160,21 @@ export function useAgents(f: Pick<Filters, 'project' | 'instance' | 'status'>, e
 const TURN_MAX = 50_000;
 /** Turns come lean: only the fields a chart or list reads, with the provider already worked out. About half the bytes of the stored record. */
 const LEAN = { shape: 'lean' } as const;
+
+// A failed history scan cannot replace a successful recent window with a shorter prefix.
+async function readTurns(params: URLSearchParams, signal: AbortSignal) {
+  const result = await scanPages('model-turns', params, toTurn, TURN_MAX, signal, BIG_PAGE);
+  if (result.failed) throw new ApiError('server', 'Could not read the rest of the model turns.');
+  return result;
+}
+
 /** Provider turns hold no content and come lean, so they are cheap to read whole. */
 export function useModelTurns(f: Filters, enabled = true) {
   const params = apiParams('model-turns', f, LEAN);
   return useQuery({
     queryKey: ['model-turns', params.toString()],
     enabled,
-    queryFn: ({ signal }) => scanPages('model-turns', params, toTurn, TURN_MAX, signal, BIG_PAGE),
+    queryFn: ({ signal }) => readTurns(params, signal),
   });
 }
 
@@ -184,7 +192,7 @@ export function useLiveTurns(f: Pick<Filters, 'project' | 'instance' | 'status'>
   const recent = useQuery({
     queryKey: ['turns-recent', recentParams.toString()],
     enabled,
-    queryFn: ({ signal }) => scanPages('model-turns', recentParams, toTurn, TURN_MAX, signal, BIG_PAGE),
+    queryFn: ({ signal }) => readTurns(recentParams, signal),
   });
   // The whole history can wait while what is on screen loads, as long as the recent turns cover the window.
   const all = useModelTurns({ project: f.project, instance: f.instance, status: f.status }, enabled && !recent.isPending && !holdHistory);
@@ -221,15 +229,22 @@ export function useLiveTurns(f: Pick<Filters, 'project' | 'instance' | 'status'>
   /**
    * Whether the turns read so far cover a window that starts at `since` (milliseconds; -Infinity for all history). The one
    * place that answers it, so every page agrees:
-   *   ready    the whole history has arrived, or the window starts within the recent days and those have arrived
-   *   failed   every read that could cover the window has failed, so its totals are not known
+   *   ready    the loaded history covers the requested window
+   *   failed   a failed or capped history read leaves some of the window uncovered
    *   loading  otherwise, including while the whole history is held back for what is on screen
    */
   const coverage = useCallback((since: number): LoadState => {
-    if (all.data) return 'ready';
+    const data = all.data ?? recent.data;
+    if (all.data?.complete) return 'ready';
+    if (data && !data.complete) {
+      const oldest = data.rows.at(-1);
+      // A cap can split turns at the same timestamp, so the boundary itself is incomplete.
+      if (oldest && since > turnMs(oldest)) return 'ready';
+    }
+    if (all.data) return 'failed';
     if (since >= coversFrom) {
-      if (recent.data) return 'ready';
-      return recent.isError && all.isError ? 'failed' : 'loading';
+      if (recent.data?.complete) return 'ready';
+      return all.isError && (recent.isError || recent.data) ? 'failed' : 'loading';
     }
     return all.isError ? 'failed' : 'loading';
   }, [all.data, all.isError, recent.data, recent.isError, coversFrom]);
@@ -286,7 +301,7 @@ export function useToolAggregates(f: Filters, enabled = true) {
 /**
  * States: the sample is shown; it is complete, or more exist. Then the full read waits for the total, starts by itself
  * (up to the automatic limit) or waits for "Analyze all"; it reads with progress, and either replaces the sample or fails.
- * A failed full read keeps the sample on screen, says so, and can be retried.
+ * A failed full read keeps the larger available prefix on screen and can be retried.
  */
 export function useToolAnalysis(f: Filters, forceAll = false) {
   const sample = useToolScan(f);
@@ -297,9 +312,10 @@ export function useToolAnalysis(f: Filters, forceAll = false) {
   const scope = apiParams('tool-calls', f).toString();
   const [progress, setProgress] = useState<{ scope: string; rows: number }>({ scope, rows: 0 });
   const full = useToolScan(f, TOOL_ALL, wantsFull, (rows) => setProgress({ scope, rows }));
-  const failed = wantsFull && full.isError && !full.isFetching;
+  const failed = wantsFull && !full.isFetching && (full.isError || full.data?.failed === true);
+  const sampleHasMore = full.data?.failed && sample.data && full.data.scanned < sample.data.scanned;
   return {
-    query: full.data ? full : sample,
+    query: full.data && !sampleHasMore ? full : sample,
     reading: wantsFull && full.isFetching,
     progress: progress.scope === scope ? progress.rows : 0,
     total,
@@ -314,7 +330,6 @@ export function useTimelinePage(f: Filters, limit: number, offset: number, kind?
   return useQuery({
     queryKey: ['timeline', params.toString()],
     queryFn: ({ signal }) => getEntities<Entity>('timeline', params, signal),
-    placeholderData: keepPreviousData,
   });
 }
 
@@ -366,8 +381,12 @@ export function useCollectorReadiness() {
   return useQuery({ queryKey: ['collector-ready'], refetchInterval: 15_000, retry: false,
     queryFn: async ({ signal }) => {
       const response = await fetch('/health/ready', { signal });
+      if (response.status === 503) {
+        const failure = await response.json().catch(() => null);
+        if (failure?.database_wake_failed_at) throw new Error('database_unavailable');
+      }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return await response.json() as { poll_seconds?: number; collector?: CollectorHealth };
+      return await response.json() as { ready?: boolean; poll_seconds?: number; collector?: CollectorHealth; sync?: { peers?: unknown; agents?: unknown } };
     },
   });
 }
@@ -435,20 +454,18 @@ export function useCostOverview(f: Filters) {
   const params = apiParams('overview', f);
   return useQuery({
     queryKey: ['overview-raw', params.toString()],
-    placeholderData: keepPreviousData,
     refetchInterval: liveEvery(f),
     queryFn: async ({ signal }) => (await getJson<Envelope<KindCount & Record<string, unknown>>>('overview', params, signal)).data?.find((r) => r.kind === 'model_turn') ?? null,
   });
 }
 
-/** Every provider turn in scope counted by pricing status, including the ones with no usage or no model. */
+/** Coverage includes legacy session blocks. Each status reports how many to exclude from provider turns. */
 export function useCostCoverage(f: Filters) {
   const params = apiParams('cost/coverage', f);
   return useQuery({
     queryKey: ['cost/coverage', params.toString()],
-    placeholderData: keepPreviousData,
     refetchInterval: liveEvery(f),
-    queryFn: async ({ signal }) => (await getJson<Envelope<{ cost_status: string; count: number }>>('cost/coverage', params, signal)).data ?? [],
+    queryFn: async ({ signal }) => (await getJson<Envelope<{ cost_status: string; count: number; session_log_blocks?: number }>>('cost/coverage', params, signal)).data ?? [],
   });
 }
 

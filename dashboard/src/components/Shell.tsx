@@ -7,6 +7,7 @@ import {
   Network, RefreshCw, Coins, Scale, Search, Settings as SettingsIcon, ShieldCheck, Wrench, X, Folder } from 'lucide-react';
 import { useCollectorReadiness, useFilters, useHealth, useLatestRecord, useMinute, useModels, useProjects, useQuota, useThreads, useUsage } from '../lib/data';
 import { collectionNotice } from '../lib/collection';
+import { readPeers } from '../lib/peerSync';
 import { QUOTA_LOW } from '../lib/quota';
 import { cleanSearch, PAGE_SCOPE, RUN_STATUSES, readDate, zoomOutPatch } from '../lib/filters';
 import { fmtDateTime, fmtRelative, localParts, repairText, zonedDayStart } from '../lib/format';
@@ -16,6 +17,7 @@ import { applyPatch, CHORDS, focusRequest, PAGES, pushSearch, useUrl, type PageN
 import { Logo } from './Logo';
 import { UpdateNotice } from './UpdateNotice';
 import { CostProgressNotice } from './CostProgressNotice';
+import { PeerSyncNotice } from './PeerSync';
 import { TimeSlider } from './TimeSlider';
 import { AppLink, Segmented, SelectField } from './ui';
 
@@ -48,6 +50,8 @@ function useQuotaHigh() {
 function Nav() {
   const { page, hrefPage } = useUrl();
   const quotaHigh = useQuotaHigh();
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => setExpanded(false), [page]);
   const row = useRef<HTMLElement>(null);
   const ink = useRef<HTMLSpanElement>(null);
   // The ink slides between pages. It is measured because the current item is wider than the rest.
@@ -68,16 +72,21 @@ function Nav() {
     return () => ro.disconnect();
   }, [page]);
   return (
-    <nav aria-label="Main navigation" className="nav" ref={row}>
-      {NAV.map((it) => (
-        <AppLink key={it.page} href={hrefPage(it.page)} className={it.gap ? 'nav-link nav-gap' : 'nav-link'} ariaCurrent={page === it.page ? 'page' : undefined} ariaLabel={it.page === 'Quota and Resets' && quotaHigh ? `${it.page}, a limit is nearly reached` : it.page}>
-          {it.page === 'Quota and Resets' && quotaHigh && <span className="nav-alert" aria-hidden="true" />}
-          <span aria-hidden="true">{it.icon}</span>
-          {page === it.page ? <span className="nav-name" aria-hidden="true">{it.page}</span> : <span className="nav-tip" aria-hidden="true">{it.page}</span>}
-        </AppLink>
-      ))}
-      <span className="nav-ink" ref={ink} aria-hidden="true" />
-    </nav>
+    <div className="page-nav">
+      <button type="button" className="nav-toggle btn btn-quiet" aria-expanded={expanded} aria-controls="main-nav" onClick={() => setExpanded(!expanded)}>
+        {expanded ? 'Close pages' : 'All pages'}
+      </button>
+      <nav id="main-nav" aria-label="Main navigation" className={expanded ? 'nav nav-expanded' : 'nav'} ref={row} onClick={(event) => { if ((event.target as Element).closest('a')) setExpanded(false); }}>
+        {NAV.map((it) => (
+          <AppLink key={it.page} href={hrefPage(it.page)} className={it.gap ? 'nav-link nav-gap' : 'nav-link'} ariaCurrent={page === it.page ? 'page' : undefined} ariaLabel={it.page === 'Quota and Resets' && quotaHigh ? `${it.page}, a limit is nearly reached` : it.page}>
+            {it.page === 'Quota and Resets' && quotaHigh && <span className="nav-alert" aria-hidden="true" />}
+            <span aria-hidden="true">{it.icon}</span>
+            {page === it.page ? <span className="nav-name" aria-hidden="true">{it.page}</span> : <span className="nav-tip" aria-hidden="true">{it.page}</span>}
+          </AppLink>
+        ))}
+        <span className="nav-ink" ref={ink} aria-hidden="true" />
+      </nav>
+    </div>
   );
 }
 
@@ -280,6 +289,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const now = useMinute();
   const notice = collectionNotice(readiness.data?.collector, readiness.data?.poll_seconds, now);
   // Hidden for this state until it changes, so a new problem is still shown.
+  const wakeFailed = readiness.error?.message === 'database_unavailable';
   const noticeKey = readiness.isError ? 'unavailable' : notice ? `${notice.state}|${notice.title}` : '';
   const [dismissed, setDismissed] = useState<string | null>(() => { try { return sessionStorage.getItem('runtrace.noticeHidden'); } catch { return null; } });
   useEffect(() => { try { if (dismissed) sessionStorage.setItem('runtrace.noticeHidden', dismissed); } catch { /* only a convenience */ } }, [dismissed]);
@@ -347,7 +357,12 @@ export function Shell({ children }: { children: ReactNode }) {
         )}
         {/* It floats over the foot of the window rather than pushing the page down when it arrives after the page drew. */}
         <div className="notice-stack">
-        {!health.isError && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
+        {!health.isError && wakeFailed && <div className="collector-notice" role="alert">
+          <strong>Database unavailable</strong>
+          <span>Runtrace couldn’t reopen storage. Previously loaded values may be out of date.</span>
+          <button type="button" className="link-btn" onClick={() => location.reload()}>Retry database</button>
+        </div>}
+        {!health.isError && !wakeFailed && (notice || readiness.isError) && dismissed !== noticeKey && <div className="collector-notice" role="status">
           <strong>{readiness.isError ? 'Collection status is unavailable.' : notice?.title}</strong>
           <span>{readiness.isError ? 'The service is reachable, but its collector status could not be read.' : notice?.detail}</span>
           {notice?.lastSync && <span>Last successful read {fmtDateTime(notice.lastSync, timezone)}.</span>}
@@ -355,6 +370,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <button type="button" className="link-btn" onClick={() => readiness.refetch()}>Check again</button>
           <button type="button" className="icon-btn collector-close" aria-label="Hide this notice" title="Hide this notice" onClick={() => setDismissed(noticeKey)}><X size={14} aria-hidden="true" /></button>
         </div>}
+        <PeerSyncNotice peers={readPeers(readiness.data?.sync?.peers)} stale={readiness.isError} />
         {/* Only where cost or token figures depend on the scan: Cost, the Overview and a thread's "why was this expensive". */}
         {!health.isError && <CostProgressNotice enabled={page === 'Cost' || page === 'Overview' || (page === 'Threads' && !!threadId)} />}
         </div>

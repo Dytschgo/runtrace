@@ -1442,3 +1442,19 @@ th { text-transform: none; letter-spacing: 0; }
 
   .settings-cols { column-count: 3; }
 }
+
+/* The full page list is available without horizontal swiping. */
+.page-nav { display: contents; }
+.nav-toggle.btn { display: none; }
+.cost-jumps { display: flex; gap: 1rem; flex-wrap: wrap; }
+.cost-jumps button { min-block-size: 2.75rem; }
+#pricing-coverage, #price-catalog { scroll-margin-block-start: 10rem; }
+@media (max-width: 760px) {
+  .page-nav { display: flex; order: 3; inline-size: 100%; min-inline-size: 0; align-items: start; gap: .25rem; }
+  .page-nav .nav { flex: 1; margin-inline: 0; padding-inline: .5rem; }
+  .nav-toggle.btn { display: inline-flex; min-block-size: 3rem; padding: .25rem; inline-size: 4rem; white-space: normal; font-size: .75rem; line-height: 1.2; }
+  .nav.nav-expanded { display: grid; padding-inline: 0; grid-template-columns: repeat(auto-fit, minmax(6rem, 1fr)); mask-image: none; overflow: visible; }
+  .nav.nav-expanded .nav-link { flex-direction: column; justify-content: center; block-size: auto; gap: .25rem; padding: .5rem .2rem; margin: 0; }
+  .nav.nav-expanded :is(.nav-name,.nav-tip) { display: block; position: static; visibility: visible; opacity: 1; transform: none; white-space: normal; text-align: center; font-size: .75rem; padding: 0; background: transparent; border: 0; box-shadow: none; }
+  #pricing-coverage, #price-catalog { scroll-margin-block-start: 1rem; }
+}

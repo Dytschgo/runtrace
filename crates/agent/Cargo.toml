@@ -1,0 +1,30 @@
+[package]
+name = "runtrace-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+ureq = { version = "3", features = ["json"] }
+sha2 = "0.10"
+regex = "1"
+chacha20poly1305 = "0.10"
+rand = "0.8"
+hex = "0.4"
+tracing = "0.1"
+dirs = "7"
+toml = "0.8"
+memchr = "2"
+zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[dev-dependencies]
+tempfile = "3"

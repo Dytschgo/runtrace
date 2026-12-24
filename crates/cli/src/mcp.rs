@@ -143,7 +143,9 @@ fn serve(
             Ok(r) => r,
             Err(_) => continue,
         };
-        let Some(id) = r.get("id") else { continue };
+        if r.get("id").is_none() {
+            continue;
+        }
         if matches!(
             r["method"].as_str(),
             Some(
@@ -158,17 +160,28 @@ fn serve(
         ) {
             activity();
         }
-        println!(
-            "{}",
-            match dispatch(&r, &budget, &query) {
-                Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
-                Err(_) =>
-                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid request. See the tool schema for valid arguments."}}),
-            }
-        );
+        println!("{}", envelope(&r["id"], dispatch(&r, &budget, &query)));
         std::io::stdout().flush()?;
     }
     Ok(())
+}
+fn envelope(id: &Value, result: Result<Value>) -> Value {
+    match result {
+        Ok(v) => json!({"jsonrpc":"2.0","id":id,"result":v}),
+        Err(_) => {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"Invalid request. See the tool schema for valid arguments."}})
+        }
+    }
+}
+/// One message from a connected computer, answered through this service's own API. None for a message without an id.
+pub fn answer(base: &str, request: &Value) -> Option<Value> {
+    let client = ureq::Agent::new_with_defaults();
+    let result = dispatch(
+        request,
+        &|route, args| call_budget(None, &client, base, route, args),
+        &|op, filter| query_remote(&client, base, op, filter),
+    );
+    Some(envelope(request.get("id")?, result))
 }
 fn dispatch(
     r: &Value,

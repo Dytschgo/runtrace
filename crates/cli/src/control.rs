@@ -37,13 +37,20 @@ pub fn health(c: &Config) -> Option<Value> {
         .timeout_global(Some(Duration::from_millis(1500)))
         .build()
         .into();
-    agent
+    // An unavailable database still belongs to a running service. Stop and
+    // restart must be able to identify that process even while it is degraded.
+    let mut response = agent
         .get(format!("{}/health/ready", url(c)))
+        .config()
+        .http_status_as_error(false)
+        .build()
         .call()
-        .ok()?
-        .body_mut()
-        .read_json::<Value>()
-        .ok()
+        .ok()?;
+    let status = response.status().as_u16();
+    let body = response.body_mut().read_json::<Value>().ok()?;
+    (status == 200
+        || (status == 503 && body["ready"] == false && body["database_wake_failed_at"].is_string()))
+    .then_some(body)
 }
 
 /// What answers on this install's port. Every command decides from this one answer.
@@ -151,9 +158,9 @@ pub fn spawn_detached(mut cmd: Command, log: &Path) -> Result<std::process::Chil
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     #[cfg(unix)]
     {
@@ -233,7 +240,7 @@ pub fn start_supervisor(
     );
     std::fs::write(desired_file(c), &intent)?;
     let log = logs_dir(c).join(format!("supervisor-{}.log", intent));
-    let mut cmd = Command::new(exe);
+    let mut cmd = t3ui_core::background_command(exe);
     cmd.arg("supervise")
         .env("RUNTRACE_CONFIG", config_path)
         .env_remove("T3UI_CONFIG")
@@ -291,13 +298,13 @@ pub fn stop(c: &Config) -> Result<bool> {
 
 fn kill(pid: u64) -> Result<()> {
     #[cfg(windows)]
-    let status = Command::new("taskkill")
+    let status = t3ui_core::background_command("taskkill")
         .args(["/PID", &pid.to_string(), "/F"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
     #[cfg(not(windows))]
-    let status = Command::new("kill")
+    let status = t3ui_core::background_command("kill")
         .args(["-TERM", &pid.to_string()])
         .status()?;
     if !status.success() {
@@ -318,6 +325,8 @@ pub fn status(c: &Config, config_path: &Path, as_json: bool) {
             "{}",
             serde_json::json!({
                 "state": service.name(),
+                "ready": h["ready"],
+                "database_wake_failed_at": h["database_wake_failed_at"],
                 "url": url(c),
                 "version": h["version"],
                 "pid": h["pid"],
@@ -358,11 +367,13 @@ pub fn status(c: &Config, config_path: &Path, as_json: bool) {
 pub fn open(c: &Config) -> Result<()> {
     let u = url(c);
     #[cfg(windows)]
-    let r = Command::new("cmd").args(["/C", "start", "", &u]).status();
+    let r = t3ui_core::background_command("cmd")
+        .args(["/C", "start", "", &u])
+        .status();
     #[cfg(target_os = "macos")]
-    let r = Command::new("open").arg(&u).status();
+    let r = t3ui_core::background_command("open").arg(&u).status();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let r = Command::new("xdg-open").arg(&u).status();
+    let r = t3ui_core::background_command("xdg-open").arg(&u).status();
     if !r.is_ok_and(|s| s.success()) {
         println!("Open {u} in your browser.");
     }
@@ -383,14 +394,33 @@ pub fn autostart(on: bool, config_path: &Path) -> Result<()> {
                 config.display()
             )
             .replace(r"\\?\", "");
-            Command::new("reg")
+            // Explorer launches Run entries directly. A console executable can
+            // flash before main(), even if all its own children are hidden.
+            let launcher = config.with_file_name("runtrace-login.vbs");
+            if cmd.contains('%') {
+                bail!("Windows login paths cannot contain %");
+            }
+            let script = format!(
+                "\u{feff}CreateObject(\"WScript.Shell\").Run \"{}\", 0, False\r\n",
+                cmd.replace('"', "\"\"")
+            );
+            std::fs::write(
+                &launcher,
+                script
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )?;
+            let cmd = format!(r#"wscript.exe //B //NoLogo "{}""#, launcher.display())
+                .replace(r"\\?\", "");
+            t3ui_core::background_command("reg")
                 .args([
                     "add", key, "/v", "Runtrace", "/t", "REG_SZ", "/d", &cmd, "/f",
                 ])
                 .stdout(Stdio::null())
                 .status()?
         } else {
-            Command::new("reg")
+            t3ui_core::background_command("reg")
                 .args(["delete", key, "/v", "Runtrace", "/f"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -488,7 +518,7 @@ pub fn supervise(c: &Config, config_path: &Path) -> Result<()> {
             bail!("The configured port is already occupied");
         }
         let log = logs_dir(c).join(format!("server-{}.log", stamp()));
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = t3ui_core::background_command(std::env::current_exe()?);
         cmd.arg("serve")
             .env("RUNTRACE_CONFIG", config_path)
             .env_remove("T3UI_CONFIG");

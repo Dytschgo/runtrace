@@ -17,6 +17,7 @@ fn pull_all(peer: &Store, hub: &Store, name: &str, limit: usize) -> (usize, usiz
     let (mut pages, mut changed) = (0, 0);
     loop {
         let page = sync::export_page(peer, "local", &cursor, limit).unwrap();
+        sync::page_cursor(&page, &cursor, "local").unwrap();
         changed += sync::import_page(hub, name, &page).unwrap();
         pages += 1;
         cursor = sync::Cursor::parse(page["next"].as_str().unwrap()).unwrap();
@@ -253,4 +254,189 @@ fn idle_pulls_keep_the_cursor_where_it_is() {
     let (_, changed) = pull_all(&peer, &hub, "laptop", 10);
     assert_eq!(changed, 0);
     assert_eq!(hub.setting(&sync::cursor_key("laptop")).unwrap(), first);
+}
+
+#[test]
+fn bad_pages_do_not_publish_records_or_advance_the_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = store(dir.path());
+    let time = "2026-11-27T12:30:00.000Z";
+    let after = sync::Cursor::parse(&format!("{time}|")).unwrap();
+    let id = t3ui_core::storage::id("local", "thread", "one");
+    let key = sync::cursor_key("peer");
+    hub.set(&key, &after.to_text()).unwrap();
+    let page = json!({"protocol":sync::PROTOCOL,"done":false,"next":format!("{time}|{id}"),
+        "records":[{"kind":"thread","source_id":"one","captured_at":time,"data":{"title":"One"}}]});
+    assert!(!sync::page_cursor(&page, &after, "local").unwrap().1);
+    assert!(sync::page_cursor(&page, &after, "wrong").is_err());
+    let mut repeated = page.clone();
+    repeated["records"]
+        .as_array_mut()
+        .unwrap()
+        .push(page["records"][0].clone());
+    assert!(sync::page_cursor(&repeated, &after, "local").is_err());
+    let mut stalled = page.clone();
+    stalled["next"] = json!(after.to_text());
+    assert!(sync::page_cursor(&stalled, &after, "local").is_err());
+    let mut empty = stalled.clone();
+    empty["records"] = json!([]);
+    assert!(sync::page_cursor(&empty, &after, "local").is_err());
+    empty["done"] = json!(true);
+    assert!(sync::page_cursor(&empty, &after, "local").unwrap().1);
+    empty["next"] = page["next"].clone();
+    assert!(sync::page_cursor(&empty, &after, "local").is_err());
+    let mut oversized = page.clone();
+    oversized["records"] = json!(vec![page["records"][0].clone(); sync::MAX_PAGE + 1]);
+    assert!(sync::import_page(&hub, "peer", &oversized).is_err());
+    for field in ["done", "next", "records", "protocol"] {
+        let mut broken = page.clone();
+        broken[field] = Value::Null;
+        assert!(sync::import_page(&hub, "peer", &broken).is_err());
+    }
+    for field in ["captured_at", "kind", "source_id", "data"] {
+        let mut broken = page.clone();
+        let mut second = page["records"][0].clone();
+        second["source_id"] = json!("two");
+        second[field] = Value::Null;
+        broken["records"].as_array_mut().unwrap().push(second);
+        assert!(sync::import_page(&hub, "peer", &broken).is_err());
+    }
+    assert_eq!(counts(&hub, "peer"), json!({}));
+    assert_eq!(hub.setting(&key), Some(after.to_text()));
+}
+
+#[test]
+fn summary_requires_real_counts_and_reports_both_directions() {
+    for counts in [
+        json!(null),
+        json!([]),
+        json!({"run":-1}),
+        json!({"run":"3"}),
+        json!({"":0}),
+        json!({"run":1.5}),
+    ] {
+        assert!(sync::peer_counts(&json!({"protocol":sync::PROTOCOL,"counts":counts})).is_err());
+    }
+    assert!(sync::peer_counts(&json!({"protocol":99,"counts":{}})).is_err());
+    let summary = json!({"protocol":sync::PROTOCOL,"counts":{"thread":2}});
+    let theirs = sync::peer_counts(&summary).unwrap();
+    let held = json!({"thread":1,"tool":3});
+    assert_eq!(sync::missing(theirs, &held), ["thread"]);
+    assert_eq!(sync::missing(&held, theirs), ["tool"]);
+}
+
+#[test]
+fn summary_matches_export_after_cold_replacement_and_purge() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(dir.path());
+    let config = Config::load_from(&dir.path().join("config.toml")).unwrap();
+    let at = "2020-01-01T12:00:00Z";
+    let put = |instance, id, thread, value| {
+        s.put(
+            instance,
+            "prompt",
+            id,
+            "project",
+            thread,
+            "run",
+            at,
+            at,
+            "complete",
+            "test",
+            json!({"body":value}),
+        )
+        .unwrap();
+    };
+    let check = |n| {
+        let page = sync::export_page(&s, "local", &sync::Cursor::default(), 100).unwrap();
+        assert_eq!(page["records"].as_array().unwrap().len(), n);
+        assert_eq!(
+            counts(&s, "local"),
+            if n == 0 {
+                json!({})
+            } else {
+                json!({"prompt":n})
+            }
+        );
+        assert_eq!(counts(&s, "other"), json!({"prompt":1}));
+    };
+    put("local", "first", "one", 1);
+    put("local", "second", "two", 1);
+    put("other", "first", "three", 1);
+    check(2);
+    t3ui_core::cold::compact(&config, &s).unwrap();
+    let cold: i64 = s
+        .conn
+        .query_row("select count(*) from cold_record_keys", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(cold, 3);
+    check(2);
+    s.enable_analytics().unwrap();
+    check(2);
+    // A record captured today can already be cold because it occurred in 2020.
+    let cursor = sync::Cursor::parse("2021-01-01T00:00:00.000Z|first").unwrap();
+    let page = sync::export_page(&s, "local", &cursor, 100).unwrap();
+    assert_eq!(page["records"].as_array().unwrap().len(), 2);
+    put("local", "first", "one", 2);
+    check(2);
+    s.purge("thread", "two").unwrap();
+    check(1);
+    t3ui_core::cold::compact(&config, &s).unwrap();
+    check(1);
+    s.purge("thread", "one").unwrap();
+    check(0);
+}
+
+#[test]
+fn local_agent_continues_a_pull_without_rewriting_history_or_reviving_purges() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (peer, hub) = (store(a.path()), store(b.path()));
+    let at = "2026-11-27T12:00:00Z";
+    let row = || t3ui_core::storage::Incoming {
+        kind: "thread".into(),
+        source: "t".into(),
+        thread: "t".into(),
+        project: "p".into(),
+        date: at.into(),
+        updated: at.into(),
+        run: String::new(),
+        quality: "complete".into(),
+        version: "test".into(),
+        capture_source: "t3_sqlite_v2",
+        data: json!({"title":"Existing"}),
+    };
+    peer.put_many("local", vec![row()]).unwrap();
+    assert_eq!(pull_all(&peer, &hub, "local", 100).1, 1);
+    let cursor = hub.setting(&sync::cursor_key("local")).unwrap();
+    let original = counts(&hub, "local");
+    assert_eq!(sync::import_agent(&hub, "local", vec![row()]).unwrap(), 0);
+    assert_eq!(counts(&hub, "local"), original);
+    assert_eq!(hub.setting(&sync::cursor_key("local")).unwrap(), cursor);
+    hub.purge("thread", "t").unwrap();
+    assert_eq!(sync::import_agent(&hub, "local", vec![row()]).unwrap(), 0);
+    assert!(counts(&hub, "local").get("thread").is_none());
+}
+
+#[test]
+fn pairing_rejects_shared_names_and_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let candidate = |extra: &str| {
+        let mut file = t3ui_core::config::default_config(root.path());
+        file.push_str(&format!(
+            "\n[[sync.agents]]\nname='laptop'\ntoken='{}'\n{extra}",
+            "a".repeat(64)
+        ));
+        std::fs::write(&path, file).unwrap();
+        Config::load_from(&path).is_ok()
+    };
+    assert!(candidate(""));
+    assert!(!candidate(&format!(
+        "[[sync.peers]]\nname='laptop'\nurl='http://127.0.0.1:9000'\ntoken='{}'",
+        "b".repeat(64)
+    )));
+    assert!(!candidate(&format!(
+        "[[sync.agents]]\nname='other'\ntoken='{}'",
+        "a".repeat(64)
+    )));
 }

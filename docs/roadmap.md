@@ -1,12 +1,18 @@
-# Next implementation increments
+# Runtrace roadmap
 
-The climb branch includes resumable parallel first import, registered cold-file recovery, transaction-maintained rollups and redacted search, turn pricing with request evidence, quota forecasts and warnings, spend reservations, and health-checked update rollback. [The round log](hill-climb-delusional-log.md) records measured results and qualification gaps.
+Use [known limitations](known-limitations.md) for product boundaries and the [documentation index](README.md) for completed experiments.
 
-1. Qualify physical peer and hub machines over LAN and Tailscale. Exercise mixed binaries, long outages, cold history, concurrent collection and recovery after interrupted pulls. [Multi-device checklist](remote-machines.md#multi-device-qualification)
-2. Improve quota replay evidence with consistently sampled held-out windows, including more truly limited windows and providers. Measure warning lead time and false alarms before changing the rule.
-3. Publish an OpenAPI description and extend request cancellation, timeouts and stable filter coverage. Continue performance qualification on realistic and scaled stores.
-4. Improve provider-call and model evidence where source data supports it. Retain explicit coverage for unpriced or estimated turns, native subagents, retries and migrations.
-5. Run the full 24-hour soak, final forced-kill archive qualification and hosted dependency checks before release. Verify a real sign-in, reboot and sleep/resume cycle when that work resumes.
-6. Investigate an event-watermark cursor or an authenticated source adapter when a concrete reconnect or scale requirement warrants one. Preserve read-only source access and detect gaps before advancing checkpoints.
+## Next release
 
-The frozen-source first import now completes. The earlier whole-process memory goal remains open and memory tuning is paused.
+| Area | Owner role | Completion evidence |
+| --- | --- | --- |
+| Release checks | Release maintainer | Hosted smoke checks pass on a pull request and the full Linux browser suite passes against the embedded release binary. Verify a real restart and sleep/resume cycle on a test installation. |
+| Sustained load | Storage maintainer | Complete a 24-hour isolated soak. Compare at least 100 serial and concurrent reads during collection and peer catch-up. Record p95, peak memory, errors and result parity. |
+| Accessibility | Dashboard maintainer | Complete the pricing and Activity journeys at 320 and 390 px with touch and a screen reader. Check focus returns and content after retry. |
+
+## Further qualification
+
+- **Storage** — rehearse interrupted offline rewrites and rollback on disposable copies. Compare schema, fingerprints and API results before considering automated reclamation. Keep first-import memory work paused.
+- **Sync** — run the [multi-device checklist](remote-machines.md#multi-device-qualification) across outages, version differences and interrupted pulls. Consider a watermark or authenticated adapter if measured gaps justify it.
+- **Analytics** — expand held-out quota windows, report warning lead time and false alarms, and retain coverage for provider pricing, retries and subagents.
+- **API** — publish an OpenAPI description and test cancellation, deadlines and filter parity against it.

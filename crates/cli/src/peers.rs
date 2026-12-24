@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use t3ui_core::{
-    config::{Config, Peer},
+    config::{Agent, Config, Peer},
     storage::Store,
     sync,
 };
@@ -200,15 +200,30 @@ pub fn hello_peer(peer: &Peer) -> Result<Value> {
         hello["protocol"],
         sync::PROTOCOL
     );
+    ensure!(
+        hello["machine_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "Missing peer identity"
+    );
     Ok(hello)
 }
 
-/// Reads everything new from one peer. A second, full pass runs when the counts show something was missed.
-pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<Value> {
+/// Reconcile a moving peer with one incremental retry before a full repair.
+fn pull(
+    peer: &Peer,
+    s: &Store,
+    admission: &Mutex<()>,
+    progress: &dyn Fn(usize, usize),
+) -> Result<Value> {
     let started = std::time::Instant::now();
     let agent = agent();
     let hello = hello_peer(peer)?;
     let machine = hello["machine_id"].as_str().unwrap_or_default();
+    let instance = hello["instance_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("Missing peer instance")?;
     let key = format!("sync_machine:{}", peer.name);
     match s.setting(&key) {
         Some(known) if known != machine => bail!(
@@ -219,6 +234,7 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
         None => s.set(&key, machine)?,
     }
     let (mut pages, mut changed, mut full) = (0usize, 0usize, false);
+    let mut previous_counts: Option<Value> = None;
     loop {
         let stored = s.setting(&sync::cursor_key(&peer.name)).unwrap_or_default();
         let mut cursor = sync::Cursor::parse(&stored)?.rewound();
@@ -231,21 +247,37 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
                 "/sync/v1/records",
                 &[("after", after.as_str()), ("limit", limit.as_str())],
             )?;
-            changed += sync::import_page(s, &peer.name, &page)?;
+            let (next, done) = sync::page_cursor(&page, &cursor, instance)?;
+            // Local collection and peer imports update the same derived tables.
+            // Serialize publication only, never the network round trip.
+            {
+                let _permit = admission.lock().unwrap_or_else(|err| err.into_inner());
+                changed += sync::import_page(s, &peer.name, &page)?;
+            }
             pages += 1;
             progress(pages, changed);
-            cursor = sync::Cursor::parse(page["next"].as_str().unwrap_or_default())?;
-            if page["done"].as_bool().unwrap_or(true) {
+            cursor = next;
+            if done {
                 break;
             }
         }
-        let theirs = get(&agent, peer, "/sync/v1/summary", &[])?["counts"].clone();
+        let summary = get(&agent, peer, "/sync/v1/summary", &[])?;
+        let theirs = sync::peer_counts(&summary)?;
         let held = sync::held(s, &peer.name)?;
-        let missing = sync::missing(&theirs, &held);
-        if missing.is_empty() || full {
+        let missing = sync::missing(theirs, &held);
+        let extra = sync::missing(&held, theirs);
+        // The peer can commit between the terminal page and its summary.
+        // Retry from the durable cursor. Only rewind the entire store if
+        // the deficit persists against a stable target. If the peer is
+        // still moving, report incomplete and resume on the next poll.
+        let moving = previous_counts
+            .as_ref()
+            .is_some_and(|counts| counts != theirs);
+        if missing.is_empty() || full || moving {
             return Ok(json!({
-                "state": if missing.is_empty() { "synced" } else { "incomplete" },
+                "state": if missing.is_empty() && extra.is_empty() { "synced" } else { "incomplete" },
                 "missing_kinds": missing,
+                "extra_kinds": extra,
                 "changed": changed,
                 "pages": pages,
                 "full_pass": full,
@@ -255,7 +287,11 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
                 "at": t3ui_core::storage::now(),
             }));
         }
-        tracing::warn!(operation = "sync_pull", peer = %peer.name, missing = ?missing, "Counts differ; reading everything again");
+        if previous_counts.is_none() {
+            previous_counts = Some(theirs.clone());
+            continue;
+        }
+        tracing::warn!(operation = "sync_pull", peer = %peer.name, missing = ?missing, "Counts still differ after catch-up; reading everything again");
         s.set(&sync::cursor_key(&peer.name), "")?;
         full = true;
     }
@@ -264,7 +300,7 @@ pub fn pull(peer: &Peer, s: &Store, progress: &dyn Fn(usize, usize)) -> Result<V
 pub type Status = Arc<Mutex<Value>>;
 
 /// Pulls every peer on the collector's schedule. A peer that cannot be reached waits longer, up to an hour, on its own.
-pub fn spawn_pulls(c: &Config, memory: Arc<Memory>) -> Status {
+pub fn spawn_pulls(c: &Config, memory: Arc<Memory>, admission: Arc<Mutex<()>>) -> Status {
     let status: Status = Arc::new(Mutex::new(json!({})));
     if c.sync.peers.is_empty() {
         return status;
@@ -283,33 +319,36 @@ pub fn spawn_pulls(c: &Config, memory: Arc<Memory>) -> Status {
                 if std::time::Instant::now() < due {
                     continue;
                 }
-                {
+                let last_success = {
                     let mut st = shared.lock().unwrap();
                     let last = st[&peer.name]["last_synced_at"].clone();
                     st[&peer.name] = json!({"state":"pulling","pages":0,"changed":0,"last_synced_at":last,"url":peer.url});
-                }
+                    last
+                };
                 let report_progress = |pages: usize, changed: usize| {
                     let mut st = shared.lock().unwrap();
                     st[&peer.name]["pages"] = json!(pages);
                     st[&peer.name]["changed"] = json!(changed);
                 };
-                let result = memory.background(|writer, _, _| pull(peer, writer, &report_progress));
+                let result =
+                    memory.sync_peer(|writer| pull(peer, writer, &admission, &report_progress));
                 let (entry, next) = match result {
                     Ok(report) => (report, poll),
                     Err(error) => {
                         let next = (delay.max(poll) * 2).min(3600);
                         tracing::warn!(operation = "sync_pull", peer = %peer.name, error = %error);
-                        let last = shared.lock().unwrap()[&peer.name]["last_synced_at"].clone();
                         (
-                            json!({"state":"unreachable","error":error.to_string(),"retry_seconds":next,"last_synced_at":last}),
+                            json!({"state":"unreachable","error":error.to_string(),"retry_seconds":next}),
                             next,
                         )
                     }
                 };
                 let mut entry = entry;
-                if entry["state"] != "unreachable" {
-                    entry["last_synced_at"] = entry["at"].clone();
-                }
+                entry["last_synced_at"] = if entry["state"] == "synced" {
+                    entry["at"].clone()
+                } else {
+                    last_success
+                };
                 entry["url"] = json!(peer.url);
                 shared.lock().unwrap()[&peer.name] = entry;
                 wait.insert(
@@ -325,7 +364,7 @@ pub fn spawn_pulls(c: &Config, memory: Arc<Memory>) -> Status {
 
 // ---- `runtrace sync` ----
 
-fn edit(
+pub(crate) fn edit(
     config_path: &Path,
     f: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<()>,
 ) -> Result<Config> {
@@ -336,7 +375,8 @@ fn edit(
     f(&mut doc)?;
     let new = doc.to_string();
     let backup = config_path.with_extension("toml.before-sync");
-    std::fs::write(&backup, &text)?;
+    // A copy keeps the file's permissions: it holds the tokens of other computers.
+    std::fs::copy(config_path, &backup)?;
     std::fs::write(config_path, &new)?;
     match Config::load_from(config_path) {
         Ok(c) => {
@@ -351,7 +391,7 @@ fn edit(
     }
 }
 
-fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
+pub(crate) fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
     if !doc.contains_key("sync") {
         let mut t = toml_edit::Table::new();
         t.decor_mut()
@@ -362,7 +402,7 @@ fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Table {
 }
 
 /// Restarts a running service so it picks up the new settings.
-fn apply(old: &Config, new: &Config, config_path: &Path) -> Result<()> {
+pub(crate) fn apply(old: &Config, new: &Config, config_path: &Path) -> Result<()> {
     if crate::control::running(old).is_some() {
         crate::control::stop(old)?;
         crate::control::start(new, config_path, false)?;
@@ -375,7 +415,7 @@ fn this_computer() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .or_else(|| {
-            std::process::Command::new("hostname")
+            t3ui_core::background_command("hostname")
                 .output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -549,8 +589,8 @@ pub fn status_command(c: &Config) -> Result<()> {
                 state["last_synced_at"].as_str().unwrap_or("?")
             ),
             Some("incomplete") => format!(
-                "incomplete: the peer has more {} records than were read",
-                state["missing_kinds"]
+                "incomplete: fewer records here for {}, more here for {}",
+                state["missing_kinds"], state["extra_kinds"]
             ),
             Some("pulling") => format!(
                 "pulling: {} records written so far ({} pages)",
@@ -567,4 +607,185 @@ pub fn status_command(c: &Config) -> Result<()> {
         println!("{} ({}): {line}", peer.name, peer.url);
     }
     Ok(())
+}
+
+/// The computers that may push here, reread when the settings file changes, so adding one needs no restart.
+pub(crate) struct Agents {
+    config_path: std::path::PathBuf,
+    list: Mutex<(FileStamp, Vec<Agent>)>,
+    seen: Mutex<std::collections::BTreeMap<String, String>>,
+    since: Mutex<std::collections::HashMap<String, Option<String>>>,
+}
+
+type FileStamp = Option<(std::time::SystemTime, u64)>;
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+impl Agents {
+    pub(crate) fn new(c: &Config, config_path: &Path) -> Arc<Self> {
+        Arc::new(Self {
+            config_path: config_path.into(),
+            // Read again at the first request: the file may have changed since the settings were loaded.
+            list: Mutex::new((None, c.sync.agents.clone())),
+            seen: Mutex::default(),
+            since: Mutex::default(),
+        })
+    }
+
+    fn current(&self) -> Vec<Agent> {
+        let mut list = self.list.lock().unwrap();
+        let stamp = file_stamp(&self.config_path);
+        if stamp.is_some() && stamp != list.0 {
+            // A file that is being edited, or is wrong, changes nothing until it is right again.
+            if let Ok(c) = Config::load_from(&self.config_path) {
+                *list = (stamp, c.sync.agents);
+            }
+        }
+        list.1.clone()
+    }
+
+    fn admit(&self, headers: &axum::http::HeaderMap) -> Option<Agent> {
+        let token = headers
+            .get("authorization")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|s| s.strip_prefix("Bearer "))?;
+        let agent = self
+            .current()
+            .into_iter()
+            .find(|a| sync::same_token(token, &a.token))?;
+        self.seen
+            .lock()
+            .unwrap()
+            .insert(agent.name.clone(), t3ui_core::storage::now());
+        Some(agent)
+    }
+
+    /// Every connected computer and when it last spoke to this hub since the service started.
+    pub(crate) fn health(&self) -> Value {
+        let agents = self.current();
+        let seen = self.seen.lock().unwrap();
+        agents
+            .iter()
+            .map(|a| {
+                (
+                    a.name.clone(),
+                    json!({"last_contact_at": seen.get(&a.name), "mcp": a.mcp}),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    fn native_since(&self, memory: &Memory, name: &str) -> Result<Option<String>> {
+        if let Some(known) = self.since.lock().unwrap().get(name) {
+            return Ok(known.clone());
+        }
+        let since = memory.sync_peer(|s| t3ui_core::native_import::since(s, name))?;
+        self.since
+            .lock()
+            .unwrap()
+            .insert(name.into(), since.clone());
+        Ok(since)
+    }
+}
+
+/// What a computer asks before it sends anything: whether it is accepted, and what this hub can take.
+pub(crate) fn hello_route(agents: Arc<Agents>, memory: Arc<Memory>) -> axum::routing::MethodRouter {
+    use axum::{Json, extract::Request, http::StatusCode as Code};
+    axum::routing::get(move |request: Request| {
+        let (agents, memory) = (agents.clone(), memory.clone());
+        async move {
+            let agent = agents.admit(request.headers()).ok_or(Code::UNAUTHORIZED)?;
+            let name = agent.name.clone();
+            let since = tokio::task::spawn_blocking(move || agents.native_since(&memory, &name))
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            Ok::<_, Code>(Json(json!({
+                "protocol": 1,
+                "machine": agent.name,
+                "native": true,
+                "native_since": since,
+                "mcp": agent.mcp,
+            })))
+        }
+    })
+}
+
+/// MCP for a connected computer that `runtrace device allow-mcp` named. It answers as `runtrace mcp` does here.
+pub(crate) fn mcp_route(c: &Config, agents: Arc<Agents>) -> axum::routing::MethodRouter {
+    use axum::{Json, extract::Request, http::StatusCode as Code};
+    let base = format!("http://127.0.0.1:{}/api/v1", c.server.port);
+    axum::routing::post(move |request: Request| {
+        let (agents, base) = (agents.clone(), base.clone());
+        async move {
+            let agent = agents.admit(request.headers()).ok_or(Code::UNAUTHORIZED)?;
+            if !agent.mcp {
+                return Err(Code::FORBIDDEN);
+            }
+            let bytes = axum::body::to_bytes(request.into_body(), 1024 * 1024)
+                .await
+                .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
+            let message: Value = serde_json::from_slice(&bytes).map_err(|_| Code::BAD_REQUEST)?;
+            tokio::task::spawn_blocking(move || crate::mcp::answer(&base, &message))
+                .await
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .map(Json)
+                .ok_or(Code::BAD_REQUEST)
+        }
+    })
+}
+
+/// Authenticate before reading the body or opening a parked database. The
+/// credential determines the namespace. Clients cannot choose a destination.
+pub(crate) fn push_route(
+    agents: Arc<Agents>,
+    memory: Arc<Memory>,
+    admission: Arc<Mutex<()>>,
+) -> axum::routing::MethodRouter {
+    use axum::{Json, extract::Request, http::StatusCode as Code};
+    axum::routing::post(move |request: Request| {
+        let memory = memory.clone();
+        let admission = admission.clone();
+        let agents = agents.clone();
+        async move {
+            let name = agents
+                .admit(request.headers())
+                .ok_or(Code::UNAUTHORIZED)?
+                .name;
+            let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024)
+                .await
+                .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
+            let page: AgentPage = serde_json::from_slice(&bytes).map_err(|_| Code::BAD_REQUEST)?;
+            if page.instance != name
+                || page.protocol != 1
+                || page.rows.is_empty()
+                || page.rows.len() > sync::MAX_PAGE
+            {
+                return Err(Code::BAD_REQUEST);
+            }
+            let receipt = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+            let changed = tokio::task::spawn_blocking(move || {
+                memory.sync_peer(|s| {
+                    let _permit = admission.lock().unwrap_or_else(|e| e.into_inner());
+                    sync::import_agent(s, &name, page.rows)
+                })
+            })
+            .await
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            Ok::<_, Code>(Json(json!({"receipt":receipt,"changed":changed})))
+        }
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentPage {
+    protocol: u8,
+    instance: String,
+    rows: Vec<t3ui_core::storage::Incoming>,
 }

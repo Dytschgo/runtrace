@@ -13,7 +13,7 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::time::Duration;
-use t3ui_core::{cold, config::Config, importer, storage::Store};
+use t3ui_core::{cold, config::Config, importer, native_import, storage::Store};
 use tokio::{sync::watch, time::Instant};
 
 use crate::{host_load::DeferReason, job_deadline::Deadline, memory::Activity};
@@ -48,6 +48,28 @@ pub fn run_round(
         return report.map(|_| Round::Deferred(reason));
     }
     let mut report = report.context("Read and persist the T3 source")?;
+    if report["paused"] != true {
+        let deadline = Deadline::new(writer, "collect_native", Duration::from_secs(3600))?;
+        let native = native_import::collect(config, writer, || {
+            reason = busy();
+            !deadline.expired() && reason.is_none()
+        });
+        deadline.check()?;
+        drop(deadline);
+        // Without T3 these files are the whole source, so a failure is the round's failure.
+        report["native"] = match native {
+            Err(error) if report["t3"] != "absent" => {
+                let error_category = importer::error_category(&error);
+                let detail = crate::job_deadline::error_detail(&error);
+                tracing::warn!(operation = "collect_native", error_category, error = %detail);
+                json!({"state":"failed","error_category":error_category,"error":detail})
+            }
+            native => native.context("Read the coding CLIs' own history")?,
+        };
+        if let Some(reason) = reason {
+            return Ok(Round::Deferred(reason));
+        }
+    }
     source_ready(&report);
     let maintenance = match busy() {
         Some(reason) => Ok(json!({"state":"deferred","defer_reason":reason})),

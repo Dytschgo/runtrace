@@ -46,8 +46,18 @@ export default function Cost() {
   }, [threads.data]);
 
   const statuses = coverage.data ?? [];
-  const covered = statuses.reduce((a, s) => a + s.count, 0);
-  const pricedCount = statuses.filter((s) => COST_STATUS[s.cost_status]?.priced).reduce((a, s) => a + s.count, 0);
+  const covered = total?.turns ?? 0;
+  const pricedCount = total ? total.priced + total.estimated + total.local : 0;
+  const blocks = statuses.reduce((n, s) => n + (s.session_log_blocks ?? 0), 0);
+  const providerRows = statuses.map((s) => ({ ...s, count: s.count - (s.session_log_blocks ?? 0) }));
+  const coverageTurns = providerRows.reduce((n, s) => n + s.count, 0);
+  const jump = (id: string) => {
+    const section = document.getElementById(id);
+    if (!section) return;
+    if (section instanceof HTMLDetailsElement) section.open = true;
+    section.querySelector<HTMLElement>('summary, h2')?.focus({ preventScroll: true });
+    section.scrollIntoView({ block: 'start' });
+  };
   const topModel = modelRows.find((m) => m.t.usd !== null);
   const cacheUsd = total ? (total.parts.cached ?? 0) + (total.parts.write ?? 0) : 0;
 
@@ -62,17 +72,21 @@ export default function Cost() {
         title="Cost"
         lead={total?.usd !== null && total ? <>{isLowerBound(total) ? 'At least ' : ''}{fmtUsd(total.usd!)} at API list prices{topModel && total.usd ? <>; {topModel.model ?? 'turns with no model'} took {fmtPct((topModel.t.usd ?? 0) / total.usd!)}</> : null}. {total.unpriced ? `${plural(total.unpriced, 'turn')} could not be priced.` : 'Every turn in view was priced.'}</> : 'What the recorded tokens would cost at public API list prices.'}
       />
+      <div className="cost-jumps">
+        <button className="link-btn" onClick={() => jump('pricing-coverage')}>Pricing coverage ↓</button>
+        <button className="link-btn" onClick={() => jump('price-catalog')}>Price catalog ↓</button>
+      </div>
       <StatRow label="Cost summary">
-        <Stat label="Estimated cost" value={overview.isError ? <NotLoaded /> : !total ? '…' : <Usd t={total} />} sub="At API list prices" />
-        <Stat label="Turns priced" value={coverage.isError ? <NotLoaded /> : coverage.isPending ? '…' : covered ? fmtPct(pricedCount / covered) : <Unknown label="No turns" />} sub={coverage.data ? `${fmtInt(pricedCount)} of ${fmtInt(covered)} provider turns` : undefined} />
-        <Stat label="Cache reads and writes" value={!total ? '…' : total.usd ? fmtPct(cacheUsd / total.usd) : <Unknown label="Not priced" />} sub={total?.usd ? `${fmtUsd(cacheUsd)} of the cost` : undefined} />
-        <Stat label="Per priced turn" value={!total ? '…' : total.usd !== null && total.priced + total.estimated + total.local ? fmtUsd(total.usd / (total.priced + total.estimated + total.local)) : <Unknown label="Not priced" />} sub="Mean, priced turns only" />
+        <Stat label="Estimated cost" value={overview.isError ? <NotLoaded /> : overview.isPending ? '…' : total ? <Usd t={total} /> : <Unknown label="No turns" />} sub="At API list prices" />
+        <Stat label="Turns priced" value={overview.isError ? <NotLoaded /> : overview.isPending ? '…' : covered ? fmtPct(pricedCount / covered) : <Unknown label="No turns" />} sub={covered ? `${fmtInt(pricedCount)} of ${fmtInt(covered)} provider turns` : undefined} />
+        <Stat label="Cache reads and writes" value={overview.isError ? <NotLoaded /> : overview.isPending ? '…' : total?.usd ? fmtPct(cacheUsd / total.usd) : <Unknown label="Not priced" />} sub={total?.usd ? `${fmtUsd(cacheUsd)} of the cost` : undefined} />
+        <Stat label="Per priced turn" value={overview.isError ? <NotLoaded /> : overview.isPending ? '…' : total && total.usd !== null && total.priced + total.estimated + total.local ? fmtUsd(total.usd / (total.priced + total.estimated + total.local)) : <Unknown label="Not priced" />} sub="Mean, priced turns only" />
       </StatRow>
 
       <Panel title="Where the cost went" hint={`Input is fresh prompt tokens. Cache reads and writes are priced at their own rates. Reasoning is billed at the output rate and shown apart from visible output. ${SCOPE_NOTE}`}>
         {/* Reserved height, so the panels below do not move when the totals arrive. */}
         <div className="cost-parts">
-          {!total ? <Skeleton height="3.2rem" label="Loading cost parts" /> : total.usd ? <PartsStrip t={total} label="Cost by token type" /> : <p className="fine">No turn in this scope could be priced.</p>}
+          {overview.isError ? <NotLoaded /> : overview.isPending ? <Skeleton height="3.2rem" label="Loading cost parts" /> : total?.usd ? <PartsStrip t={total} label="Cost by token type" /> : <p className="fine">No turn in this scope could be priced.</p>}
         </div>
       </Panel>
 
@@ -107,29 +121,35 @@ export default function Cost() {
         </Async>
       </Panel>
 
-      <Panel title="Pricing coverage" hint="Every provider turn in scope by how it was priced. Estimated turns are in the cost; the rest are not, which makes the cost a lower bound.">
+      <Panel id="pricing-coverage" title="Pricing coverage" hint="Estimated turns contribute to the cost. Unpriced turns make the total a lower bound.">
         <Async query={coverage} skeleton={<SkeletonRows rows={4} label="Loading coverage" />} isEmpty={(d) => !d.length}>
-          {(rows) => (
+          {() => (
+            <>
+            {blocks > 0 && <p className="fine">Excluded {plural(blocks, 'legacy session block')} from provider turns and cost.</p>}
+            {coverageTurns !== covered && overview.isSuccess
+              ? <p className="fine">The breakdown covers a different set of records. Refresh to check for updated totals.</p>
+              : !coverageTurns ? <p className="fine">No provider turns in this view.</p> :
             <ul className="cost-status">
               {Object.entries(COST_STATUS).map(([key, s]) => {
-                const count = rows.find((r) => r.cost_status === key)?.count ?? 0;
+                const count = providerRows.find((r) => r.cost_status === key)?.count ?? 0;
                 if (!count && !s.priced) return null;
                 return (
                   <li key={key} data-priced={s.priced ? 'true' : undefined}>
                     <span className="cost-status-name">{s.priced ? s.label : <span className="unknown">{s.label}</span>}</span>
-                    <span className="cost-status-bar" aria-hidden="true"><i style={{ inlineSize: `${covered ? (count / covered) * 100 : 0}%` }} /></span>
+                    <span className="cost-status-bar" aria-hidden="true"><i style={{ inlineSize: `${coverageTurns ? (count / coverageTurns) * 100 : 0}%` }} /></span>
                     <b>{fmtInt(count)}</b>
                     <span className="fine">{s.why}</span>
                   </li>
                 );
               })}
-            </ul>
+            </ul>}
+            </>
           )}
         </Async>
       </Panel>
       </div>
 
-      <DisclosurePanel title="Price catalog" sub={prices.data ? `Version ${prices.data.version ?? 'unknown'} · ${plural(prices.data.rates?.length ?? 0, 'rate')}${retrieved ? ` · retrieved ${retrieved}` : ''}` : 'Loading'}>
+      <DisclosurePanel id="price-catalog" title="Price catalog" sub={prices.data ? `Version ${prices.data.version ?? 'unknown'} · ${plural(prices.data.rates?.length ?? 0, 'rate')}${retrieved ? ` · retrieved ${retrieved}` : ''}` : 'Loading'}>
         <Async query={prices} skeleton={<SkeletonRows rows={3} label="Loading prices" />}>
           {(p) => (
             <div className="pad cost-catalog">

@@ -2,6 +2,7 @@ mod assets;
 mod budget_api;
 mod collector;
 mod control;
+mod devices;
 mod host_load;
 mod hosts;
 mod integrations;
@@ -30,7 +31,7 @@ use t3ui_core::{
 #[command(
     name = "runtrace",
     version = update::VERSION,
-    about = "Local analytics for coding agents, read from T3 Code history."
+    about = "Local analytics for coding agents, read from the history they keep on your computers."
 )]
 struct Cli {
     /// Settings file to use, instead of the one in your Runtrace folder.
@@ -71,6 +72,11 @@ enum Command {
     },
     /// Start Runtrace when you log in (on), or stop doing so (off).
     Autostart { action: String },
+    /// Connect other computers, whose small background agent sends their history here: device add <name>.
+    Device {
+        #[command(subcommand)]
+        action: devices::Action,
+    },
     /// Show several computers in one dashboard: share this one, or add others to pull from.
     Sync {
         #[command(subcommand)]
@@ -78,7 +84,7 @@ enum Command {
     },
     /// Create the archive folder and, for encrypted capture, the keychain key.
     Init,
-    /// Check the database, the T3 source, the keychain and the built-in dashboard.
+    /// Check the database, the history sources, the keychain and the built-in dashboard.
     Doctor,
     /// Bring the database up to date, with progress. `start` does this by itself.
     Migrate {
@@ -164,7 +170,7 @@ enum Command {
         #[arg(long)]
         against: Option<String>,
     },
-    /// Pause or resume reading new T3 history: capture pause, capture resume.
+    /// Pause or resume reading new history: capture pause, capture resume.
     Capture { action: String },
     /// Set what one project keeps: project privacy <id> full_encrypted|redacted_only|metadata_only|disabled.
     Project {
@@ -267,6 +273,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Command::Open => return update::start(&c, &config_path, true),
+        Command::Device { action } => return devices::run(action, &c, &config_path),
         Command::Sync { action } => {
             return match action {
                 SyncAction::Share { listen } => {
@@ -441,6 +448,7 @@ async fn main() -> Result<()> {
         | Command::Open
         | Command::Update { .. }
         | Command::Sync { .. }
+        | Command::Device { .. }
         | Command::Autostart { .. } => unreachable!("handled above"),
         Command::Migrate { .. } => {
             s.conn
@@ -541,6 +549,7 @@ async fn main() -> Result<()> {
             let mut delay = c.source.poll_seconds;
             loop {
                 match importer::collect_while(&c, &s, || true).and_then(|mut report| {
+                    report["native"] = t3ui_core::native_import::collect(&c, &s, || true)?;
                     report["quota"] = refresh_quota(&c, &s)?;
                     report["storage_maintenance"] = t3ui_core::cold::maintain_due(&c, &s)?;
                     Ok(report)

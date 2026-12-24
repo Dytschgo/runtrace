@@ -2,10 +2,12 @@
 
 ## Integration and telemetry
 
-- Collection reads supported T3 SQLite projections. A directly authenticated HTTP or WebSocket source adapter remains unimplemented.
+- Collection reads T3 Code's SQLite projections and the files the CLIs keep themselves. These formats are not published, so a CLI update can change them; a file that cannot be read is counted in the collection report and skipped.
+- Not captured: Amp (its history is on Amp's servers), Cursor chats typed in the editor, OpenCode's newer second set of tables, and Craft Agent. Copilot CLI and Crush sessions have no token counts. Copilot, OpenCode, Crush and Qwen Code were implemented from their public sources and checked against synthetic files, not a long real history.
+- A session is left to T3 Code when T3 knows it or its parent. T3 leaves the requests Codex makes to compact a conversation out of its totals; sessions read directly include them.
 - Provider-turn usage is the normalized total for a turn. Resolved model is available when the projection or turn-usage metadata supplies it. Some turns have incomplete telemetry or an unpublished price. Cost is a standard API list-price estimate. Per-request pricing requires reconciliation to the turn totals, and ambiguous long-context tiers or cache-write durations are marked estimated. First-token time, provider-internal retries and native-subagent token breakdowns remain unavailable.
 - Historical messages without a terminal run are withheld. Missing historical tool capture is reported as partial. Attempt counts depend on explicit run-attempt ordinals. Just Run It correlation uses matching T3 thread IDs when the optional database is configured.
-- The first per-request pricing scan of local session logs took 3,317 seconds (about 55 minutes) on the Round 2 machine. This was timed separately from the first T3 import. Pricing coverage improves as evidence arrives. [Round 2 measurements](hill-climb-delusional-log.md)
+- The first per-request pricing scan of local session logs took 3,317 seconds (about 55 minutes) on the Round 2 machine. This was timed separately from the first T3 import. Pricing coverage improves as evidence arrives. [Round 2 measurements](history/hill-climb-delusional-log.md)
 - Quota coverage depends on each harness's reported readings. Muse may report a subscription without usage numbers. Finished windows need readings no more than 20 minutes apart for complete coverage. The scored replay measured 18.62 percentage points of mean absolute error on the three-hour forecast and 8 of 12 limit windows warned at least five minutes ahead, with zero false alarms. Sudden workload bursts and sparse readings limit accuracy. A crash after an alert claim can lose the native notification. [Quota tracking](quota-tracking.md)
 
 ## Storage, privacy and operations
@@ -23,4 +25,4 @@
 - MCP exposes 23 analytics tools and three spend tools. Spend reservations depend on agents calling the tools and honoring the result. Full-content requests fail closed. Tree and comparison tools expose observed data with coverage limits.
 - Agent trees and observed critical paths use recorded links and timings. Causal waits and unrecorded sibling dependencies remain unavailable. Environment and quality filters remain incomplete. Quota, physical storage and collection reports can be installation-wide even when the dashboard applies other filters elsewhere.
 - Tool rankings and latency aggregates query matching calls. Individual charts and content details may use bounded samples and disclose coverage. The browser suite and automated accessibility checks cover the dashboard. A manual screen-reader audit remains open.
-- Cargo audit and cargo-deny ran locally with the CI commands for the climb candidate. Hosted CI and the full 24-hour soak remain unqualified in the recorded climb results. [Round log](hill-climb-delusional-log.md)
+- Cargo audit and cargo-deny ran locally with the CI commands for the climb candidate. Hosted CI and the full 24-hour soak remain unqualified in the recorded climb results. [Round log](history/hill-climb-delusional-log.md)

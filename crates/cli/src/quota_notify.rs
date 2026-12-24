@@ -202,8 +202,7 @@ fn native(_: &Config, _: &quota_alerts::Alert) -> Result<()> {
 fn native(c: &Config, alert: &quota_alerts::Alert) -> Result<()> {
     use std::{
         io::{BufRead, BufReader},
-        os::windows::process::CommandExt,
-        process::{Command, Stdio},
+        process::Stdio,
         sync::mpsc,
         time::Duration,
     };
@@ -237,7 +236,7 @@ try {
 } finally {$notice.Dispose();$menu.Dispose()}
 "#;
     let (title, body) = message(alert);
-    let mut child = Command::new("powershell.exe")
+    let mut child = t3ui_core::background_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
         .env("RUNTRACE_NOTIFY_TITLE", title)
         .env("RUNTRACE_NOTIFY_BODY", body)
@@ -246,7 +245,6 @@ try {
             "RUNTRACE_NOTIFY_SNOOZE",
             json!({"provider":alert.provider}).to_string(),
         )
-        .creation_flags(0x08000000)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .stdin(Stdio::null())

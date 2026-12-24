@@ -404,7 +404,7 @@ pub fn start(config: &Config, config_path: &Path, open_after: bool) -> Result<()
         // commits. Let the installed program handle any ordinary start.
         let executable = install.exe.clone();
         drop(install);
-        let mut start = std::process::Command::new(executable);
+        let mut start = t3ui_core::background_command(executable);
         start.arg("start").arg("--config").arg(config_path);
         if open_after {
             start.arg("--open");

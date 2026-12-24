@@ -65,9 +65,7 @@ fn mark_migration(conn: &Connection, version: i32) -> Result<()> {
     )?;
     Ok(())
 }
-pub fn id(instance: &str, kind: &str, source: &str) -> String {
-    hash(&format!("{instance}\0{kind}\0{source}"))
-}
+include!("storage/shared.rs");
 
 pub(crate) fn decode_rows<T>(
     rows: impl Iterator<Item = duckdb::Result<T>>,
@@ -301,6 +299,10 @@ impl Store {
     /// Restore only the native connection. Startup migrations and archive
     /// recovery already ran under the same uninterrupted writer lease.
     pub fn reconnect_idle(&mut self, c: &Config, mb: u32, threads: u32) -> Result<()> {
+        anyhow::ensure!(
+            std::path::Path::new(&c.storage.duckdb_path).is_file(),
+            "Parked database is missing"
+        );
         let conn = Connection::open_with_flags(
             &c.storage.duckdb_path,
             duckdb::Config::default()
@@ -311,6 +313,10 @@ impl Store {
         )?;
         crate::time_sql::register(&conn)?;
         crate::search_index::register(&conn)?;
+        // Keep the placeholder until the reopened database can actually serve reads.
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)", [], |r| {
+            r.get::<_, bool>(0)
+        })?;
         self.conn = conn;
         Ok(())
     }
@@ -1054,27 +1060,6 @@ impl Store {
         Ok(())
     }
 }
-pub fn parse_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    chrono::DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|d| d.with_timezone(&chrono::Utc))
-        .or_else(|| {
-            ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"]
-                .into_iter()
-                .find_map(|format| chrono::NaiveDateTime::parse_from_str(value, format).ok())
-                .map(|d| d.and_utc())
-        })
-        .or_else(|| {
-            chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-                .ok()
-                .and_then(|d| d.and_hms_opt(0, 0, 0))
-                .map(|d| d.and_utc())
-        })
-}
-pub fn time_before(a: &str, b: &str) -> bool {
-    parse_time(a).zip(parse_time(b)).is_some_and(|(a, b)| a < b)
-}
-
 /// How far each record's derived columns are filled, stored in `facts_version`. A record only moves forward, one step
 /// per pass, except that retention clears content and sends it back to the start:
 ///
@@ -1091,20 +1076,6 @@ pub const FACTS_BASE: i32 = 1;
 pub const FACTS_OLD_SECOND: i32 = 2;
 /// What an upsert of a record replaces when the record already exists. Shared by `put` and `put_many`.
 const RECORD_UPDATE: &str = "data=excluded.data,payload_hash=excluded.payload_hash,source_updated_at=excluded.source_updated_at,captured_at=excluded.captured_at,capture_quality=excluded.capture_quality,source_version=excluded.source_version,project_id=excluded.project_id,thread_id=excluded.thread_id,run_id=excluded.run_id,occurred_at=excluded.occurred_at,model=excluded.model,status=excluded.status,tool_name=excluded.tool_name,tool_category=excluded.tool_category,duration_ms=excluded.duration_ms,input_tokens=excluded.input_tokens,cached_input_tokens=excluded.cached_input_tokens,output_tokens=excluded.output_tokens,reasoning_tokens=excluded.reasoning_tokens,total_tokens=excluded.total_tokens,usage_status=excluded.usage_status,redacted_characters=excluded.redacted_characters,json_characters=excluded.json_characters,facts_version=excluded.facts_version,search_text=excluded.search_text,search_version=excluded.search_version,cache_write_tokens=excluded.cache_write_tokens,exit_code=excluded.exit_code,agent_provider=excluded.agent_provider,resolved_model=excluded.resolved_model,usage_scope=excluded.usage_scope,usage_source=excluded.usage_source,has_subagents=excluded.has_subagents,elapsed_ms=excluded.elapsed_ms,preview_doc=excluded.preview_doc";
-
-pub(crate) fn content_expired(days: i64, kind: &str, date: &str) -> bool {
-    ["prompt", "answer", "tool", "agent"].contains(&kind)
-        && parse_time(date).is_some_and(|t| t < retention_cutoff(days))
-}
-
-pub(crate) fn strip_expired_content(days: i64, kind: &str, date: &str, data: &mut Value) {
-    if content_expired(days, kind, date)
-        && let Some(object) = data.as_object_mut()
-    {
-        object.remove("content_redacted");
-        object.remove("content_ciphertext");
-    }
-}
 
 pub(crate) const RECORD_COLUMNS: &str = "id,kind,instance_id,source_id,project_id,thread_id,run_id,occurred_at,source_updated_at,capture_quality,capture_source,source_version,captured_at,payload_hash,data,model,status,tool_name,tool_category,duration_ms,input_tokens,cached_input_tokens,output_tokens,reasoning_tokens,total_tokens,usage_status,redacted_characters,json_characters,facts_version,search_text,search_version,cache_write_tokens,exit_code,agent_provider,resolved_model,usage_scope,usage_source,has_subagents,elapsed_ms,preview_doc";
 
@@ -1123,21 +1094,6 @@ fn staged_records(filter: Option<&str>) -> String {
         );
     let filter = filter.map_or(String::new(), |predicate| format!(" WHERE {predicate}"));
     format!("SELECT {columns} FROM put_many_stage{filter}")
-}
-
-/// One record for `Store::put_many`, with the provenance `put` takes as arguments.
-pub struct Incoming {
-    pub kind: String,
-    pub source: String,
-    pub project: String,
-    pub thread: String,
-    pub run: String,
-    pub date: String,
-    pub updated: String,
-    pub quality: String,
-    pub version: String,
-    pub capture_source: &'static str,
-    pub data: Value,
 }
 
 pub(crate) struct RecordValues<'a> {

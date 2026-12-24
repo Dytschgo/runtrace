@@ -217,7 +217,10 @@ pub(crate) fn ctes() -> &'static str {
       SELECT *,
         input_tokens::HUGEINT-cache_reads-cache_writes AS uncached,
         output_tokens::HUGEINT-thinking AS visible_output,
-        input_tokens::HUGEINT>=min_long AND NOT coalesce(
+        -- Turns read from a CLI's own log name their largest request, which alone decides the tier.
+        input_tokens::HUGEINT>=min_long
+          AND NOT coalesce(try_cast(json_extract(preview_doc,'$.max_request_input') AS HUGEINT)<min_long,false)
+          AND NOT coalesce(
           -- Every earlier request has nonnegative input bounded by their sum.
           -- Validate both the last request and the residual in all billing categories.
           last_request.input BETWEEN 1 AND min_long-1
@@ -603,6 +606,19 @@ mod tests {
                 .map(|row| row["count"].as_i64().unwrap())
                 .sum::<i64>(),
             captured
+        );
+        let blocks: i64 = s.conn.query_row(
+            "SELECT count(*) FROM records WHERE kind='model_turn' AND capture_source='session_logs'",
+            [], |r| r.get(0)).unwrap();
+        assert!(blocks > 0);
+        assert_eq!(
+            coverage["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["session_log_blocks"].as_i64().unwrap())
+                .sum::<i64>(),
+            blocks
         );
         crate::cold::compact(&c, &s).unwrap();
         assert_eq!(coverage, query("cost/coverage", &Default::default()));

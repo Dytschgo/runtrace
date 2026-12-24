@@ -1,8 +1,8 @@
 # Runtrace
 
-**See where your coding agents' work goes.** Runtrace tracks every coding agent CLI you run through [T3 Code](https://github.com/pingdotgg/t3code) (Claude Code, Codex, Cursor, Grok, Antigravity, Muse and local models through Ollama) and turns their history into one dashboard: tokens over time by model, provider and project, every turn and tool call, sub-agent trees, and how much quota each agent has left before it resets. Nothing leaves your computer.
+**See where your coding agents' work goes.** Runtrace reads the history your coding agent CLIs already keep on your computers (Claude Code, Codex, Antigravity, Cursor, Grok, Muse, Gemini CLI, Qwen Code, OpenCode and more) and turns it into one dashboard: tokens over time by model, provider and project, every turn and tool call, sub-agent trees, and how much quota each agent has left before it resets. Your history stays on your own computers.
 
-T3 Code is where Runtrace sees the turns. For Claude Code and Codex it also reads the agents' own session logs, so their costs are priced per request and their quota comes straight from the source.
+[T3 Code](https://github.com/pingdotgg/t3code) is not required. If you use it, Runtrace reads its history too and counts each session once.
 
 ![Runtrace overview: tokens per day by model over the last 30 days](docs/screenshots/overview.png)
 
@@ -10,7 +10,7 @@ T3 Code is where Runtrace sees the turns. For Claude Code and Codex it also read
 
 ## Install in one line
 
-You need T3 Code installed and used on the same computer, with whichever agent CLIs you use set up in it. Runtrace finds their history by itself; there is nothing to configure.
+Runtrace finds the agent CLIs you use by itself; there is nothing to configure. To see several computers in one dashboard, install Runtrace on one of them (the hub), then [connect the others](#connect-your-other-computers).
 
 **Windows** (PowerShell):
 
@@ -30,7 +30,7 @@ That's it. The installer:
 2. starts Runtrace in the background,
 3. opens the dashboard at **http://127.0.0.1:4310**.
 
-The first start reads your whole T3 history. With a large history this takes a few minutes and keeps the CPU busy; the dashboard fills in project by project while it works. After that, Runtrace picks up new activity every minute.
+The first start reads your whole history. With a large history this takes a few minutes and keeps the CPU busy; the dashboard fills in project by project while it works. After that, Runtrace picks up new activity every minute.
 
 To start Runtrace automatically when you log in, run `runtrace autostart on`.
 
@@ -47,6 +47,18 @@ Download the file for your system from the [latest release](https://github.com/D
 | Linux (x64, glibc 2.35+, e.g. Ubuntu 22.04 or newer) | `runtrace-x86_64-unknown-linux-gnu` |
 
 </details>
+
+## Which agents it reads
+
+| Agent | Turns, prompts and tools | Tokens |
+|---|---|---|
+| Claude Code, Codex, Antigravity, Grok, Muse, Pi, Gemini CLI, Qwen Code, OpenCode | yes | yes, where the CLI recorded them |
+| Cursor | agent runs, not chats typed in the editor | where recorded |
+| GitHub Copilot CLI, Crush | yes | no: their history has no usable token counts |
+| Amp | no: its history is kept on Amp's servers | no |
+| Anything run through T3 Code | yes | yes |
+
+Runtrace only reads these files and never opens the CLIs' credential files. Set `native = false` under `[source]` in the settings to read T3 Code's history only. [What is not captured](docs/known-limitations.md#integration-and-telemetry)
 
 ## What you get
 
@@ -106,8 +118,8 @@ To try new work before it is released, install the [nightly build](https://githu
 
 ## Privacy
 
-- Runtrace opens T3's database **read-only** and never changes it. It never reads T3's credentials. Claude Code's and Codex's session logs are also only read, never changed.
-- The dashboard binds to a loopback address. Peer sharing uses a separate listener.
+- Runtrace opens T3's database **read-only** and never changes it. It never reads T3's credentials. The agent CLIs' own files are also only read, never changed.
+- The dashboard binds to a loopback address. Peer sharing uses a separate listener. Other computers reach it only through an HTTPS proxy you set up, such as Tailscale's.
 - Conversation text is stored **with secrets removed** (`redacted_only`, the default). Set `default_policy = "metadata_only"` to keep no text at all, or `full_encrypted` to keep it encrypted with a key in your system's keychain. You can set a different policy per project with `runtrace project privacy <id> <policy>` while Runtrace is stopped.
 - Runtrace checks GitHub for releases when update checks are enabled. If you configure peers, the hub also connects to those peers to pull the history they share.
 - Pause collection with `runtrace capture pause`. To delete what was stored, stop Runtrace and run `runtrace purge thread <id>`, `runtrace purge project <id>` or `runtrace purge before <date>`.
@@ -120,14 +132,26 @@ Details: [security](docs/security.md), [threat model](docs/threat-model.md).
 |---|---|
 | The dashboard doesn't open | Run `runtrace status`. It says whether Runtrace is running and where its log is. |
 | `status` says the port is in use | Another program is on port 4310. Set `port` under `[server]` in `config.toml`, then `runtrace start`. |
-| The dashboard is empty | T3 Code must have been used on this computer by the same user. Check the log that `runtrace status` names for a source error. |
+| The dashboard is empty | One of the [agents it reads](#which-agents-it-reads) must have been used on this computer by the same user. Check the log that `runtrace status` names for a source error. |
+| A connected computer does not appear | Run `runtrace-agent status` there. It says whether the hub accepts it and why the last sync failed. |
 | The first import is slow | A large source backfill can take several minutes. The first separate scan of local agent logs for per-request pricing can take longer. Cost coverage improves as that scan completes. |
 | The first start after an upgrade takes longer | Existing stores may need a one-time rebuild of the dashboard's derived tables. See [operations](docs/operations.md#startup-and-import). |
 | Something else | Run `runtrace stop`, then `runtrace doctor` for a health report. Open an [issue](https://github.com/Dytschgo/runtrace/issues) with it and the log from `runtrace status`. |
 
-## Several computers
+## Connect your other computers
 
-One Runtrace can show the history of all your computers. On each other computer, run `runtrace sync share`; it prints a `runtrace sync add …` command to run on the computer whose dashboard should show them all. Each computer keeps collecting on its own, and the dashboard's machine filter lists every one. It works best over [Tailscale](https://tailscale.com) or a network you trust. See [several computers](docs/remote-machines.md).
+The other computers run a small background agent instead of the whole of Runtrace. It has no window, database or open port; it sends new history to the hub over HTTPS, and catches up by itself after being offline.
+
+1. **On the hub, once:** give it an HTTPS address that your other computers can reach. With [Tailscale](https://tailscale.com) on each of them:
+
+   ```sh
+   tailscale serve --bg --https=12443 http://127.0.0.1:4310
+   ```
+
+2. **On the hub, for each computer:** `runtrace device add mac-mini --url https://<the address from step 1>`. The address is remembered, so later ones only need a name. It prints one command for macOS and Linux and one for Windows.
+3. **On the other computer:** paste that command. It installs the agent, starts it now and at every login, and says what it found.
+
+`runtrace device list` on the hub shows when each computer last spoke to it. On a connected computer, `runtrace-agent status` shows its side and `runtrace-agent disconnect` removes it. **[Step by step for Windows, macOS and Linux, with Tailscale](docs/install.md)** · [Agent details](docs/agent.md) · [Two full installations instead](docs/remote-machines.md)
 
 ## Ask your agents about it (MCP)
 
@@ -137,7 +161,7 @@ Runtrace includes a stdio MCP server with 23 analytics tools, eight analysis pro
 { "mcpServers": { "runtrace": { "command": "runtrace", "args": ["mcp", "serve"] } } }
 ```
 
-Full conversation content is never available through MCP. See [MCP details](docs/mcp.md).
+Connected computers can ask the hub too: run `runtrace device allow-mcp <name>` on the hub, then register `runtrace-agent mcp` there. Full conversation content is never available through MCP. See [MCP details](docs/mcp.md).
 
 ## Uninstall
 
@@ -146,7 +170,7 @@ runtrace autostart off
 runtrace stop
 ```
 
-Then delete the program and the folder `runtrace status` names. Your T3 history is not affected.
+Then delete the program and the folder `runtrace status` names. Your agents' own history is not affected. On a connected computer, run `runtrace-agent disconnect`.
 
 ## Build from source
 
@@ -154,18 +178,18 @@ You need Rust (stable) and Node.js 24.
 
 ```sh
 cd dashboard && npm ci && npm run build && cd ..   # the program embeds the built dashboard
-cargo build --release                              # target/release/runtrace
+cargo build --release                              # target/release/runtrace and runtrace-agent
 ```
 
 Tests: `cargo test --workspace`, and in `dashboard/`: `npm test` (unit) and `npx playwright test` (browser, against a synthetic database with a pinned clock). See [development](docs/development.md) and [architecture](docs/architecture.md).
 
 ### Publishing a release
 
-Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.3.0 && git push origin v0.3.0`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
+Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.4.0 && git push origin v0.4.0`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
 
 ## More
 
-[Metrics](docs/metrics.md) · [Data model](docs/data-model.md) · [Quota tracking](docs/quota-tracking.md) · [Operations](docs/operations.md) · [Known limitations](docs/known-limitations.md) · [Roadmap](docs/roadmap.md)
+[Documentation index](docs/README.md) · [Metrics](docs/metrics.md) · [Data model](docs/data-model.md) · [Quota tracking](docs/quota-tracking.md) · [Operations](docs/operations.md) · [Known limitations](docs/known-limitations.md) · [Roadmap](docs/roadmap.md)
 
 ## License
 

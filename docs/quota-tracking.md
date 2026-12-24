@@ -92,7 +92,7 @@ The model combines damped growth over the past hour with a weighted median from 
 
 In the scored frozen export, the three-hour forecast had 18.62 percentage points of window-mean absolute error. Native-warning replay warned at least five minutes before the limit in 8 of 12 limit windows, with no false alarms. A separate, slightly newer export measured 19.09 percentage points, 9 of 13 and one false alarm.
 
-Workload bursts are hard to predict from current readings. Some historical readings are too far apart to observe a crossing with enough warning time, and the tuning split contained only two limit windows. The worker can run every minute today, subject to pass duration. These results describe the exports tested. [Round log](hill-climb-delusional-log.md) · [Replay commands](../scripts/hcd/quota/README.md)
+Workload bursts are hard to predict from current readings. Some historical readings are too far apart to observe a crossing with enough warning time, and the tuning split contained only two limit windows. The worker can run every minute today, subject to pass duration. These results describe the exports tested. [Round log](history/hill-climb-delusional-log.md) · [Replay commands](../scripts/hcd/quota/README.md)
 
 Quota sources describe accounts. Machine and run-status filters keep quota visible with the installation-wide label.
 

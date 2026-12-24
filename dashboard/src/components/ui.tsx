@@ -29,7 +29,7 @@ export function Panel({ title, sub, hint, action, children, className = '', flus
       {(title || action) && (
         <header className="panel-head">
           <div className="panel-title">
-            {title && <h2>{title}</h2>}
+            {title && <h2 tabIndex={id ? -1 : undefined}>{title}</h2>}
             {hint && <Hint>{hint}</Hint>}
             {sub && <p>{sub}</p>}
           </div>
@@ -411,10 +411,10 @@ export function ScanNote({ scanned, complete, noun, total, onExpand, reading, pr
 export const plural = (n: number, one: string, many = `${one}s`) => `${fmtInt(n)} ${n === 1 ? one : many}`;
 
 /** A panel that stays closed until asked, so long supporting tables do not push the main content down. */
-export function DisclosurePanel({ title, sub, children }: { title: string; sub?: ReactNode; children: ReactNode }) {
+export function DisclosurePanel({ id, title, sub, children }: { id?: string; title: string; sub?: ReactNode; children: ReactNode }) {
   const [open, setOpen] = useState(false);
   return (
-    <details className="panel disclosure" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+    <details id={id} className="panel disclosure" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
       <summary>
         <span className="panel-title"><h2>{title}</h2>{sub && <p>{sub}</p>}</span>
         <ChevronRight size={15} aria-hidden="true" className="disclosure-caret" />

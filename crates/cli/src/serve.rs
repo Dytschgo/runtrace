@@ -55,11 +55,14 @@ where
             Ok(report)
         });
     // Other computers: pulls from added peers, and the listener a hub reads this computer from.
-    let peer_status = peers::spawn_pulls(&c, memory.clone());
+    let agent_admission = writer_admission.clone();
+    let agents = peers::Agents::new(&c, &config_path);
+    let peer_status = peers::spawn_pulls(&c, memory.clone(), writer_admission.clone());
     let sync_health = {
         let peer_status = peer_status.clone();
         let sharing = c.sync.share.then(|| c.sync.listen.clone());
-        move || json!({"sharing": sharing, "peers": &*peer_status.lock().unwrap()})
+        let agents = agents.clone();
+        move || json!({"sharing": sharing, "peers": &*peer_status.lock().unwrap(), "agents": agents.health()})
     };
     if c.sync.share {
         let share_config = c.clone();
@@ -320,11 +323,14 @@ where
                     collector_poll_seconds
                 };
                 async move {
-                    let body = json!({"ready":true,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":quota_status.lock().unwrap().to_json(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
+                    let body = json!({"ready":report.wake_failed_at.is_none(),"database_wake_failed_at":report.wake_failed_at,"version":update::VERSION,"pid":std::process::id(),"storage_identity":identity,"poll_seconds":poll_seconds,"collector":status.lock().unwrap().to_json(),"quota_sampler":quota_status.lock().unwrap().to_json(),"request_usage":&*request_usage.lock().unwrap(),"sync":sync,"memory_mode":report.memory_mode,"last_use_at":report.last_use_at,"duckdb_memory_limit_mb":report.duckdb_memory_limit_mb,"duckdb_idle_limit_error":report.duckdb_idle_limit_error});
                     #[cfg(feature = "update-test-fixtures")]
                     let (http, body) = update::test_faults::readiness(body).await;
                     #[cfg(not(feature = "update-test-fixtures"))]
                     let http = axum::http::StatusCode::OK;
+                    let http = if report.wake_failed_at.is_some() {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    } else { http };
                     (http, axum::Json(body))
                 }
             }),
@@ -336,6 +342,8 @@ where
         .route("/api/v1/mcp/activity", axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }))
         .route("/api/v1/{*path}", get(api))
         .with_state(queries)
+        .route("/sync/v1/push", peers::push_route(agents.clone(), memory.clone(), agent_admission).merge(peers::hello_route(agents.clone(), memory.clone())))
+        .route("/sync/v1/mcp", peers::mcp_route(&c, agents))
         .merge(budgets)
         .merge(quota_actions)
         ;
@@ -372,7 +380,10 @@ where
                     )
                         .into_response();
                 }
-                if matches!(request.uri().path(), "/health/live" | "/health/ready") {
+                if matches!(
+                    request.uri().path(),
+                    "/health/live" | "/health/ready" | "/sync/v1/push" | "/sync/v1/mcp"
+                ) {
                     return next.run(request).await;
                 }
                 let mut request = request;
@@ -383,6 +394,20 @@ where
                     }
                     Err(error) => {
                         tracing::error!(operation = "memory_wake", %error);
+                        if request.uri().path() == "/"
+                            && request
+                                .headers()
+                                .get("accept")
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(|v| v.contains("text/html"))
+                        {
+                            return (
+                                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                [(axum::http::header::CACHE_CONTROL, "no-store")],
+                                axum::response::Html(include_str!("wake-failed.html")),
+                            )
+                                .into_response();
+                        }
                         (
                             axum::http::StatusCode::SERVICE_UNAVAILABLE,
                             axum::Json(json!({"error":{"code":"database_unavailable"}})),

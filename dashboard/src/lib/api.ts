@@ -79,68 +79,77 @@ const ahead = (pageSize: number) => (pageSize >= 2_000 ? 2 : 4);
  * query memory, and the size recovers afterwards. Once rows are in hand, a page that still fails ends the
  * scan as partial rather than discarding them.
  */
-export async function scanPages<E, R>(
+export async function scanPages<E extends { id: string }, R>(
   route: string, params: URLSearchParams, map: (e: E) => R, max: number, signal?: AbortSignal, pageSize = 500, onProgress?: (rows: number) => void,
 ): Promise<ScanResult<R>> {
   const rows: R[] = [];
   const ids = new Set<string>();
+  const partial = () => ({ rows, scanned: rows.length, complete: false, failed: true });
+  let offset = 0;
   const take = (page: E[]) => {
     for (const e of page) {
-      const id = (e as { id?: unknown }).id;
-      if (typeof id === 'string') { if (ids.has(id)) continue; ids.add(id); }
+      if (ids.has(e.id)) continue;
+      ids.add(e.id);
       rows.push(map(e));
     }
-  };
-  const ask = (offset: number, limit: number) => {
-    const p = new URLSearchParams(params);
-    p.set('limit', String(limit));
-    p.set('offset', String(offset));
-    return getJson<Envelope<E>>(route, p, signal);
-  };
-  let offset = 0;
-  let size = pageSize;
-  let full = 0;
-  for (;;) {
-    // Ahead of time only at the full page size, and only while nothing has failed.
-    if (full > 0 && size === pageSize && max - rows.length > pageSize) {
-      const count = Math.min(ahead(pageSize), Math.ceil((max - rows.length) / pageSize));
-      const batch = await Promise.allSettled(Array.from({ length: count }, (_, i) => ask(offset + i * pageSize, pageSize)));
-      let ended = false;
-      for (const result of batch) {
-        if (result.status === 'rejected') break;
-        const page = result.value.data ?? [];
-        take(page);
-        offset += page.length;
-        if (page.length < pageSize) { ended = true; break; }
-      }
-      onProgress?.(rows.length);
-      if (ended) return { rows, complete: true, scanned: rows.length };
-      if (rows.length >= max) return { rows: rows.slice(0, max), complete: false, scanned: max };
-      if (batch.some((r) => r.status === 'rejected')) full = 0;
-      continue;
-    }
-    const limit = Math.min(size, Math.max(1, max - rows.length));
-    const p = new URLSearchParams(params);
-    p.set('limit', String(limit));
-    p.set('offset', String(offset));
-    let env: Envelope<E>;
-    try {
-      env = await getJson<Envelope<E>>(route, p, signal);
-    } catch (e) {
-      if (!(e instanceof ApiError) || e.kind === 'offline' || e.kind === 'forbidden') throw e;
-      if (limit > SMALLEST_PAGE) { size = Math.max(SMALLEST_PAGE, Math.floor(limit / 4)); continue; }
-      if (rows.length) return { rows, complete: false, scanned: rows.length, failed: true };
-      throw e;
-    }
-    const page = env.data ?? [];
-    take(page);
     offset += page.length;
-    onProgress?.(rows.length);
-    size = Math.min(pageSize, size * 2);
-    if (page.length < limit) return { rows, complete: true, scanned: rows.length };
-    full += 1;
-    if (rows.length >= max) return { rows, complete: false, scanned: rows.length };
+  };
+  let size = pageSize;
+  let width = 1;
+  let stalled = false;
+  while (rows.length < max) {
+    signal?.throwIfAborted();
+    const remaining = max - rows.length;
+    const count = Math.min(width, Math.ceil(remaining / size));
+    const limits = Array.from({ length: count }, (_, i) => Math.min(size, remaining - i * size));
+    const batch = await Promise.allSettled(limits.map((limit, i) => {
+      const p = new URLSearchParams(params);
+      p.set('limit', String(limit));
+      p.set('offset', String(offset + i * size));
+      return getJson<Envelope<E>>(route, p, signal);
+    }));
+    signal?.throwIfAborted();
+
+    // Consume only the contiguous prefix. Retry a failed offset before trusting any later page.
+    for (let i = 0; i < batch.length; i++) {
+      const result = batch[i];
+      const limit = limits[i];
+      if (result.status === 'rejected') {
+        const e = result.reason;
+        if (!(e instanceof ApiError) || e.kind === 'offline' || e.kind === 'forbidden') throw e;
+        // A successful HTTP response with invalid JSON cannot establish the end of a scan.
+        if (limit <= SMALLEST_PAGE || (e.status && e.status < 400)) {
+          if (rows.length) return partial();
+          throw e;
+        }
+        // Older services reject limits above 500. Keep that ceiling local to this scan.
+        if (offset === 0 && e.status === 400 && limit > 500) {
+          pageSize = 500;
+          size = pageSize;
+        } else {
+          size = Math.max(SMALLEST_PAGE, Math.floor(limit / 4));
+        }
+        width = 1;
+        break;
+      }
+      const page = result.value?.data;
+      if (!Array.isArray(page) || page.length > limit || page.some(e => typeof e?.id !== 'string' || !e.id.trim())) {
+        if (rows.length) return partial();
+        throw new ApiError('server', 'The analytics service returned an invalid page.');
+      }
+      const before = rows.length;
+      take(page);
+      onProgress?.(rows.length);
+      if (rows.length >= max) break;
+      if (page.length < limit) return { rows, complete: true, scanned: rows.length };
+      // One full page may overlap during live inserts. Repetition suggests the server ignores offset.
+      if (stalled && rows.length === before) return partial();
+      stalled = rows.length === before;
+      width = size === pageSize ? ahead(size) : 1;
+      size = Math.min(pageSize, size * 2);
+    }
   }
+  return { rows, complete: false, scanned: rows.length };
 }
 
 /** The hourly endpoint caps at 500 ascending rows, which would drop the newest hours, so this walks forward until the end. */

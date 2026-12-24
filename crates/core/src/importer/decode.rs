@@ -267,7 +267,7 @@ pub(super) fn decode_project(
             let mut data = json!({"name":privacy::redact(&title).0,"t3_project_id":id,"repository_path_hash":privacy::hash(&root),"repository_root_alias":std::path::Path::new(&root).file_name().map(|s|s.to_string_lossy().to_string()),"git_remote_hash":null,"git_remote_alias":null,"logical_project_id":null,"current_branch":null});
             if !root.is_empty() && std::path::Path::new(&root).is_dir() {
                 let git = |args: &[&str]| {
-                    std::process::Command::new("git")
+                    crate::background_command("git")
                         .arg("-C")
                         .arg(&root)
                         .args(args)
@@ -278,7 +278,7 @@ pub(super) fn decode_project(
                         .map(|s| s.trim().to_string())
                 };
                 if let Some(remote) = git(&["config", "--get", "remote.origin.url"]) {
-                    let canonical = canonical_remote(&remote);
+                    let canonical = crate::storage::canonical_remote(&remote);
                     data["git_remote_hash"] = json!(privacy::hash(&canonical));
                     data["logical_project_id"] = json!(privacy::hash(&canonical));
                     data["git_remote_alias"] = json!(privacy::redact(&canonical).0);
@@ -1055,23 +1055,6 @@ fn turn_model<'a>(turn: &'a Value, usage: &'a Value) -> (Option<&'a str>, &'stat
     }
     (None, "unavailable")
 }
-fn canonical_remote(remote: &str) -> String {
-    let trimmed = remote.trim().split(['?', '#']).next().unwrap_or("");
-    let without_protocol = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    let without_credentials = without_protocol
-        .rsplit_once('@')
-        .map(|(_, rest)| rest)
-        .unwrap_or(without_protocol);
-    without_credentials
-        .replace(':', "/")
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .to_lowercase()
-}
-
 fn effective_policy(application: &str, project: &str) -> String {
     let rank = |p: &str| match p {
         "disabled" => 3,

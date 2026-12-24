@@ -3,7 +3,7 @@
 Writes only aggregate results (timings, peak working set, the import report's counters). Each run uses a fresh,
 empty store under --out. The frozen source is opened by the importer read-only and never modified.
 
-Score: 1 at >= 900 s, 10 at <= 60 s, linear between (docs/hill-climb-delusional.md).
+Score: 1 at >= 900 s, 10 at <= 60 s, linear between (docs/history/hill-climb-delusional.md).
 """
 import argparse, ctypes, hashlib, json, os, pathlib, statistics, subprocess, tempfile, time
 from collections import Counter

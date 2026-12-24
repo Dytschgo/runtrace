@@ -1,5 +1,5 @@
 use super::*;
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
 fn crash_config(root: &Path) -> Config {
     let mut config: Config = toml::from_str(include_str!("../../../config/default.toml")).unwrap();
@@ -78,7 +78,7 @@ fn crash_worker() {
 }
 
 fn crash(root: &Path, stage: &str) {
-    let result = Command::new(std::env::current_exe().unwrap())
+    let result = crate::background_command(std::env::current_exe().unwrap())
         .args(["--exact", "cold::crash_tests::crash_worker"])
         .env("RUNTRACE_TEST_ARCHIVE_CRASH_ROOT", root)
         .env("RUNTRACE_TEST_ARCHIVE_CRASH_STAGE", stage)
