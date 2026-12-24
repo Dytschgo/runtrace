@@ -42,6 +42,8 @@ for (const width of [1280, 390]) test(`a computer is added, watched until it con
   await p.getByRole('radio', { name: 'Windows' }).check();
   await expect(p.locator('.copy-block')).toContainText('install-agent.ps1');
   await expect(p.getByText('Waiting for mac-mini…')).toBeVisible();
+  // Contrast is judged on the settled colours, not halfway through the switch's fade.
+  await page.waitForFunction(() => !document.querySelector('.devices')!.getAnimations({ subtree: true }).some((x) => x instanceof CSSTransition));
   const axe = await new AxeBuilder({ page }).include('.devices').analyze();
   expect(axe.violations).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
