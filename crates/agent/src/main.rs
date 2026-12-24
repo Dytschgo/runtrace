@@ -397,6 +397,7 @@ fn run() -> Result<()> {
     let mut last = None;
     let mut hub: Option<(std::time::Instant, Hello)> = None;
     loop {
+        let started = std::time::Instant::now();
         let result = pass(&sender, &c, &mut last, &mut hub);
         let (state, detail) = match &result {
             Ok(found) => ("synced", found.clone()),
@@ -421,7 +422,9 @@ fn run() -> Result<()> {
             hub = None;
         } else {
             delay = 5;
-            std::thread::sleep(Duration::from_secs(60));
+            // A long history that changes all the time must not keep the computer busy.
+            let rest = started.elapsed() * 10;
+            std::thread::sleep(rest.clamp(Duration::from_secs(60), Duration::from_secs(300)));
         }
     }
 }

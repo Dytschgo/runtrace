@@ -367,24 +367,46 @@ pub fn start(root: &Path, target: &Path, config: &Path) -> Result<()> {
             .success(),
         "Cannot register login"
     );
-    // Without its own streams the agent would keep an installer's output open for as long as it runs.
-    let launch = |flags: u32| {
-        std::os::windows::process::CommandExt::creation_flags(
-            background_command(target)
-                .arg("--run")
-                .arg(config)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null()),
-            flags,
-        )
-        .spawn()
-    };
-    // A terminal can end everything started in it when it closes. Leave its job where Windows allows that.
-    const NO_WINDOW: u32 = 0x0800_0000;
-    const BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-    launch(NO_WINDOW | BREAKAWAY_FROM_JOB).or_else(|_| launch(NO_WINDOW))?;
+    launch(&command, target, config)?;
     fs::write(root.join("installed.txt"), command)?;
+    Ok(())
+}
+
+/// Windows' own service starts the agent, so it belongs to no terminal. Started from here, it would end together with a
+/// terminal that closes everything it started, and could hold an installer's output open for as long as it runs.
+#[cfg(windows)]
+fn launch(command: &str, target: &Path, config: &Path) -> Result<()> {
+    const CREATE: &str = "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create \
+        -Arguments @{CommandLine=$env:RUNTRACE_AGENT_COMMAND} -ErrorAction Stop; exit [int]$r.ReturnValue";
+    let null = std::process::Stdio::null;
+    let started = background_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", CREATE])
+        .env("RUNTRACE_AGENT_COMMAND", command)
+        .stdin(null())
+        .stdout(null())
+        .stderr(null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if started {
+        return Ok(());
+    }
+    // Without that service, at least pass none of this program's streams on.
+    unsafe {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        for stream in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            SetHandleInformation(GetStdHandle(stream), HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+    background_command(target)
+        .arg("--run")
+        .arg(config)
+        .stdin(null())
+        .stdout(null())
+        .stderr(null())
+        .spawn()?;
     Ok(())
 }
 

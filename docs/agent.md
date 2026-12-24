@@ -52,7 +52,7 @@ After `runtrace device allow-mcp <name>` on the hub, register the agent as a std
 ## How it works
 
 - T3 Code's sessions are read from its database, and the CLIs' own copies of them are skipped, so each session counts once. Usage that the hub already imported from this machine's session logs is not sent again.
-- It looks for changed files every minute. A turn that is still running is sent when it ends, or after 30 minutes without a change.
+- It looks for changed files every minute, or up to every five minutes where a pass over a long history takes longer. A turn that is still running is sent when it ends, or after 30 minutes without a change.
 - At most 1,000 records are queued at a time. The queue and the note of what was sent are saved together, and cleared only when the hub confirms the exact bytes. After a failure it retries after 5 seconds, then up to every 5 minutes.
 - If T3's database disappears after its history was sent, syncing stops with an error instead of counting T3's sessions a second time from the CLIs' files.
 - `runtrace-agent --once <agent.toml>` makes one pass, and `--repair` sends everything again after a hub was restored. Stop the background agent first.
