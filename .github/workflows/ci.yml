@@ -23,6 +23,8 @@ jobs:
               - 'crates/**'
               - 'migrations/**'
               - 'scripts/check_idle_recovery.py'
+              - 'scripts/*agent*.py'
+              - 'scripts/memory_fixture.py'
               - '.github/workflows/release.yml'
               - 'config/**'
               - 'Cargo.toml'
@@ -61,6 +63,16 @@ jobs:
           printf 'TMPDIR=%s\n' "$physical_tmp" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
       - run: cargo test --workspace --locked
+      - run: cargo build --locked -p runtrace -p runtrace-agent
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - shell: bash
+        run: |
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=".exe"; fi
+          python scripts/check_agent.py "target/debug/runtrace$suffix" "target/debug/runtrace-agent$suffix"
+          python scripts/check_agent_install.py
   dependencies:
     runs-on: ubuntu-latest
     steps:

@@ -8,7 +8,6 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 use t3ui_core::config::Config;
 pub use transaction::{installation_report, start};
@@ -276,7 +275,7 @@ pub fn spawn_apply(
     c: &Config,
     config_path: &Path,
 ) -> Result<(std::process::Child, std::path::PathBuf)> {
-    let mut cmd = Command::new(std::env::current_exe()?);
+    let mut cmd = t3ui_core::background_command(std::env::current_exe()?);
     cmd.args(["update", "--yes", "--restart"])
         .env("RUNTRACE_CONFIG", config_path)
         .env_remove("T3UI_CONFIG");
@@ -477,7 +476,7 @@ mod tests {
         }
         let (_temporary, config) = backup_fixture("history.db");
         assert!(
-            Command::new(std::env::current_exe().unwrap())
+            t3ui_core::background_command(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "update::tests::custom_database_filename_recovers_committed_wal_in_backup"
@@ -711,11 +710,13 @@ mod tests {
         assert!(u.may_apply().is_ok());
         // A short-lived process stands in for an updater that gives up before stopping the service.
         let quick = if cfg!(windows) {
-            Command::new("cmd")
+            t3ui_core::background_command("cmd")
                 .args(["/C", "ping -n 2 127.0.0.1 >NUL & exit 3"])
                 .spawn()
         } else {
-            Command::new("sh").args(["-c", "sleep 1; exit 3"]).spawn()
+            t3ui_core::background_command("sh")
+                .args(["-c", "sleep 1; exit 3"])
+                .spawn()
         };
         u.applying(quick.unwrap(), "update.log".into());
         assert!(

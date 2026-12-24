@@ -2105,6 +2105,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "runtrace-agent"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "chacha20poly1305",
+ "chrono",
+ "dirs",
+ "hex",
+ "rand 0.8.8",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "toml",
+ "tracing",
+ "ureq",
+]
+
+[[package]]
 name = "runtrace-soak"
 version = "0.3.0"
 dependencies = [

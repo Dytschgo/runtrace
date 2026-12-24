@@ -29,6 +29,13 @@ pub struct Sync {
     /// The token a hub must send. `runtrace sync share` creates it.
     pub token: String,
     pub peers: Vec<Peer>,
+    pub agents: Vec<Agent>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    pub name: String,
+    pub token: String,
 }
 impl Default for Sync {
     fn default() -> Self {
@@ -37,6 +44,7 @@ impl Default for Sync {
             listen: "0.0.0.0:4311".into(),
             token: String::new(),
             peers: vec![],
+            agents: vec![],
         }
     }
 }
@@ -446,6 +454,23 @@ impl Config {
                 peer.url.starts_with("http://") || peer.url.starts_with("https://"),
                 "Peer {:?} needs a URL starting with http:// or https://",
                 peer.name
+            );
+        }
+        let mut tokens = std::collections::HashSet::new();
+        for agent in &c.sync.agents {
+            ensure!(
+                valid_peer_name(&agent.name)
+                    && agent.name != c.source.instance_id
+                    && names.insert(&agent.name),
+                "Each push agent needs its own machine name, distinct from hub and pull peers"
+            );
+            ensure!(
+                agent.token.len() == 64
+                    && agent.token.bytes().all(|b| b.is_ascii_hexdigit())
+                    && tokens.insert(&agent.token)
+                    && agent.token != c.sync.token
+                    && !c.sync.peers.iter().any(|peer| peer.token == agent.token),
+                "Each push agent needs a unique 32-byte hex token"
             );
         }
         Ok(c)

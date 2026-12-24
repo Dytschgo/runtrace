@@ -386,3 +386,57 @@ fn summary_matches_export_after_cold_replacement_and_purge() {
     s.purge("thread", "one").unwrap();
     check(0);
 }
+
+#[test]
+fn local_agent_continues_a_pull_without_rewriting_history_or_reviving_purges() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (peer, hub) = (store(a.path()), store(b.path()));
+    let at = "2026-11-27T12:00:00Z";
+    let row = || t3ui_core::storage::Incoming {
+        kind: "thread".into(),
+        source: "t".into(),
+        thread: "t".into(),
+        project: "p".into(),
+        date: at.into(),
+        updated: at.into(),
+        run: String::new(),
+        quality: "complete".into(),
+        version: "test".into(),
+        capture_source: "t3_sqlite_v2",
+        data: json!({"title":"Existing"}),
+    };
+    peer.put_many("local", vec![row()]).unwrap();
+    assert_eq!(pull_all(&peer, &hub, "local", 100).1, 1);
+    let cursor = hub.setting(&sync::cursor_key("local")).unwrap();
+    let original = counts(&hub, "local");
+    assert_eq!(sync::import_agent(&hub, "local", vec![row()]).unwrap(), 0);
+    assert_eq!(counts(&hub, "local"), original);
+    assert_eq!(hub.setting(&sync::cursor_key("local")).unwrap(), cursor);
+    hub.purge("thread", "t").unwrap();
+    assert_eq!(sync::import_agent(&hub, "local", vec![row()]).unwrap(), 0);
+    assert!(counts(&hub, "local").get("thread").is_none());
+}
+
+#[test]
+fn pairing_rejects_shared_names_and_credentials() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let candidate = |extra: &str| {
+        let mut file = t3ui_core::config::default_config(root.path());
+        file.push_str(&format!(
+            "\n[[sync.agents]]\nname='laptop'\ntoken='{}'\n{extra}",
+            "a".repeat(64)
+        ));
+        std::fs::write(&path, file).unwrap();
+        Config::load_from(&path).is_ok()
+    };
+    assert!(candidate(""));
+    assert!(!candidate(&format!(
+        "[[sync.peers]]\nname='laptop'\nurl='http://127.0.0.1:9000'\ntoken='{}'",
+        "b".repeat(64)
+    )));
+    assert!(!candidate(&format!(
+        "[[sync.agents]]\nname='other'\ntoken='{}'",
+        "a".repeat(64)
+    )));
+}

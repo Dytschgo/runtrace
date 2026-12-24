@@ -1,5 +1,9 @@
 # Several computers
 
+Use the [outbound agent](agent.md) for a device that only sends T3 history. The hub runs the dashboard and owns the analytics database. The rest of this guide describes the older full installation on both computers. Never configure both transports for one machine ID.
+
+## Full installations
+
 One Runtrace (the **hub**) can show the T3 history of several computers. Each other computer (a **peer**) runs its own Runtrace, which keeps collecting even when the hub is off, and shares its history with the hub over your network. The hub pulls from each peer on the normal collection schedule and stores what it reads under the name you gave that peer, so the dashboard's machine filter shows every computer.
 
 ## Set it up

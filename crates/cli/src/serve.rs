@@ -55,6 +55,7 @@ where
             Ok(report)
         });
     // Other computers: pulls from added peers, and the listener a hub reads this computer from.
+    let agent_admission = writer_admission.clone();
     let peer_status = peers::spawn_pulls(&c, memory.clone(), writer_admission.clone());
     let sync_health = {
         let peer_status = peer_status.clone();
@@ -339,6 +340,7 @@ where
         .route("/api/v1/mcp/activity", axum::routing::post(|| async { axum::http::StatusCode::NO_CONTENT }))
         .route("/api/v1/{*path}", get(api))
         .with_state(queries)
+        .route("/sync/v1/push", peers::push_route(&c, memory.clone(), agent_admission))
         .merge(budgets)
         .merge(quota_actions)
         ;
@@ -375,7 +377,10 @@ where
                     )
                         .into_response();
                 }
-                if matches!(request.uri().path(), "/health/live" | "/health/ready") {
+                if matches!(
+                    request.uri().path(),
+                    "/health/live" | "/health/ready" | "/sync/v1/push"
+                ) {
                     return next.run(request).await;
                 }
                 let mut request = request;

@@ -267,7 +267,7 @@ pub(super) fn decode_project(
             let mut data = json!({"name":privacy::redact(&title).0,"t3_project_id":id,"repository_path_hash":privacy::hash(&root),"repository_root_alias":std::path::Path::new(&root).file_name().map(|s|s.to_string_lossy().to_string()),"git_remote_hash":null,"git_remote_alias":null,"logical_project_id":null,"current_branch":null});
             if !root.is_empty() && std::path::Path::new(&root).is_dir() {
                 let git = |args: &[&str]| {
-                    std::process::Command::new("git")
+                    crate::background_command("git")
                         .arg("-C")
                         .arg(&root)
                         .args(args)

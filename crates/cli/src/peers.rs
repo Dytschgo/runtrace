@@ -414,7 +414,7 @@ fn this_computer() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .or_else(|| {
-            std::process::Command::new("hostname")
+            t3ui_core::background_command("hostname")
                 .output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -606,4 +606,64 @@ pub fn status_command(c: &Config) -> Result<()> {
         println!("{} ({}): {line}", peer.name, peer.url);
     }
     Ok(())
+}
+
+/// Authenticate before reading the body or opening a parked database. The
+/// credential determines the namespace. Clients cannot choose a destination.
+pub(crate) fn push_route(
+    c: &Config,
+    memory: Arc<Memory>,
+    admission: Arc<Mutex<()>>,
+) -> axum::routing::MethodRouter {
+    use axum::{Json, extract::Request, http::StatusCode as Code};
+    let agents = Arc::new(c.sync.agents.clone());
+    axum::routing::post(move |request: Request| {
+        let memory = memory.clone();
+        let admission = admission.clone();
+        let agents = agents.clone();
+        async move {
+            let token = request
+                .headers()
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "))
+                .ok_or(Code::UNAUTHORIZED)?;
+            let name = agents
+                .iter()
+                .find(|a| sync::same_token(token, &a.token))
+                .ok_or(Code::UNAUTHORIZED)?
+                .name
+                .clone();
+            let bytes = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024)
+                .await
+                .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
+            let page: AgentPage = serde_json::from_slice(&bytes).map_err(|_| Code::BAD_REQUEST)?;
+            if page.instance != name
+                || page.protocol != 1
+                || page.rows.is_empty()
+                || page.rows.len() > sync::MAX_PAGE
+            {
+                return Err(Code::BAD_REQUEST);
+            }
+            let receipt = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+            let changed = tokio::task::spawn_blocking(move || {
+                memory.sync_peer(|s| {
+                    let _permit = admission.lock().unwrap_or_else(|e| e.into_inner());
+                    sync::import_agent(s, &name, page.rows)
+                })
+            })
+            .await
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+            .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
+            Ok::<_, Code>(Json(json!({"receipt":receipt,"changed":changed})))
+        }
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentPage {
+    protocol: u8,
+    instance: String,
+    rows: Vec<t3ui_core::storage::Incoming>,
 }

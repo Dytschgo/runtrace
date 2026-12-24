@@ -1,10 +1,12 @@
 pub mod analytics;
 mod analytics_revision;
 pub mod archive;
+mod background;
 pub mod budget;
 pub mod cold;
 pub mod compression;
 pub mod config;
+mod content_key;
 mod cost;
 pub mod fixture;
 pub mod importer;
@@ -23,3 +25,4 @@ pub mod session_logs;
 pub mod storage;
 pub mod sync;
 mod time_sql;
+pub use background::background_command;

@@ -76,15 +76,9 @@ fn muse_bin() -> Option<PathBuf> {
 }
 
 fn command(bin: &Path) -> Command {
-    let mut c = Command::new(bin);
+    let mut c = crate::background_command(bin);
     // Neither program needs a project; the temporary folder keeps them from treating Runtrace's folder as one.
     c.current_dir(std::env::temp_dir());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // No console window flashes up from the background service.
-        c.creation_flags(0x0800_0000);
-    }
     c
 }
 

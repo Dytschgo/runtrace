@@ -382,3 +382,76 @@ pub fn same_token(given: &str, expected: &str) -> bool {
     }
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
+
+/// The sender retries an unacknowledged page. Use the same source keys and
+/// transaction as a pull, without moving a previous installation's pull cursor.
+pub fn import_agent(
+    s: &Store,
+    instance: &str,
+    mut rows: Vec<crate::storage::Incoming>,
+) -> Result<usize> {
+    ensure!(
+        !rows.is_empty() && rows.len() <= MAX_PAGE,
+        "Invalid agent batch size"
+    );
+    for row in &mut rows {
+        ensure!(
+            !row.source.is_empty()
+                && row.data.is_object()
+                && !["content_ciphertext", "repository_path_encrypted"]
+                    .iter()
+                    .any(|key| row.data.get(key).is_some_and(|v| !v.is_null()))
+                && matches!(
+                    row.kind.as_str(),
+                    "instance"
+                        | "project"
+                        | "thread"
+                        | "run"
+                        | "answer"
+                        | "prompt"
+                        | "agent"
+                        | "model_turn"
+                        | "tool"
+                )
+                && (row.kind != "instance" || row.source == instance),
+            "Invalid agent record"
+        );
+        row.capture_source = "t3_sqlite_v2";
+    }
+    s.conn.execute_batch("BEGIN")?;
+    let write = || -> Result<usize> {
+        let mut blocked = std::collections::HashSet::new();
+        let mut before = Vec::new();
+        let mut stmt = s.conn.prepare("SELECT scope,source_id FROM tombstones")?;
+        for entry in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (scope, key) = entry?;
+            if scope == "before" {
+                before.push(key);
+            } else {
+                blocked.insert((scope, key));
+            }
+        }
+        rows.retain(|r| {
+            !blocked.contains(&("thread".into(), r.thread.clone()))
+                && !blocked.contains(&("project".into(), r.project.clone()))
+                && !blocked.contains(&(
+                    "record".into(),
+                    crate::storage::id(instance, &r.kind, &r.source),
+                ))
+                && !before
+                    .iter()
+                    .any(|t| crate::storage::time_before(&r.date, t))
+        });
+        s.put_many(instance, rows)
+    };
+    match write() {
+        Ok(n) => {
+            s.commit_analytics()?;
+            Ok(n)
+        }
+        Err(e) => {
+            let _ = s.conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
