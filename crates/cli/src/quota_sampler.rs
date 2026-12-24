@@ -161,7 +161,7 @@ mod tests {
             "dashboard":{"timezone":"UTC"},
             "storage":{"duckdb_path":temp.path().join("test.duckdb"),"archive_path":temp.path().join("archive"),"purge_ledger_path":temp.path().join("purges.jsonl"),"hot_retention_days":30,"content_retention_days":90,"zstd_level":3},
             "capture":{"default_policy":"redacted_only","store_stream_chunks":false},
-            "source":{"instance_id":"neutral","display_name":"Neutral machine","sqlite_path":temp.path().join("absent.sqlite"),"poll_seconds":1,"collect_on_serve":true},
+            "source":{"instance_id":"neutral","display_name":"Neutral machine","sqlite_path":temp.path().join("absent.sqlite"),"poll_seconds":1,"collect_on_serve":true,"native":false},
             "quota":{"checks":false,"notifications":false},
             "update":{"check":false}
         })).unwrap();

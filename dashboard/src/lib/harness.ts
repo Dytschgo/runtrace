@@ -2,12 +2,12 @@ import type { TurnRow } from './entities';
 import { localParts } from './format';
 import { FAMILIES, type Provider } from './modelColors';
 
-/** The agent program that ran a turn (Codex, Claude Code, Grok…), as T3 names its provider instance. Not the model's company. */
+/** The agent program that ran a turn (Codex, Claude Code, Grok…), under the key T3 Code gives it, also when read from the program's own files. Not the model's company. */
 export type HarnessMeasure = 'turns' | 'tokens';
 
 const NAMES: Record<string, string> = {
   codex: 'Codex', claudeAgent: 'Claude Code', claude: 'Claude Code', grok: 'Grok', muse: 'Muse', antigravity: 'Antigravity',
-  gemini: 'Gemini CLI', cursor: 'Cursor', opencode: 'OpenCode', copilot: 'GitHub Copilot', pi: 'Pi',
+  gemini: 'Gemini CLI', cursor: 'Cursor', opencode: 'OpenCode', copilot: 'GitHub Copilot', pi: 'Pi', qwen: 'Qwen Code', crush: 'Crush',
 };
 
 export const NOT_RECORDED = 'not-recorded';

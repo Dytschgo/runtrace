@@ -489,6 +489,33 @@ pub fn pause_path(c: &Config) -> std::path::PathBuf {
     std::path::Path::new(&c.storage.duckdb_path).with_extension("capture-paused")
 }
 
+/// Whether there is T3 history to read. A computer without T3 Code reads only the CLIs' own files. Once T3 history was
+/// read here, a missing database stays an error: without it, its sessions could be counted a second time.
+fn has_t3(c: &Config, s: &Store) -> Result<bool> {
+    let path = c.source.sqlite_path.as_str();
+    if !c.source.native || (path != "none" && std::path::Path::new(path).exists()) {
+        return Ok(true);
+    }
+    Ok(path != "none"
+        && s.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE instance_id=? AND source_updated_at<>'')",
+            [&c.source.instance_id],
+            |r| r.get(0),
+        )?)
+}
+
+fn without_t3(c: &Config, s: &Store) -> Result<Value> {
+    let at = now();
+    s.conn.execute("INSERT INTO checkpoints VALUES (?,'',?) ON CONFLICT(instance_id) DO UPDATE SET last_successful_sync_at=excluded.last_successful_sync_at",duckdb::params![c.source.instance_id,at])?;
+    let report = json!({"t3":"absent","changed":0,"threads_discovered":0,"projects_synced":0,"projects_discovered":0,
+        "partial_sync":false,"project_errors":[],"checkpoint":"","duration_ms":0,"capture_quality":"partial"});
+    s.set(
+        &format!("import_report:{}", c.source.instance_id),
+        &report.to_string(),
+    )?;
+    Ok(report)
+}
+
 /// Commit independently per authoritative project so initial imports are resumable
 /// and readers can see completed projects before a machine-wide catch-up ends.
 enum ProjectMessage {
@@ -981,6 +1008,10 @@ impl CollectorSnapshot {
         if !ready() {
             return Ok(json!({"deferred":true}));
         }
+        if !has_t3(c, s)? {
+            self.caught_up = true;
+            return without_t3(c, s);
+        }
         let started = Instant::now();
         let signature = source_snapshot_signature(c, s, false).ok().flatten();
         if let (Some(signature), Some((previous, report))) = (&signature, &self.previous)
@@ -1053,6 +1084,9 @@ fn import_with_admission(
     }
     if !ready() {
         return Ok(json!({"deferred":true}));
+    }
+    if collector && !has_t3(c, s)? {
+        return without_t3(c, s);
     }
     if o.project.is_some() || o.thread_limit.is_some() {
         let mut initial = InitialImport::open(c, s, o, collector)?;

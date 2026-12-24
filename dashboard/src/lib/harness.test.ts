@@ -11,6 +11,7 @@ const turn = (provider: string | null, occurred_at: string, extra: Partial<TurnR
 describe('harnesses', () => {
   it('names known harnesses and their variants', () => {
     expect(harnessName('claudeAgent')).toBe('Claude Code');
+    expect(harnessName('qwen')).toBe('Qwen Code');
     expect(harnessName('codex-meta')).toBe('Codex (meta)');
     expect(harnessName('somethingNew')).toBe('SomethingNew');
     expect(harnessName('not-recorded')).toBe('Not recorded');

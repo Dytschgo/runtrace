@@ -36,6 +36,9 @@ pub struct Sync {
 pub struct Agent {
     pub name: String,
     pub token: String,
+    /// Lets this computer's own agents query the hub over MCP, not only send to it.
+    #[serde(default)]
+    pub mcp: bool,
 }
 impl Default for Sync {
     fn default() -> Self {
@@ -192,6 +195,9 @@ pub struct Source {
     pub background: BackgroundSync,
     #[serde(default)]
     pub justrunit_sqlite_path: Option<String>,
+    /// Also read the history each coding CLI keeps itself, for sessions T3 Code did not start.
+    #[serde(default = "default_true")]
+    pub native: bool,
 }
 
 fn default_idle_poll_seconds() -> u32 {
@@ -300,8 +306,10 @@ store_stream_chunks = false
 
 [source]
 instance_id = "local"
-display_name = "Local T3"
-# Empty finds T3 Code's history in your home folder (.t3/userdata/statev2.sqlite).
+display_name = "This computer"
+# Read the history that Claude Code, Codex and other coding CLIs keep in your home folder.
+native = true
+# T3 Code's history. Empty finds it in your home folder if you use T3 Code; "none" never looks for it.
 sqlite_path = ""
 poll_seconds = 60
 idle_poll_seconds = 900

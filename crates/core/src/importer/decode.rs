@@ -278,7 +278,7 @@ pub(super) fn decode_project(
                         .map(|s| s.trim().to_string())
                 };
                 if let Some(remote) = git(&["config", "--get", "remote.origin.url"]) {
-                    let canonical = canonical_remote(&remote);
+                    let canonical = crate::storage::canonical_remote(&remote);
                     data["git_remote_hash"] = json!(privacy::hash(&canonical));
                     data["logical_project_id"] = json!(privacy::hash(&canonical));
                     data["git_remote_alias"] = json!(privacy::redact(&canonical).0);
@@ -1055,23 +1055,6 @@ fn turn_model<'a>(turn: &'a Value, usage: &'a Value) -> (Option<&'a str>, &'stat
     }
     (None, "unavailable")
 }
-fn canonical_remote(remote: &str) -> String {
-    let trimmed = remote.trim().split(['?', '#']).next().unwrap_or("");
-    let without_protocol = trimmed
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(trimmed);
-    let without_credentials = without_protocol
-        .rsplit_once('@')
-        .map(|(_, rest)| rest)
-        .unwrap_or(without_protocol);
-    without_credentials
-        .replace(':', "/")
-        .trim_end_matches('/')
-        .trim_end_matches(".git")
-        .to_lowercase()
-}
-
 fn effective_policy(application: &str, project: &str) -> String {
     let rank = |p: &str| match p {
         "disabled" => 3,

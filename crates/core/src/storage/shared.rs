@@ -54,3 +54,20 @@ pub struct Incoming {
     pub capture_source: &'static str,
     pub data: Value,
 }
+
+pub(crate) fn canonical_remote(remote: &str) -> String {
+    let trimmed = remote.trim().split(['?', '#']).next().unwrap_or("");
+    let without_protocol = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let without_credentials = without_protocol
+        .rsplit_once('@')
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_protocol);
+    without_credentials
+        .replace(':', "/")
+        .trim_end_matches('/')
+        .trim_end_matches(".git")
+        .to_lowercase()
+}

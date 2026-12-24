@@ -189,6 +189,7 @@ fn known_source(source: &str) -> &'static str {
         "t3_sqlite_v2" => "t3_sqlite_v2",
         crate::session_logs::SOURCE => crate::session_logs::SOURCE,
         crate::legacy::SOURCE => crate::legacy::SOURCE,
+        crate::native::SOURCE => crate::native::SOURCE,
         _ => "peer",
     }
 }
@@ -383,6 +384,40 @@ pub fn same_token(given: &str, expected: &str) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// What a person deleted here, which no later import may bring back.
+pub(crate) struct Purged {
+    keys: std::collections::HashSet<(String, String)>,
+    before: Vec<String>,
+}
+impl Purged {
+    pub fn load(s: &Store) -> Result<Self> {
+        let mut purged = Self {
+            keys: Default::default(),
+            before: vec![],
+        };
+        let mut stmt = s.conn.prepare("SELECT scope,source_id FROM tombstones")?;
+        for entry in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (scope, key) = entry?;
+            if scope == "before" {
+                purged.before.push(key);
+            } else {
+                purged.keys.insert((scope, key));
+            }
+        }
+        Ok(purged)
+    }
+    pub fn covers(&self, instance: &str, r: &crate::storage::Incoming) -> bool {
+        let named = |scope: &str, key: String| self.keys.contains(&(scope.into(), key));
+        named("thread", r.thread.clone())
+            || named("project", r.project.clone())
+            || named("record", crate::storage::id(instance, &r.kind, &r.source))
+            || self
+                .before
+                .iter()
+                .any(|t| crate::storage::time_before(&r.date, t))
+    }
+}
+
 /// The sender retries an unacknowledged page. Use the same source keys and
 /// transaction as a pull, without moving a previous installation's pull cursor.
 pub fn import_agent(
@@ -416,32 +451,16 @@ pub fn import_agent(
                 && (row.kind != "instance" || row.source == instance),
             "Invalid agent record"
         );
-        row.capture_source = "t3_sqlite_v2";
+        row.capture_source = if row.version.starts_with(crate::native::VERSION_PREFIX) {
+            crate::native::SOURCE
+        } else {
+            "t3_sqlite_v2"
+        };
     }
     s.conn.execute_batch("BEGIN")?;
     let write = || -> Result<usize> {
-        let mut blocked = std::collections::HashSet::new();
-        let mut before = Vec::new();
-        let mut stmt = s.conn.prepare("SELECT scope,source_id FROM tombstones")?;
-        for entry in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
-            let (scope, key) = entry?;
-            if scope == "before" {
-                before.push(key);
-            } else {
-                blocked.insert((scope, key));
-            }
-        }
-        rows.retain(|r| {
-            !blocked.contains(&("thread".into(), r.thread.clone()))
-                && !blocked.contains(&("project".into(), r.project.clone()))
-                && !blocked.contains(&(
-                    "record".into(),
-                    crate::storage::id(instance, &r.kind, &r.source),
-                ))
-                && !before
-                    .iter()
-                    .any(|t| crate::storage::time_before(&r.date, t))
-        });
+        let purged = Purged::load(s)?;
+        rows.retain(|r| !purged.covers(instance, r));
         s.put_many(instance, rows)
     };
     match write() {
