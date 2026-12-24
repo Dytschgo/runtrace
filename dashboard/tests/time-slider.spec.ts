@@ -23,7 +23,11 @@ const dragTo = async (page: Page, handle: string, ratio: number) => {
 
 test('dragging follows the data without a range request, and agrees with the service on release', async ({ page, request }) => {
   test.slow();
+  // The per-thread turns are asked for last, once the thread list has arrived. A slow list leaves a gap long enough
+  // to pass for an idle network, and the page's own loading would then be counted against the drag.
+  const lastStage = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/v1/model-turns');
   await page.goto('/?range=all');
+  await lastStage;
   await page.waitForLoadState('networkidle');
   const hero = page.locator('.tokens-hero strong');
   const all = await modelTotal(request, '');
