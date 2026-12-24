@@ -370,7 +370,7 @@ pub fn start(root: &Path, target: &Path, config: &Path) -> Result<()> {
     // Without its own streams the agent would keep an installer's output open for as long as it runs.
     let launch = |flags: u32| {
         std::os::windows::process::CommandExt::creation_flags(
-            std::process::Command::new(target)
+            background_command(target)
                 .arg("--run")
                 .arg(config)
                 .stdin(std::process::Stdio::null())
