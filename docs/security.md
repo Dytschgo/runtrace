@@ -6,7 +6,7 @@ Default policy is redacted_only, intentionally safer than retaining full source 
 
 Policies: full_encrypted < redacted_only < metadata_only < disabled. Application and project policies combine by most restrictive. Per-instance policy uses separate configuration. No browser local storage, external fonts, remote analytics or source credentials are used. Logs omit captured text. Imported source database is opened read-only and never migrated.
 
-Connected computers authenticate with one 32-byte token each, compared in constant time. The token decides the machine name records are stored under and cannot read anything unless `runtrace device allow-mcp` allowed it to query over MCP. Tokens are kept in the hub's `config.toml` and the computer's `agent.toml`, both readable only by their owner on macOS and Linux.
+Connected computers authenticate with one 32-byte token each, compared in constant time. The token decides the machine name records are stored under and cannot read anything unless `runtrace device allow-mcp` allowed it to query over MCP. Computers are added, renewed and removed only from a terminal or the dashboard on the hub itself: requests that came through a proxy are refused. Tokens are kept in the hub's `config.toml` and the computer's `agent.toml`, both readable only by their owner on macOS and Linux.
 
 HTTP binds loopback only, validates Host and rejects foreign Origin. Non-loopback binding fails startup. This does not defend against malicious processes under the same OS user; stdio MCP clients share that trust boundary. No SQL execution interface exists. Queries are parameterized and bounded. Query timeouts and formal scope negotiation remain limitations.
 

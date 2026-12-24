@@ -5,7 +5,7 @@ The hub runs the whole of Runtrace. Every other computer runs `runtrace-agent`, 
 ## Connect a computer
 
 1. Give the hub an HTTPS address, for example `tailscale serve --bg --https=12443 http://127.0.0.1:4310`. Everyone who can reach that address can open the dashboard, so keep it on a private network. A different proxy must forward `/sync/v1/` with the original Host header.
-2. On the hub, run `runtrace device add <name> --url https://<address>`. The name becomes the machine in the dashboard: 1 to 32 lowercase letters, digits or dashes. The address is needed once. A new address restarts Runtrace; adding, renewing or removing a computer does not.
+2. On the hub, run `runtrace device add <name> --url https://<address>`. The name becomes the machine in the dashboard: 1 to 32 lowercase letters, digits or dashes. With Tailscale the address is found by itself, and it is remembered. Nothing here restarts Runtrace. The dashboard does the same under **Settings › Connected computers**, but only when it is opened on the hub itself: it has no login, so other computers can look and not change.
 3. Run the printed command on the other computer. It downloads the agent, checks its published checksum, asks the hub whether the code is accepted, installs, starts and reports what it found.
 
 The code contains the credential for that one machine name, and lets its holder send history under it. It ends up in the shell's history; to replace it, run `runtrace device add <name> --renew` and connect again with the new code.

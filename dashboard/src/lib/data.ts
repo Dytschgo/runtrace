@@ -386,7 +386,7 @@ export function useCollectorReadiness() {
         if (failure?.database_wake_failed_at) throw new Error('database_unavailable');
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      return await response.json() as { ready?: boolean; poll_seconds?: number; collector?: CollectorHealth; sync?: { peers?: unknown; agents?: unknown } };
+      return await response.json() as { ready?: boolean; poll_seconds?: number; collector?: CollectorHealth; sync?: { peers?: unknown } };
     },
   });
 }

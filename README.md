@@ -148,7 +148,7 @@ The other computers run a small background agent instead of the whole of Runtrac
    tailscale serve --bg --https=12443 http://127.0.0.1:4310
    ```
 
-2. **On the hub, for each computer:** `runtrace device add mac-mini --url https://<the address from step 1>`. The address is remembered, so later ones only need a name. It prints one command for macOS and Linux and one for Windows.
+2. **On the hub, for each computer:** open **Settings › Connected computers** in the dashboard and choose **Add a computer**, or run `runtrace device add mac-mini`. It gives you one command for macOS and Linux and one for Windows.
 3. **On the other computer:** paste that command. It installs the agent, starts it now and at every login, and says what it found.
 
 `runtrace device list` on the hub shows when each computer last spoke to it. On a connected computer, `runtrace-agent status` shows its side and `runtrace-agent disconnect` removes it. **[Step by step for Windows, macOS and Linux, with Tailscale](docs/install.md)** · [Agent details](docs/agent.md) · [Two full installations instead](docs/remote-machines.md)

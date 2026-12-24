@@ -1,6 +1,6 @@
 //! HTTP service, background jobs and readiness.
 use crate::{
-    assets, budget_api, collector, host_load, hosts,
+    assets, budget_api, collector, devices, host_load, hosts,
     memory::{Memory, RequestUse},
     peers, power_history, queries, quota_notify, quota_sampler, request_usage, update,
 };
@@ -56,7 +56,7 @@ where
         });
     // Other computers: pulls from added peers, and the listener a hub reads this computer from.
     let agent_admission = writer_admission.clone();
-    let agents = peers::Agents::new(&c, &config_path);
+    let agents = peers::Agents::new(&c, &config_path)?;
     let peer_status = peers::spawn_pulls(&c, memory.clone(), writer_admission.clone());
     let sync_health = {
         let peer_status = peer_status.clone();
@@ -279,12 +279,7 @@ where
                 let status = update_status.clone();
                 async move {
                     use axum::http::StatusCode;
-                    // Only this computer's own dashboard may ask. A web page elsewhere cannot set this header without the
-                    // service agreeing to it first, and it never does, so a click on another site cannot start an update.
-                    let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
-                    let local = |h: &str| [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")].iter().any(|x| h == x);
-                    let origin_ok = header("origin").is_empty() || header("origin").strip_prefix("http://").is_some_and(local);
-                    if header("x-runtrace-action") != "update" || !local(header("host")) || !origin_ok {
+                    if !hosts::from_this_computer(&headers, port, "update") {
                         return (StatusCode::FORBIDDEN, axum::Json(json!({"error":{"code":"forbidden","message":"Updates can only be started from this computer's dashboard"}})));
                     }
                     // Held across the check and the start, so two requests cannot both start an updater.
@@ -343,7 +338,8 @@ where
         .route("/api/v1/{*path}", get(api))
         .with_state(queries)
         .route("/sync/v1/push", peers::push_route(agents.clone(), memory.clone(), agent_admission).merge(peers::hello_route(agents.clone(), memory.clone())))
-        .route("/sync/v1/mcp", peers::mcp_route(&c, agents))
+        .route("/sync/v1/mcp", peers::mcp_route(&c, agents.clone()))
+        .merge(devices::routes(c.server.port, config_path.clone(), agents.clone()))
         .merge(budgets)
         .merge(quota_actions)
         ;
@@ -366,10 +362,11 @@ where
         tower_http::compression::CompressionLayer::new()
             .quality(tower_http::CompressionLevel::Precise(4)),
     );
-    let host_policy = Arc::new(hosts::HostPolicy::new(&c.server)?);
+    // Checked once here, so a wrong setting stops the start.
+    hosts::HostPolicy::new(&c.server)?;
     let app = app.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
-            let policy = host_policy.clone();
+            let policy = agents.hosts();
             let memory = memory.clone();
             async move {
                 use axum::response::IntoResponse;
@@ -382,7 +379,11 @@ where
                 }
                 if matches!(
                     request.uri().path(),
-                    "/health/live" | "/health/ready" | "/sync/v1/push" | "/sync/v1/mcp"
+                    "/health/live"
+                        | "/health/ready"
+                        | "/sync/v1/push"
+                        | "/sync/v1/mcp"
+                        | "/api/v1/devices"
                 ) {
                     return next.run(request).await;
                 }

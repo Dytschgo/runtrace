@@ -55,13 +55,15 @@ It prints the hub's address, such as `https://my-hub.example.ts.net:12443`. `tai
 
 ## 4. Connect each computer
 
-On the **hub**, once per computer, with a name you choose:
+On the **hub**, open the dashboard at <http://127.0.0.1:4310>, go to **Settings › Connected computers** and choose **Add a computer**. Type a name, copy the command and paste it into a terminal on the other computer. The page says when it has connected. If Tailscale is not ready, the page says what is missing.
+
+This works only in a browser on the hub itself. Or do the same in a terminal there, once per computer:
 
 ```sh
-runtrace device add mac-mini --url https://my-hub.example.ts.net:12443
+runtrace device add mac-mini
 ```
 
-`--url` is needed only the first time. Add `--allow-mcp` if agents on that computer may query the hub.
+It finds the address from step 3 by itself; pass `--url https://…` for another one. Add `--allow-mcp` if agents on that computer may query the hub.
 
 It prints one command for macOS and Linux and one for Windows, with a code inside. Paste the right one into a terminal on the **other computer**. For example:
 
@@ -108,7 +110,7 @@ Work from the network up, on that computer:
 2. `tailscale ping <hub name>` — no `pong` means Tailscale itself has no connection.
 3. `curl https://my-hub.example.ts.net:12443/health/live` (`curl.exe` on Windows) — it should print `{"status":"live"}`.
    - Could not connect: run `tailscale serve status` and `runtrace status` on the hub.
-   - `invalid_host`: the hub does not know this address. Run `runtrace device add` with exactly this `--url`.
+   - `invalid_host`: the hub does not know this address. Run `runtrace device add <name> --url` with exactly this address.
 4. `runtrace-agent status` — it names the reason. If the code is not accepted, run `runtrace device add <name> --renew` on the hub and paste the new command.
 
 ## 6. Let your agents ask Runtrace (optional)

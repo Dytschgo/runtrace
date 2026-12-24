@@ -182,7 +182,7 @@ checks = false
         server.terminate()
         server.wait(timeout=15)
         send()  # Warm scan makes no network requests.
-        print("PASS exclusions, metadata only, offline, wrong receipt, automatic reconnect, process lock, redaction, credential isolation, replay, catch-up, repair, two machines, warm scan, connect, native history, MCP, new code, removal")
+        print("PASS exclusions, metadata only, offline, wrong receipt, automatic reconnect, process lock, redaction, credential isolation, replay, catch-up, repair, two machines, warm scan, connect, native history, MCP, new code, dashboard changes, removal")
     finally:
         if daemon is not None and daemon.poll() is None:
             daemon.kill()
@@ -263,6 +263,20 @@ def check_device(root, hub, agent, env, port, request):
     run(agent, "connect", connection, env=device)
     if os.name != "nt":
         assert "Up to date" in run(installed, "status", env=device)
+    # The dashboard does the same, but only when it is open on the hub itself.
+    def ask(**extra):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            conn.request("POST", "/api/v1/devices", json.dumps(dict(action="renew", name="mac")), extra)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+    assert ask()[0] == 403
+    assert ask(**{"x-runtrace-action": "device", "x-forwarded-for": "100.64.0.9"})[0] == 403
+    status, made = ask(**{"x-runtrace-action": "device"})
+    assert status == 200 and made["code"] in made["unix"] and made["code"] in made["windows"]
+    assert request(push, None, renewed)[0] == 401 and request(push, None, made["code"].split("-")[1])[0] == 200
     run(hub, "device", "remove", "mac", env=env)
     assert "does not accept" in run(installed, "status", env=device)
     run(agent, "disconnect", env=device)

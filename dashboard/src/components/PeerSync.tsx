@@ -1,7 +1,7 @@
 import { useId } from 'react';
 import { CheckCircle2, Loader, TriangleAlert, XCircle } from 'lucide-react';
 import { fmtDateTime, fmtInt } from '../lib/format';
-import type { ConnectedDevice, PeerSyncStatus } from '../lib/peerSync';
+import type { PeerSyncStatus } from '../lib/peerSync';
 import { useUrl } from '../lib/url';
 import { AppLink, Panel, Unknown } from './ui';
 
@@ -50,23 +50,6 @@ export function PeerSyncPanel({ peers, timezone, stale = false }: { peers: PeerS
           })}
         </div>
       </section>
-    </Panel>
-  );
-}
-
-/** Computers that push to this hub. A quiet one may only be asleep, so its age is shown and not judged. */
-export function DevicesPanel({ devices, timezone }: { devices: ConnectedDevice[]; timezone: string }) {
-  if (!devices.length) return null;
-  return (
-    <Panel title="Connected computers" sub="Their background agent sends history here">
-      <dl className="facts">
-        {devices.map((d) => (
-          <div key={d.name}>
-            <dt>{d.name}</dt>
-            <dd>{d.lastContactAt ? <>Last contact <PeerTime value={d.lastContactAt} timezone={timezone} /></> : 'No contact since Runtrace started'}{d.mcp && ' · may query over MCP'}</dd>
-          </div>
-        ))}
-      </dl>
     </Panel>
   );
 }
