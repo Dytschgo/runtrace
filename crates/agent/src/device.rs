@@ -435,6 +435,7 @@ pub fn start(_: &Path, target: &Path, config: &Path) -> Result<()> {
 <key>KeepAlive</key><true/>
 <key>ThrottleInterval</key><integer>30</integer>
 <key>ProcessType</key><string>Background</string>
+<key>Umask</key><integer>63</integer>
 </dict></plist>
 "#,
             text(target),
