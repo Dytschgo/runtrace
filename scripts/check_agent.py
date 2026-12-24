@@ -63,6 +63,7 @@ checks = false
                       encoding="utf-8")
     date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     source = Path(subprocess.check_output([sys.executable, Path(__file__).resolve().with_name("memory_fixture.py"),
+                                           "--output-dir", root / "synthetic",
                                            "--rows", "1100", "--bytes-per-row", "16",
                                            "--occurred-at", date], env=env, text=True).strip())
     assert root in source.parents
@@ -147,7 +148,7 @@ checks = false
             except OSError:
                 time.sleep(.1)
         push = "/sync/v1/push"
-        assert request(push, page, "bad")[0] == 401
+        assert request(push, b"{}", "bad")[0] == 401
         assert request(push, page, tokens["laptop"])[0] == 400
         assert request(push, b"{}", tokens["local"])[0] == 400
         status, ack = request(push, page, tokens["local"])

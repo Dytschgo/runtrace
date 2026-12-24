@@ -37,7 +37,8 @@ p.add_argument('--frozen-source', action='store_true', help='Input is an immutab
 p.add_argument('--use-import-defaults', action='store_true', help='Qualify the CLI defaults instead of overriding its import budget/workers')
 a = p.parse_args()
 assert os.name == 'nt', 'This measurement uses the Windows peak working-set counter'
-root = Path(tempfile.mkdtemp(prefix='runtrace-storage-'))
+scratch = tempfile.TemporaryDirectory(prefix='runtrace-storage-')
+root = Path(scratch.name)
 original_exe = Path(a.exe).resolve()
 exe_sha256 = hashlib.sha256(original_exe.read_bytes()).hexdigest()
 assert a.abort_over_mb is None or a.abort_over_mb > 0
@@ -145,7 +146,7 @@ try:
                       'counter_after_exit_available': final_counter_available, 'exe_sha256': exe_sha256}
             (root/'result.json').write_text(json.dumps(failed, indent=2))
             print(json.dumps(failed), flush=True)
-            raise AssertionError(f'Import failed; inspect {root}/import.log')
+            raise AssertionError('Import failed. See the exit code and counters above.')
     report = json.loads((root/'import.json').read_text())
     if a.use_import_defaults:
         assert 'import_memory_limit_mb' in report, 'This binary does not report its effective import defaults'
@@ -258,3 +259,5 @@ finally:
     # SQLite WAL sidecars are raw source data too.
     for suffix in ('', '-wal', '-shm', '-journal'):
         Path(str(source)+suffix).unlink(missing_ok=True)
+
+scratch.cleanup()

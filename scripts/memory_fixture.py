@@ -4,15 +4,16 @@ import json
 import hashlib
 from pathlib import Path
 import sqlite3
-import tempfile
 
 p = argparse.ArgumentParser()
+p.add_argument('--output-dir', type=Path, required=True, help='New directory owned and cleaned by the caller')
 p.add_argument('--rows', type=int, default=256)
 p.add_argument('--bytes-per-row', type=int, default=1024*1024)
 p.add_argument('--occurred-at', default='2026-11-01T00:00:00Z')
 p.add_argument('--source-id-bytes', type=int, default=0, help='Pad neutral source identities to model upstream key length')
 a = p.parse_args()
-root = Path(tempfile.mkdtemp(prefix='runtrace-memory-source-'))
+root = a.output_dir
+root.mkdir(mode=0o700, exist_ok=False)
 source = root/'source.sqlite'
 date = a.occurred_at
 with sqlite3.connect(source) as c:

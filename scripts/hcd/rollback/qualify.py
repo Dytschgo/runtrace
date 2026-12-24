@@ -256,7 +256,11 @@ def main():
     assert os.name == "nt" and Path(os.environ["TMP"]).resolve() == scratch / "tmp"
     assert Path(os.environ["CARGO_TARGET_DIR"]).resolve().parent == scratch
     assert Path(os.environ["CARGO_HOME"]).resolve() == scratch / "cargo-home"
-    root = Path(tempfile.mkdtemp(prefix="qualification-", dir=scratch))
+    with tempfile.TemporaryDirectory(prefix="qualification-", dir=scratch) as run:
+        return run_cases(Path(run))
+
+
+def run_cases(root):
     print(json.dumps({"raw_output": str(root)}), flush=True)
     old = build(root)
     old_version = subprocess.check_output([old, "--version"], env=ENV, text=True).split()[-1]
@@ -282,6 +286,7 @@ def main():
         passed = sum(case["passed"] for case in attempts)
         totals = {"passed": passed, "attempted": len(attempts), "score": f"{passed}/10", "attempts": attempts}
         (root / "results.json").write_text(json.dumps(totals, indent=2) + "\n")
+    print(json.dumps(totals), flush=True)
     return 0 if totals["passed"] == len(FAULTS) else 1
 
 
