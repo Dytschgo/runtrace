@@ -98,7 +98,7 @@ The agent is not on your `PATH`. The installer prints its full path:
 
 | | Program |
 |---|---|
-| Windows | `%LOCALAPPDATA%\RuntraceAgent\agent-<version>.exe` |
+| Windows | `%LOCALAPPDATA%\RuntraceAgent\runtrace-agent.exe` |
 | macOS | `~/Library/Application Support/RuntraceAgent/runtrace-agent` |
 | Linux | `~/.local/share/runtrace-agent/runtrace-agent` |
 

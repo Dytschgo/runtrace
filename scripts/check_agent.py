@@ -239,7 +239,7 @@ def check_device(root, hub, agent, env, port, request):
     assert not app.exists(), "a refused code must install nothing"
     text = run(agent, "connect", connection, env=device)
     assert "Connected to" in text and token not in text
-    installed = next(app.glob("agent-*.exe" if os.name == "nt" else "runtrace-agent"))
+    installed = app / ("runtrace-agent.exe" if os.name == "nt" else "runtrace-agent")
     settings = app / "agent.toml"
     if os.name == "nt":
         settings.write_text(settings.read_text() + f"history_home = '{home}'\n")
@@ -261,6 +261,18 @@ def check_device(root, hub, agent, env, port, request):
     renewed, connection = code("--renew")
     assert request(push, None, token)[0] == 401 and request(push, None, renewed)[0] == 200
     run(agent, "connect", connection, env=device)
+    # An update keeps the path that MCP registrations hold, also while such a session has the program open.
+    session_open = subprocess.Popen([installed, "mcp"], env=device, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        run(agent, "connect", env=device)
+        assert installed.read_bytes() == Path(agent).read_bytes() and session_open.poll() is None
+        assert "mac" in run(installed, "mcp", env=device, input=call)
+        assert "result" in json.loads(session_open.communicate(call, timeout=60)[0])
+    finally:
+        session_open.kill()
+        session_open.wait()
+    run(agent, "connect", env=device)
+    assert not list(app.glob("agent-*.exe")), "replaced copies are removed once nothing uses them"
     if os.name != "nt":
         assert "Up to date" in run(installed, "status", env=device)
     # The dashboard does the same, but only when it is open on the hub itself.

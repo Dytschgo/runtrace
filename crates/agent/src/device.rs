@@ -278,21 +278,24 @@ fn live() -> bool {
     std::env::var_os("RUNTRACE_AGENT_NO_START").is_none()
 }
 
+/// The installed program. The name is the same in every version, because MCP registrations hold this path.
+const PROGRAM: &str = if cfg!(windows) {
+    "runtrace-agent.exe"
+} else {
+    "runtrace-agent"
+};
+
+/// A replaced copy on Windows, and the installed program itself up to 0.4.0.
+#[cfg(windows)]
+fn retired(name: &str) -> bool {
+    name.starts_with("agent-") && name.ends_with(".exe")
+}
+
 /// Copies the running program into the agent folder.
 fn install(root: &Path) -> Result<PathBuf> {
     let program = std::env::current_exe()?;
     let bytes = fs::read(&program)?;
-    #[cfg(windows)]
-    let target = {
-        use sha2::{Digest, Sha256};
-        // Windows cannot replace a program that is running, so each version has its own name.
-        root.join(format!(
-            "agent-{}.exe",
-            &hex::encode(Sha256::digest(&bytes))[..16]
-        ))
-    };
-    #[cfg(not(windows))]
-    let target = root.join("runtrace-agent");
+    let target = root.join(PROGRAM);
     let same = |a: &Path, b: &Path| {
         a.canonicalize()
             .ok()
@@ -303,12 +306,26 @@ fn install(root: &Path) -> Result<PathBuf> {
         fs::write(&staged, &bytes)?;
         #[cfg(unix)]
         fs::set_permissions(&staged, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
-        fs::rename(&staged, &target)?;
+        // Windows cannot replace a program that is running, such as an open MCP session, but it can rename it.
+        #[cfg(windows)]
+        let old = root.join(format!(
+            "agent-{}.exe",
+            chrono::Utc::now().timestamp_micros()
+        ));
+        #[cfg(windows)]
+        if target.exists() {
+            fs::rename(&target, &old)?;
+        }
+        if let Err(error) = fs::rename(&staged, &target) {
+            #[cfg(windows)]
+            let _ = fs::rename(&old, &target);
+            return Err(error.into());
+        }
     }
     #[cfg(windows)]
     for entry in fs::read_dir(root)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("agent-") && name.ends_with(".exe") && entry.path() != target {
+        if retired(&name) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -324,7 +341,7 @@ fn stop(root: &Path) -> Result<()> {
     let own = std::process::id();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("agent-") && name.ends_with(".exe") {
+        if retired(&name) || name == PROGRAM {
             let _ = background_command("taskkill.exe")
                 .args(["/F", "/FI", &format!("PID ne {own}"), "/IM", &name])
                 .output();
