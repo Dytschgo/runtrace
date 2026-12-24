@@ -234,6 +234,7 @@ def check_device(root, hub, agent, env, port, request):
     push = "/sync/v1/push"
     assert run(agent, "status", env=device, ok=False).count("not connected") == 1
     token, connection = code()  # The running hub accepts it without a restart.
+    assert request("/health/ready")[1]["sync"]["agents"]["mac"]["last_contact_at"] is None
     run(agent, "connect", f"rtc1-{'0' * 64}-" + connection.split("-")[2], env=device, ok=False)
     assert not app.exists(), "a refused code must install nothing"
     text = run(agent, "connect", connection, env=device)

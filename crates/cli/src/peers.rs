@@ -665,11 +665,9 @@ impl Agents {
 
     /// Every connected computer and when it last spoke to this hub since the service started.
     pub(crate) fn health(&self) -> Value {
+        let agents = self.current();
         let seen = self.seen.lock().unwrap();
-        self.list
-            .lock()
-            .unwrap()
-            .1
+        agents
             .iter()
             .map(|a| {
                 (
