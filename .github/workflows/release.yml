@@ -77,19 +77,6 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo build --release --locked -p runtrace -p runtrace-agent --target ${{ matrix.target }}
-      - uses: actions/setup-node@v4
-        if: runner.os == 'Linux'
-        with:
-          node-version: 24
-      - name: Check the embedded dashboard before packaging
-        if: runner.os == 'Linux'
-        working-directory: dashboard
-        env:
-          RUNTRACE_EXE: ${{ github.workspace }}/target/${{ matrix.target }}/release/runtrace
-        run: |
-          npm ci
-          npx playwright install --with-deps chromium
-          bash scripts/browser-gate.sh full
       - name: Package
         shell: bash
         run: |
@@ -118,8 +105,40 @@ jobs:
         with:
           name: bin-${{ matrix.target }}
           path: out/*
-  publish:
+  # The whole browser suite against the exact Linux program that gets published, spread over machines.
+  browser:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/bin
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Check the embedded dashboard before publishing
+        env:
+          RUNTRACE_EXE: ${{ runner.temp }}/bin/runtrace-x86_64-unknown-linux-gnu
+        run: |
+          chmod +x "$RUNTRACE_EXE"
+          bash scripts/browser-gate.sh shard ${{ matrix.shard }}/4
+          # Frame rates measure the machine too, so they run alone, after the rest.
+          if [ ${{ matrix.shard }} = 4 ]; then bash scripts/browser-gate.sh frames; fi
+  publish:
+    needs: [build, browser]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
