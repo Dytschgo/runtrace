@@ -56,7 +56,7 @@ pub fn lower_request_usage_thread_priority() {
     request_usage::lower_thread_priority();
 }
 
-pub(crate) use request_usage::audit as request_cost_audit;
+pub(crate) use request_usage::{audit as request_cost_audit, reprice as reprice_requests};
 
 pub const SOURCE: &str = "session_logs";
 

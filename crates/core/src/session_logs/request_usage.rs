@@ -330,13 +330,13 @@ fn reconciles(turn: &Turn, requests: &[Request]) -> bool {
     !requests.is_empty() && tokens == turn.tokens
 }
 
-fn price_requests(turn: &Turn, requests: &[Request]) -> Option<(&'static str, [i64; 5], i64)> {
+fn price_requests(turn_model: &str, requests: &[Request]) -> Option<(&'static str, [i64; 5], i64)> {
     let mut units = [0i64; 5];
     let mut ttl_delta = 0i64;
     let mut tiers = HashSet::new();
     for req in requests {
         let model = if req.model.is_empty() {
-            &turn.model
+            turn_model
         } else {
             &req.model
         };
@@ -359,6 +359,64 @@ fn price_requests(turn: &Turn, requests: &[Request]) -> Option<(&'static str, [i
         (false, true) => Some(("long", units, ttl_delta)),
         _ => None,
     }
+}
+
+/// Prices stored requests with the current list. Their session log may be gone or on another computer, so waiting for a
+/// new scan would lose what is known about each request and leave only an estimate. Returns how many turns were behind.
+pub(crate) fn reprice(conn: &duckdb::Connection) -> Result<usize> {
+    let ids = conn
+        .prepare(
+            "SELECT turn_id FROM request_cost_evidence WHERE price_version<>? ORDER BY turn_id",
+        )?
+        .query_map([cost::version()], |r| r.get::<_, String>(0))?
+        .collect::<duckdb::Result<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    conn.execute_batch(
+        "CREATE OR REPLACE TEMP TABLE repriced_requests(turn_id VARCHAR,tier VARCHAR,units VARCHAR,delta BIGINT)",
+    )?;
+    let mut rows = conn.appender("repriced_requests")?;
+    // The requests of all turns together can be large, so only a page of them is in memory at a time.
+    for page in ids.chunks(4_000) {
+        let mut stored = conn.prepare_cached(
+            "SELECT e.turn_id,e.requests_json,e.reconciled,coalesce(r.resolved_model,r.model,'')
+             FROM request_cost_evidence e LEFT JOIN analytics_records r ON r.id=e.turn_id
+             WHERE e.price_version<>? AND e.turn_id BETWEEN ? AND ?",
+        )?;
+        let mut stored = stored.query(params![cost::version(), page[0], page[page.len() - 1]])?;
+        while let Some(row) = stored.next()? {
+            let requests: Vec<Request> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let model: String = row.get(3)?;
+            let result = row
+                .get::<_, bool>(2)?
+                .then(|| price_requests(&model, &requests))
+                .flatten();
+            let units = result
+                .map(|(_, units, _)| serde_json::to_string(&units))
+                .transpose()?;
+            rows.append_row(params![
+                row.get::<_, String>(0)?,
+                result.map(|(tier, _, _)| tier),
+                units,
+                result.map_or(0, |(_, _, delta)| delta)
+            ])?;
+        }
+    }
+    rows.flush()?;
+    drop(rows);
+    // DuckDB updates a list column one row at a time, which took over 30 seconds here; replacing the rows takes one.
+    conn.execute_batch(&format!(
+        "CREATE OR REPLACE TEMP TABLE repriced_evidence AS
+           SELECT e.* REPLACE('{}' AS price_version,p.tier AS tier,p.units::BIGINT[] AS units,p.delta AS unknown_ttl_units)
+           FROM request_cost_evidence e JOIN repriced_requests p USING(turn_id);
+         DELETE FROM request_cost_evidence WHERE turn_id IN (SELECT turn_id FROM repriced_requests);
+         INSERT INTO request_cost_evidence BY NAME SELECT * FROM repriced_evidence;
+         DROP TABLE repriced_evidence;
+         DROP TABLE repriced_requests",
+        cost::version()
+    ))?;
+    Ok(ids.len())
 }
 
 /// Session files can grow after the T3 turn has completed. The cursor only
@@ -454,7 +512,7 @@ mod tests {
         });
         assert!(reconciles(&turn, &requests));
         assert_eq!(
-            price_requests(&turn, &requests),
+            price_requests(&turn.model, &requests),
             Some(("mixed", [16_320_040_000, 0, 0, 250_000_000, 0], 0))
         );
         turn.tokens[1] += 1;
