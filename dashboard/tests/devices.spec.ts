@@ -31,6 +31,9 @@ for (const width of [1280, 390]) test(`a computer is added, watched until it con
   await expect(p.locator('.command code')).toContainText('tailscale serve');
   s.hub = { state: 'ready', url: 'https://hub.example:12443' };
   await p.getByRole('button', { name: 'Check again' }).click();
+  const reachable = p.getByText('This hub is reachable at');
+  const [mark, line] = [await reachable.locator('svg').boundingBox(), await reachable.locator('.mono').boundingBox()];
+  if (width > 1000) expect(Math.abs(mark!.y + mark!.height / 2 - line!.y - line!.height / 2), 'the check mark sits on the line it belongs to').toBeLessThan(6);
   const name = p.getByLabel('Name of the other computer');
   await expect(name).toBeFocused();
   await name.fill('Mac Mini');
