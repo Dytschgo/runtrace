@@ -400,6 +400,22 @@ mod tests {
     }
 
     #[test]
+    fn december_releases_and_the_end_of_a_promotion_are_priced() {
+        // 100,000 fresh input tokens cost a tenth of the rate per million.
+        let input = |model: &str, day: &str| {
+            request_price(model, &format!("{day}T12:00:00Z"), [100_000, 0, 0, 0, 0], 0)
+                .map(|(_, units)| units[0])
+        };
+        let usd = |per_million: Value| Some(rate(&per_million).unwrap() * 100_000);
+        assert_eq!(input("gpt-6.3-astra-high", "2026-12-11"), usd(json!(8)));
+        assert_eq!(input("gpt-6.3-astra", "2026-12-10"), None);
+        assert_eq!(input("claude-opus-5-6", "2026-12-21"), usd(json!(4)));
+        assert_eq!(input("claude-sonnet-5-6", "2026-12-21"), usd(json!(2)));
+        assert_eq!(input("gpt-5.6-sol", "2026-11-30"), usd(json!(4)));
+        assert_eq!(input("gpt-5.6", "2026-12-01"), usd(json!(5)));
+    }
+
+    #[test]
     fn effective_rates_aliases_and_token_accounting() {
         let db = duckdb::Connection::open_in_memory().unwrap();
         crate::time_sql::register(&db).unwrap();
