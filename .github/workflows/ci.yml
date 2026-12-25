@@ -12,9 +12,13 @@ concurrency:
 jobs:
   changes:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     outputs:
-      rust: ${{ steps.filter.outputs.rust }}
-      dashboard: ${{ steps.filter.outputs.dashboard }}
+      rust: ${{ steps.filter.outputs.rust == 'true' && steps.tested.outputs.skip != 'true' }}
+      dashboard: ${{ steps.filter.outputs.dashboard == 'true' && steps.tested.outputs.skip != 'true' }}
     steps:
       - uses: actions/checkout@v4
       - id: filter
@@ -36,6 +40,31 @@ jobs:
             dashboard:
               - 'dashboard/**'
               - '.github/workflows/ci.yml'
+            build-cache:
+              - '**/Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+      # A merge usually puts exactly the files on the default branch that its pull request was just tested with, so they
+      # are not tested again. When the build caches need filling, or anything here is unclear, everything runs.
+      - id: tested
+        if: github.event_name == 'push' && steps.filter.outputs.build-cache != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: repos/${{ github.repository }}
+        run: |
+          tree() { gh api "$REPO/git/commits/$1" -q .tree.sha; }
+          caches() { gh api "$REPO/actions/caches?ref=$GITHUB_REF&key=$1" -q .total_count; }
+          tested() {
+            head=$(gh api "$REPO/commits/$GITHUB_SHA/pulls" -q '.[0].head.sha // empty') && [ -n "$head" ] || return 1
+            files=$(tree "$head") && [ -n "$files" ] && [ "$files" = "$(tree "$GITHUB_SHA")" ] || return 1
+            passed=$(gh api "$REPO/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" -q .total_count)
+            [ "$passed" -gt 0 ] || return 1
+            [ "$(caches v2-duckdb-tests)" -ge 3 ] && [ "$(caches v2-duckdb-browser)" -ge 1 ]
+          }
+          if tested; then
+            echo "These files passed as $head."
+            echo skip=true >> "$GITHUB_OUTPUT"
+          fi
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
