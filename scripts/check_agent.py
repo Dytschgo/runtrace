@@ -182,7 +182,7 @@ checks = false
         server.terminate()
         server.wait(timeout=15)
         send()  # Warm scan makes no network requests.
-        print("PASS exclusions, metadata only, offline, wrong receipt, automatic reconnect, process lock, redaction, credential isolation, replay, catch-up, repair, two machines, warm scan, connect, native history, MCP, new code, removal")
+        print("PASS exclusions, metadata only, offline, wrong receipt, automatic reconnect, process lock, redaction, credential isolation, replay, catch-up, repair, two machines, warm scan, connect, native history, MCP, new code, dashboard changes, removal")
     finally:
         if daemon is not None and daemon.poll() is None:
             daemon.kill()
@@ -239,7 +239,7 @@ def check_device(root, hub, agent, env, port, request):
     assert not app.exists(), "a refused code must install nothing"
     text = run(agent, "connect", connection, env=device)
     assert "Connected to" in text and token not in text
-    installed = next(app.glob("agent-*.exe" if os.name == "nt" else "runtrace-agent"))
+    installed = app / ("runtrace-agent.exe" if os.name == "nt" else "runtrace-agent")
     settings = app / "agent.toml"
     if os.name == "nt":
         settings.write_text(settings.read_text() + f"history_home = '{home}'\n")
@@ -261,8 +261,34 @@ def check_device(root, hub, agent, env, port, request):
     renewed, connection = code("--renew")
     assert request(push, None, token)[0] == 401 and request(push, None, renewed)[0] == 200
     run(agent, "connect", connection, env=device)
+    # An update keeps the path that MCP registrations hold, also while such a session has the program open.
+    session_open = subprocess.Popen([installed, "mcp"], env=device, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        run(agent, "connect", env=device)
+        assert installed.read_bytes() == Path(agent).read_bytes() and session_open.poll() is None
+        assert "mac" in run(installed, "mcp", env=device, input=call)
+        assert "result" in json.loads(session_open.communicate(call, timeout=60)[0])
+    finally:
+        session_open.kill()
+        session_open.wait()
+    run(agent, "connect", env=device)
+    assert not list(app.glob("agent-*.exe")), "replaced copies are removed once nothing uses them"
     if os.name != "nt":
         assert "Up to date" in run(installed, "status", env=device)
+    # The dashboard does the same, but only when it is open on the hub itself.
+    def ask(**extra):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+        try:
+            conn.request("POST", "/api/v1/devices", json.dumps(dict(action="renew", name="mac")), extra)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+    assert ask()[0] == 403
+    assert ask(**{"x-runtrace-action": "device", "x-forwarded-for": "100.64.0.9"})[0] == 403
+    status, made = ask(**{"x-runtrace-action": "device"})
+    assert status == 200 and made["code"] in made["unix"] and made["code"] in made["windows"]
+    assert request(push, None, renewed)[0] == 401 and request(push, None, made["code"].split("-")[1])[0] == 200
     run(hub, "device", "remove", "mac", env=env)
     assert "does not accept" in run(installed, "status", env=device)
     run(agent, "disconnect", env=device)

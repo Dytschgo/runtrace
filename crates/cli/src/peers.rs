@@ -11,7 +11,10 @@ use t3ui_core::{
     sync,
 };
 
-use crate::memory::{Memory, RequestUse};
+use crate::{
+    hosts::HostPolicy,
+    memory::{Memory, RequestUse},
+};
 
 // ---- The sharing side ----
 
@@ -402,7 +405,7 @@ pub(crate) fn sync_table(doc: &mut toml_edit::DocumentMut) -> &mut toml_edit::Ta
 }
 
 /// Restarts a running service so it picks up the new settings.
-pub(crate) fn apply(old: &Config, new: &Config, config_path: &Path) -> Result<()> {
+fn apply(old: &Config, new: &Config, config_path: &Path) -> Result<()> {
     if crate::control::running(old).is_some() {
         crate::control::stop(old)?;
         crate::control::start(new, config_path, false)?;
@@ -611,8 +614,10 @@ pub fn status_command(c: &Config) -> Result<()> {
 
 /// The computers that may push here, reread when the settings file changes, so adding one needs no restart.
 pub(crate) struct Agents {
+    /// The port in use, whatever the file says since.
+    port: u16,
     config_path: std::path::PathBuf,
-    list: Mutex<(FileStamp, Vec<Agent>)>,
+    list: Mutex<(FileStamp, Vec<Agent>, Arc<HostPolicy>)>,
     seen: Mutex<std::collections::BTreeMap<String, String>>,
     since: Mutex<std::collections::HashMap<String, Option<String>>>,
 }
@@ -625,26 +630,42 @@ fn file_stamp(path: &Path) -> FileStamp {
 }
 
 impl Agents {
-    pub(crate) fn new(c: &Config, config_path: &Path) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(c: &Config, config_path: &Path) -> Result<Arc<Self>> {
+        let hosts = Arc::new(HostPolicy::new(&c.server)?);
+        Ok(Arc::new(Self {
+            port: c.server.port,
             config_path: config_path.into(),
             // Read again at the first request: the file may have changed since the settings were loaded.
-            list: Mutex::new((None, c.sync.agents.clone())),
+            list: Mutex::new((None, c.sync.agents.clone(), hosts)),
             seen: Mutex::default(),
             since: Mutex::default(),
-        })
+        }))
+    }
+
+    /// The addresses this service answers to, which adding the first computer can extend.
+    pub(crate) fn hosts(&self) -> Arc<HostPolicy> {
+        self.reread().2.clone()
     }
 
     fn current(&self) -> Vec<Agent> {
+        self.reread().1.clone()
+    }
+
+    fn reread(&self) -> std::sync::MutexGuard<'_, (FileStamp, Vec<Agent>, Arc<HostPolicy>)> {
         let mut list = self.list.lock().unwrap();
         let stamp = file_stamp(&self.config_path);
         if stamp.is_some() && stamp != list.0 {
             // A file that is being edited, or is wrong, changes nothing until it is right again.
-            if let Ok(c) = Config::load_from(&self.config_path) {
-                *list = (stamp, c.sync.agents);
+            if let Ok(c) = Config::load_from(&self.config_path)
+                && let Ok(hosts) = HostPolicy::new(&t3ui_core::config::Server {
+                    port: self.port,
+                    ..c.server
+                })
+            {
+                *list = (stamp, c.sync.agents, Arc::new(hosts));
             }
         }
-        list.1.clone()
+        list
     }
 
     fn admit(&self, headers: &axum::http::HeaderMap) -> Option<Agent> {

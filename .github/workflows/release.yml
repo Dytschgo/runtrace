@@ -104,7 +104,10 @@ jobs:
           RUNTRACE_NO_UPDATE_CHECK: '1'
         run: |
           ext=""; [ "${{ runner.os }}" = "Windows" ] && ext=".exe"
-          exe="$PWD/out/runtrace-${{ matrix.target }}$ext"
+          # A copy, because a running program keeps its update lock beside itself, and everything in out/ is published.
+          mkdir "$RUNNER_TEMP/try"
+          exe="$RUNNER_TEMP/try/runtrace$ext"
+          cp "out/runtrace-${{ matrix.target }}$ext" "$exe"
           export RUNTRACE_HOME="$RUNNER_TEMP/rt-home" RUNTRACE_SOURCE="$RUNNER_TEMP/no-source.sqlite"
           "$exe" --version
           "$exe" start
@@ -127,8 +130,13 @@ jobs:
           merge-multiple: true
       - name: Checksums and installers
         run: |
+          for target in x86_64-pc-windows-msvc.exe aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu; do
+            echo "runtrace-$target"; echo "runtrace-agent-$target"
+          done | LC_ALL=C sort > expected.txt
+          ls -A out | LC_ALL=C sort | diff expected.txt - || { echo "out/ must hold exactly the programs listed in expected.txt"; exit 1; }
           cp install.ps1 install.sh install-agent.ps1 install-agent.sh out/
           cd out && sha256sum runtrace-* > SHA256SUMS && cat SHA256SUMS
+          empty=$(find . -type f -empty); test -z "$empty" || { echo "Empty files: $empty"; exit 1; }
       - name: Publish the release
         if: startsWith(github.ref, 'refs/tags/')
         env:

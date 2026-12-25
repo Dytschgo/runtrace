@@ -46,8 +46,11 @@ test('opening a thread and changing page by chord move focus to the new heading'
 
 test('a heading focused from the keyboard shows a ring, and the hidden Overview heading shows itself', async ({ page }) => {
   await page.goto('/');
+  const skip = page.getByRole('link', { name: 'Skip to content' });
+  // Tab pressed before the page is drawn focuses nothing, and is not pressed again.
+  await expect(skip).toBeAttached();
   await page.keyboard.press('Tab');
-  await expect(page.getByRole('link', { name: 'Skip to content' })).toBeFocused();
+  await expect(skip).toBeFocused();
   await page.keyboard.press('Enter');
   const heading = page.getByRole('heading', { name: 'Overview', level: 1 });
   await expect(heading).toBeFocused();

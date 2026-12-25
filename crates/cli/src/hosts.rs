@@ -54,6 +54,28 @@ impl HostPolicy {
     }
 }
 
+/// Whether the dashboard on this computer itself sent this. A page elsewhere cannot set the header without the service
+/// agreeing first, which it never does. Another computer comes through a proxy, which marks what it forwards.
+pub fn from_this_computer(headers: &HeaderMap, port: u16, action: &str) -> bool {
+    let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let local = |h: &str| {
+        ["127.0.0.1", "localhost", "[::1]"]
+            .iter()
+            .any(|x| h == format!("{x}:{port}"))
+    };
+    let forwarded = headers.keys().any(|k| {
+        k == "forwarded"
+            || k == "via"
+            || k.as_str().starts_with("x-forwarded-")
+            || k.as_str().starts_with("tailscale-")
+    });
+    let origin = header("origin");
+    header("x-runtrace-action") == action
+        && !forwarded
+        && local(header("host"))
+        && (origin.is_empty() || origin.strip_prefix("http://").is_some_and(local))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,6 +95,45 @@ mod tests {
             h.insert(header::ORIGIN, origin.parse().unwrap());
         }
         h
+    }
+    #[test]
+    fn only_this_computers_own_dashboard_may_act() {
+        let with = |host: &str, origin: Option<&str>, extra: &[(&'static str, &str)]| {
+            let mut h = headers(host, origin);
+            for (k, v) in extra {
+                h.insert(*k, v.parse().unwrap());
+            }
+            from_this_computer(&h, 4399, "device")
+        };
+        let action = ("x-runtrace-action", "device");
+        assert!(with(
+            "localhost:4399",
+            Some("http://localhost:4399"),
+            &[action]
+        ));
+        assert!(!with("localhost:4399", None, &[]));
+        assert!(!with(
+            "localhost:4399",
+            None,
+            &[("x-runtrace-action", "update")]
+        ));
+        assert!(!with(
+            "localhost:4399",
+            Some("https://elsewhere.test"),
+            &[action]
+        ));
+        assert!(!with("hub.example.test:12443", None, &[action]));
+        // A tailnet visitor can claim any Host, but not remove what the proxy adds.
+        assert!(!with(
+            "localhost:4399",
+            None,
+            &[action, ("x-forwarded-for", "100.64.0.9")]
+        ));
+        assert!(!with(
+            "localhost:4399",
+            None,
+            &[action, ("tailscale-user-login", "a@b")]
+        ));
     }
     #[test]
     fn defaults_admit_only_exact_loopback_authorities() {
