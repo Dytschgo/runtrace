@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "runtrace"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "runtrace-agent"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -2122,6 +2122,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "toml",
+ "toml_edit 0.22.27",
  "tracing",
  "ureq",
  "windows-sys 0.61.2",
@@ -2130,7 +2131,7 @@ dependencies = [
 
 [[package]]
 name = "runtrace-soak"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -2585,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "t3ui-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -2607,6 +2608,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "toml",
+ "toml_edit 0.22.27",
  "tracing",
  "uuid",
  "windows-sys 0.61.2",

@@ -207,7 +207,10 @@ def check_device(root, hub, agent, env, port, request):
             content=[dict(type="text", text="Done")], usage=dict(input_tokens=5, output_tokens=7))),
     ]), encoding="utf-8")
     device = {k: v for k, v in env.items() if k != "RUNTRACE_TEST_FIXTURES" and not k.startswith("XDG_")}
-    device.update(HOME=str(home), RUNTRACE_AGENT_HOME=str(app))
+    device.update(HOME=str(home), USERPROFILE=str(home), RUNTRACE_USER_HOME=str(home), RUNTRACE_AGENT_HOME=str(app))
+    codex_cfg = home / ".codex" / "config.toml"
+    codex_cfg.parent.mkdir(parents=True)
+    codex_cfg.write_text('# keep comment\nmodel = "gpt-5"\n', encoding="utf-8")
     if os.name == "nt":
         device["RUNTRACE_AGENT_NO_START"] = "1"
     else:
@@ -251,12 +254,43 @@ def check_device(root, hub, agent, env, port, request):
     found = request("/api/v1/search?instance=mac&q=PASSWORD&include_content=true")[1]
     assert "super-secret" not in json.dumps(found)
     assert "synced" in (app / "agent.status").read_text()
-    call = json.dumps(dict(jsonrpc="2.0", id=1, method="tools/call",
+    # MCP permission is off by default, so connect must not register any agent config.
+    claude_cfg = home / ".claude.json"
+    assert not claude_cfg.exists()
+    assert "runtrace" not in codex_cfg.read_text(encoding="utf-8")
+    # Startup and discovery work locally even when MCP is refused; tools/call explains how to allow it.
+    init_req = json.dumps(dict(jsonrpc="2.0", id=1, method="initialize", params={})) + "\n"
+    list_req = json.dumps(dict(jsonrpc="2.0", id=2, method="tools/list")) + "\n"
+    call = json.dumps(dict(jsonrpc="2.0", id=3, method="tools/call",
                            params=dict(name="usage_by_machine", arguments={}))) + "\n"
-    assert "allow-mcp" in run(installed, "mcp", env=device, input=call)
+    refused = [json.loads(line) for line in run(installed, "mcp", env=device, input=init_req + list_req + call).splitlines()]
+    assert len(refused) == 3
+    assert refused[0]["result"]["protocolVersion"] == "2024-11-05"
+    assert len(refused[1]["result"]["tools"]) == 26
+    assert refused[2]["result"]["isError"] is True
+    assert "allow-mcp mac" in refused[2]["result"]["content"][0]["text"]
+    # Registration preview writes nothing; apply registers installed agents and skips absent ones.
+    preview = run(installed, "mcp", "install", "--dry-run", env=device)
+    assert "Not installed (skipped):" in preview and not claude_cfg.exists()
+    install_out = run(installed, "mcp", "install", env=device)
+    assert "allow-mcp mac" in install_out
+    assert claude_cfg.exists() and not (home / ".grok").exists() and not (home / ".config" / "muse").exists()
+    claude_entry = json.loads(claude_cfg.read_text(encoding="utf-8"))["mcpServers"]["runtrace"]
+    assert Path(claude_entry["command"]).resolve() == installed.resolve() and claude_entry["args"] == ["mcp"]
+    codex_text = codex_cfg.read_text(encoding="utf-8")
+    assert "# keep comment" in codex_text and 'model = "gpt-5"' in codex_text and "mcp_servers.runtrace" in codex_text
+    assert "already registered" in run(installed, "mcp", "install", env=device)
     run(hub, "device", "allow-mcp", "mac", env=env)
-    answer = json.loads(run(installed, "mcp", env=device, input=call))
-    assert "mac" in answer["result"]["content"][0]["text"]
+    status_out = run(installed, "status", env=device)
+    assert "MCP registered in: claude, codex" in status_out
+    # Launch MCP using the exact command and arguments written into Claude's config.
+    session_out = [
+        json.loads(line)
+        for line in run(claude_entry["command"], *claude_entry["args"], env=device, input=init_req + list_req + call).splitlines()
+    ]
+    assert len(session_out) == 3 and len(session_out[1]["result"]["tools"]) == 26
+    assert session_out[2]["result"]["isError"] is False
+    assert "mac" in session_out[2]["result"]["content"][0]["text"]
     assert "last contact" in run(hub, "device", "list", env=env)
     renewed, connection = code("--renew")
     assert request(push, None, token)[0] == 401 and request(push, None, renewed)[0] == 200
@@ -298,7 +332,28 @@ def check_device(root, hub, agent, env, port, request):
     run(hub, "device", "remove", "mac", env=env)
     assert "does not accept" in run(installed, "status", env=device)
     run(agent, "disconnect", env=device)
+    assert "runtrace" not in claude_cfg.read_text(encoding="utf-8") and "runtrace" not in codex_cfg.read_text(encoding="utf-8")
     assert not app.exists() and session.exists()
+    # An unreachable hub still completes initialize/tools/list locally and returns a clear error on tools/call.
+    with socket.socket() as closed_sock:
+        closed_sock.bind(("127.0.0.1", 0))
+        closed_port = closed_sock.getsockname()[1]
+    offline_app = root / "offline-agent"
+    offline_app.mkdir()
+    (offline_app / "agent.toml").write_text(
+        f'name="offline"\ndisplay_name="offline"\nurl="http://127.0.0.1:{closed_port}"\ntoken="{"a" * 64}"\n',
+        encoding="utf-8",
+    )
+    offline_env = dict(device, RUNTRACE_AGENT_HOME=str(offline_app))
+    offline_replies = [
+        json.loads(line)
+        for line in run(agent, "mcp", env=offline_env, input=init_req + list_req + call).splitlines()
+    ]
+    assert len(offline_replies) == 3
+    assert offline_replies[0]["result"]["protocolVersion"] == "2024-11-05"
+    assert len(offline_replies[1]["result"]["tools"]) == 26
+    assert offline_replies[2]["result"]["isError"] is True
+    assert "Could not reach the Runtrace hub" in offline_replies[2]["result"]["content"][0]["text"]
 
 
 if __name__ == "__main__":

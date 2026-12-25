@@ -161,7 +161,7 @@ Runtrace includes a stdio MCP server with 23 analytics tools, eight analysis pro
 { "mcpServers": { "runtrace": { "command": "runtrace", "args": ["mcp", "serve"] } } }
 ```
 
-Connected computers can ask the hub too: run `runtrace device allow-mcp <name>` on the hub, then register `runtrace-agent mcp` there. Full conversation content is never available through MCP. See [MCP details](docs/mcp.md).
+Connected computers can ask the hub too: allow the computer on the hub (`runtrace device allow-mcp <name>`, or `--allow-mcp` when adding it), then run `runtrace-agent mcp install` (or re-run the agent installer) on that computer to register `runtrace-agent mcp` in your installed coding agents. Full conversation content is never available through MCP. See [MCP details](docs/mcp.md).
 
 ## Uninstall
 
@@ -185,7 +185,7 @@ Tests: `cargo test --workspace`, and in `dashboard/`: `npm test` (unit) and `npx
 
 ### Publishing a release
 
-Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.5.2 && git push origin v0.5.2`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
+Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.5.3 && git push origin v0.5.3`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
 
 ## More
 

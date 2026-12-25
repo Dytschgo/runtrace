@@ -23,9 +23,10 @@ It runs while its user is logged in. On a Linux server without a login session, 
 ## Everyday use
 
 ```sh
-runtrace-agent status       # the hub, the last sync, what was found, or why it is retrying
+runtrace-agent status       # the hub, the last sync, MCP status and what was found, or why it is retrying
 runtrace-agent connect      # without a code: install this version over the older one
-runtrace-agent disconnect   # stop it and remove the agent with all its files
+runtrace-agent mcp install  # register Runtrace MCP in installed coding agents (--agent <name>, --dry-run)
+runtrace-agent disconnect   # stop it, remove the agent with all its files, and take its MCP entry out of your coding agents
 ```
 
 On the hub: `runtrace device list`, `runtrace device remove <name>` (what was sent stays), `runtrace device allow-mcp <name>`.
@@ -47,7 +48,12 @@ After changing `policy`, `exclude_projects` or `sqlite_path`, also delete `agent
 
 ## Query the hub from a connected computer
 
-After `runtrace device allow-mcp <name>` on the hub, register the agent as a stdio MCP server, for example `claude mcp add --scope user runtrace -- <path from status> mcp`. It offers the same tools as [`runtrace mcp serve`](mcp.md) on the hub, for all machines, including spend reservations. It is off until allowed.
+Allow MCP on the hub with `runtrace device add <name> --allow-mcp` or `runtrace device allow-mcp <name>` (it stays off by default).
+
+- If MCP is already allowed when you run the agent installer or `runtrace-agent connect`, the agent automatically registers itself as the `runtrace` MCP server in any supported coding agents found on that computer (Claude Code, Codex, Gemini CLI, Antigravity, Grok and Muse), keeping existing settings intact and skipping programs that are not installed.
+- If you allow MCP later, or install another coding agent afterwards, run `"<path from status>" mcp install` (pass `--dry-run` to preview or `--agent <name>` to target one program). Repeating it is harmless.
+
+Restart your coding agents after registering. `runtrace-agent mcp` offers the same tools as [`runtrace mcp serve`](mcp.md) on the hub, for all machines, including spend reservations. Startup and tool discovery (`initialize`, `tools/list`, resources and prompts) are answered locally without waiting on the network, and tool calls reuse a pooled HTTPS connection to the hub. If MCP is not allowed, the hub is offline, or the hub needs updating, tool calls return a prompt message explaining what to run next.
 
 ## How it works
 

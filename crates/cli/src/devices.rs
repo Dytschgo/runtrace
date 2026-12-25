@@ -64,6 +64,11 @@ pub fn run(action: &Action, c: &Config, config_path: &Path) -> Result<()> {
                 "Agents on {name} may {} query this hub over MCP.",
                 if *off { "no longer" } else { "now" }
             );
+            if !*off {
+                println!(
+                    "On {name}, run `runtrace-agent mcp install` (using its installed path) to register it with your coding agents."
+                );
+            }
             Ok(())
         }
     }

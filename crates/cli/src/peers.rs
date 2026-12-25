@@ -740,8 +740,9 @@ pub(crate) fn hello_route(agents: Arc<Agents>, memory: Arc<Memory>) -> axum::rou
 pub(crate) fn mcp_route(c: &Config, agents: Arc<Agents>) -> axum::routing::MethodRouter {
     use axum::{Json, extract::Request, http::StatusCode as Code};
     let base = format!("http://127.0.0.1:{}/api/v1", c.server.port);
+    let client = ureq::Agent::new_with_defaults();
     axum::routing::post(move |request: Request| {
-        let (agents, base) = (agents.clone(), base.clone());
+        let (agents, base, client) = (agents.clone(), base.clone(), client.clone());
         async move {
             let agent = agents.admit(request.headers()).ok_or(Code::UNAUTHORIZED)?;
             if !agent.mcp {
@@ -751,7 +752,7 @@ pub(crate) fn mcp_route(c: &Config, agents: Arc<Agents>) -> axum::routing::Metho
                 .await
                 .map_err(|_| Code::PAYLOAD_TOO_LARGE)?;
             let message: Value = serde_json::from_slice(&bytes).map_err(|_| Code::BAD_REQUEST)?;
-            tokio::task::spawn_blocking(move || crate::mcp::answer(&base, &message))
+            tokio::task::spawn_blocking(move || crate::mcp::answer(&client, &base, &message))
                 .await
                 .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
                 .map(Json)

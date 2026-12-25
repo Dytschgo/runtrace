@@ -2,7 +2,7 @@
 
 Run `runtrace mcp serve` for newline-delimited JSON-RPC over stdio (protocol version 2024-11-05). Logs go to stderr. Stop with EOF. It opens the database directly when free and falls back to the local HTTP analytics API when the server owns DuckDB's writer lock. Start the server first for concurrent dashboard and MCP access.
 
-A [connected computer](agent.md#query-the-hub-from-a-connected-computer) can use `runtrace-agent mcp` instead, once the hub allows it.
+A [connected computer](agent.md#query-the-hub-from-a-connected-computer) uses `runtrace-agent mcp` instead, once the hub allows it (`runtrace device allow-mcp <name>`). Run `"<path to runtrace-agent>" mcp install` there to register it with installed coding agents (`--dry-run` to preview, `--agent <name>` for one program). Startup and discovery are answered locally from the same protocol definitions as the hub, and tool calls reuse an HTTPS connection to the hub.
 
 ```json
 {"mcpServers":{"runtrace":{"command":"runtrace","args":["mcp","serve"]}}}
@@ -13,8 +13,10 @@ The server registers 23 analytics tools, three spend tools, eight prompts, stati
 The [agent integrations](../integrations/README.md) include ready-to-merge MCP
 registrations for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok Build
 and Muse Code, a project instruction block, and optional per-prompt hooks for
-Claude Code and Codex. Run `runtrace integrations install --agent codex` to
-preview the registration and add `--apply` to write it.
+Claude Code and Codex. On the hub, run `runtrace integrations install --agent codex` to
+preview the registration and add `--apply` to write it. On an agent-only computer,
+run `runtrace-agent mcp install` (using the installed agent path) to register all
+installed coding agents at once.
 
 usage_by_project and compare_projects now aggregate actual prompt/run/tool/agent/token observations by project. usage_by_machine currently groups by configured instance identity; physical-machine discovery is still partial. Model summaries include normalized per-turn token observations and latency percentiles with explicit coverage. They do not establish task quality or individual model-call counts. get_agent_tree returns observed agent records; interactive full recursive graph traversal remains unfinished. Do not interpret these aliases as implemented efficiency calculations.
 

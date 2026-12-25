@@ -25,6 +25,8 @@ rand = "0.8"
 hex = "0.4"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 toml = "0.8"
+toml_edit = "0.22"
+tempfile = "3"
 uuid = { version = "1", features = ["v7"] }
 tracing = "0.1"
 dirs = "7"
@@ -38,7 +40,6 @@ windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
 proptest = "1"
 
 [[example]]
