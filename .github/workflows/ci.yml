@@ -63,7 +63,13 @@ jobs:
           physical_tmp=$(cd "$RUNNER_TEMP" && pwd -P)
           printf 'TMPDIR=%s\n' "$physical_tmp" >> "$GITHUB_ENV"
       - run: cargo fmt --all --check
-      - run: cargo test --workspace --locked
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.154
+      # All test programs share the machine at once, instead of one program after the other.
+      - run: cargo nextest run --workspace --locked --no-fail-fast
+      # Doc tests are the one kind nextest leaves out.
+      - run: cargo test --workspace --locked --doc
       - run: cargo build --locked -p runtrace -p runtrace-agent
       - uses: actions/setup-python@v5
         with:
