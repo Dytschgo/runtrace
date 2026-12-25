@@ -130,6 +130,11 @@ jobs:
         with:
           name: bin-x86_64-unknown-linux-gnu
           path: ${{ runner.temp }}/bin
+      # The tests compare what the program serves with the dashboard it was built from.
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       - name: Check the embedded dashboard before publishing
