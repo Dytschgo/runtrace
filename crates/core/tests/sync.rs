@@ -198,7 +198,7 @@ fn fingerprint(s: &Store) -> (i64, String, i64, String) {
 fn the_bulk_writer_stores_exactly_what_single_writes_store() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (single, bulk) = (store(a.path()), store(b.path()));
-    t3ui_core::fixture::build(&single, "local", "2026-11-27T12:00:00Z").unwrap();
+    t3ui_core::fixture::build_one_by_one(&single, "local", "2026-11-27T12:00:00Z").unwrap();
     // Read the single-write store back and write it into an empty one under the same name, in pages.
     let mut cursor = sync::Cursor::default();
     loop {
@@ -217,7 +217,12 @@ fn the_bulk_writer_stores_exactly_what_single_writes_store() {
     // current state once, so it has one event per record, all of which the single-write store also has.
     assert_eq!(eb, rs);
     assert!(es >= eb);
-    let _ = (eh, ehb);
+    let _ = ehb;
+    // The fixture itself is written in bulk everywhere else, repeats included: same records and same events.
+    let c = tempfile::tempdir().unwrap();
+    let batched = store(c.path());
+    t3ui_core::fixture::build(&batched, "local", "2026-11-27T12:00:00Z").unwrap();
+    assert_eq!(fingerprint(&batched), (rs, rh, es, eh));
 }
 
 #[test]
