@@ -570,8 +570,18 @@ mod tests {
     use chrono::Duration;
     use serde_json::{Value, json};
 
+    // Two halves of one comparison, so they run side by side: every route over all time, and over a bounded range.
     #[test]
     fn summaries_and_search_match_raw_through_correction_eviction_purge_and_restore() {
+        summaries_and_search_match_raw(false);
+    }
+
+    #[test]
+    fn bounded_summaries_match_raw_through_correction_eviction_purge_and_restore() {
+        summaries_and_search_match_raw(true);
+    }
+
+    fn summaries_and_search_match_raw(bounded: bool) {
         let temp = tempfile::tempdir().unwrap();
         let mut config: Config =
             toml::from_str(include_str!("../../../config/default.toml")).unwrap();
@@ -665,49 +675,43 @@ mod tests {
                 "timeline",
                 "cost/thread",
             ] {
-                for bounded in [false, true] {
-                    let f = Filter {
-                        since: bounded.then(|| (before + Duration::minutes(5)).to_rfc3339()),
-                        until: bounded.then(|| (after + Duration::minutes(5)).to_rfc3339()),
-                        project: bounded.then(|| "project-1".into()),
-                        instance: (bounded && route == "storage").then(|| "test".into()),
-                        id: (route == "timeline" || route == "cost/thread")
-                            .then(|| "thread-1".into()),
-                        q: (route == "search").then(|| "pearl".into()),
-                        include_content: (route == "search" || route == "timeline").then_some(true),
-                        limit: (bounded
-                            && matches!(route, "threads" | "model-turns" | "tool-calls"))
+                let f = Filter {
+                    since: bounded.then(|| (before + Duration::minutes(5)).to_rfc3339()),
+                    until: bounded.then(|| (after + Duration::minutes(5)).to_rfc3339()),
+                    project: bounded.then(|| "project-1".into()),
+                    instance: (bounded && route == "storage").then(|| "test".into()),
+                    id: (route == "timeline" || route == "cost/thread").then(|| "thread-1".into()),
+                    q: (route == "search").then(|| "pearl".into()),
+                    include_content: (route == "search" || route == "timeline").then_some(true),
+                    limit: (bounded && matches!(route, "threads" | "model-turns" | "tool-calls"))
                         .then_some(1000),
-                        ..Filter::default()
-                    };
-                    let expected = analytics::query(raw, route, &f).unwrap();
-                    let actual = analytics::query(optimized, route, &f)
-                        .unwrap_or_else(|error| panic!("{route} (bounded={bounded}): {error}"));
-                    assert_eq!(expected, actual, "{route} (bounded={bounded})");
-                }
+                    ..Filter::default()
+                };
+                let expected = analytics::query(raw, route, &f).unwrap();
+                let actual = analytics::query(optimized, route, &f)
+                    .unwrap_or_else(|error| panic!("{route} (bounded={bounded}): {error}"));
+                assert_eq!(expected, actual, "{route} (bounded={bounded})");
             }
             for status in ["completed", "failed", "cancelled"] {
-                for since in [None, Some((before + Duration::minutes(5)).to_rfc3339())] {
-                    let bounded = since.is_some();
-                    let scope = Filter {
-                        status: Some(status.into()),
-                        project: Some("project-1".into()),
-                        since,
-                        ..Filter::default()
-                    };
-                    for route in [
-                        "overview",
-                        "data-quality",
-                        "threads",
-                        "tool-calls",
-                        "usage/tools",
-                    ] {
-                        assert_eq!(
-                            analytics::query(raw, route, &scope).unwrap(),
-                            analytics::query(optimized, route, &scope).unwrap(),
-                            "{route} ({status}, bounded={bounded})",
-                        );
-                    }
+                let since = bounded.then(|| (before + Duration::minutes(5)).to_rfc3339());
+                let scope = Filter {
+                    status: Some(status.into()),
+                    project: Some("project-1".into()),
+                    since,
+                    ..Filter::default()
+                };
+                for route in [
+                    "overview",
+                    "data-quality",
+                    "threads",
+                    "tool-calls",
+                    "usage/tools",
+                ] {
+                    assert_eq!(
+                        analytics::query(raw, route, &scope).unwrap(),
+                        analytics::query(optimized, route, &scope).unwrap(),
+                        "{route} ({status}, bounded={bounded})",
+                    );
                 }
             }
         };

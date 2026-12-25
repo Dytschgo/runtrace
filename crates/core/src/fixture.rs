@@ -12,7 +12,10 @@
 //! - named moments: day 8 17:00-21:00 (an evening where Opus ran and reported nothing at 18:45), day 21 00:00-07:00 (an hour
 //!   where only unreported turns ran), day 27 (a burst of unreported turns), day 35 (no Sonnet), day 1 03:15 (a repeat
 //!   delegation), day 2 11:00 (a thread with one turn that reported no total).
-use crate::{privacy, storage::Store};
+use crate::{
+    privacy,
+    storage::{Incoming, Store},
+};
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Duration, SecondsFormat, Timelike, Utc};
 use serde_json::{Value, json};
@@ -93,6 +96,9 @@ struct Fx<'a> {
     titles: usize,
     serial: u64,
     counts: BTreeMap<String, u64>,
+    waiting: Vec<Incoming>,
+    /// Records written per call of the bulk writer; 0 writes each one through `Store::put`.
+    batch: usize,
 }
 
 struct Run<'a> {
@@ -182,20 +188,45 @@ impl<'a> Fx<'a> {
             at <= self.now && updated <= self.now,
             "fixture record {kind} {source} lies after --now"
         );
-        self.s.put(
-            &self.instance,
-            kind,
-            source,
-            project,
-            thread,
-            run,
-            &iso(at),
-            &iso(updated),
-            "partial",
-            VERSION,
-            data,
-        )?;
+        let (date, updated) = (iso(at), iso(updated));
+        if self.batch == 0 {
+            self.s.put(
+                &self.instance,
+                kind,
+                source,
+                project,
+                thread,
+                run,
+                &date,
+                &updated,
+                "partial",
+                VERSION,
+                data,
+            )?;
+        } else {
+            self.waiting.push(Incoming {
+                kind: kind.into(),
+                source: source.into(),
+                project: project.into(),
+                thread: thread.into(),
+                run: run.into(),
+                date,
+                updated,
+                quality: "partial".into(),
+                version: VERSION.into(),
+                capture_source: self.s.capture_source.get(),
+                data,
+            });
+            if self.waiting.len() == self.batch {
+                self.flush()?;
+            }
+        }
         *self.counts.entry(kind.to_string()).or_default() += 1;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.s
+            .put_many(&self.instance, std::mem::take(&mut self.waiting))?;
         Ok(())
     }
 
@@ -858,6 +889,15 @@ impl<'a> Fx<'a> {
 
 /// Fills an empty database with the synthetic history, placed relative to `now` (RFC 3339).
 pub fn build(s: &Store, instance: &str, now: &str) -> Result<Value> {
+    build_in(s, instance, now, 2_000)
+}
+
+/// The same history written one record at a time, to compare the bulk writer against.
+pub fn build_one_by_one(s: &Store, instance: &str, now: &str) -> Result<Value> {
+    build_in(s, instance, now, 0)
+}
+
+fn build_in(s: &Store, instance: &str, now: &str, batch: usize) -> Result<Value> {
     let now = chrono::DateTime::parse_from_rfc3339(now)?.with_timezone(&Utc);
     let existing: i64 = s.conn.query_row("SELECT (SELECT count(*) FROM records)+(SELECT count(*) FROM quota_samples)+(SELECT count(*) FROM quota_events)", [], |r| r.get(0))?;
     ensure!(
@@ -874,9 +914,11 @@ pub fn build(s: &Store, instance: &str, now: &str) -> Result<Value> {
         titles: 0,
         serial: 0,
         counts: BTreeMap::new(),
+        waiting: Vec::new(),
+        batch,
     };
     s.begin_record_batch()?;
-    let result = fill(&mut fx);
+    let result = fill(&mut fx).and_then(|()| fx.flush());
     match &result {
         Ok(()) => {
             s.commit_record_batch()?;
