@@ -293,6 +293,7 @@ pub fn disconnect() -> Result<()> {
         stop(&root)?;
         unregister()?;
     }
+    unregister_agents(&std::path::absolute(root.join(PROGRAM))?);
     let mut left = false;
     // Only files this program made, by name, in its own folder.
     for entry in fs::read_dir(&root)?.flatten() {
@@ -737,6 +738,27 @@ fn register_agents(
         apply,
         out,
     )
+}
+
+/// The program is about to go, so a coding agent that still named it would report a broken server.
+fn unregister_agents(program: &Path) {
+    let (Ok(home), Some(command)) = (integrations::user_home(), program.to_str()) else {
+        return;
+    };
+    for agent in integrations::Agent::ALL {
+        let target = agent.target(&home, |key| std::env::var_os(key));
+        if !integrations::is_registered(agent, &target, command, &["mcp"]) {
+            continue;
+        }
+        match integrations::remove(agent, &target, command, &["mcp"]) {
+            Ok(_) => println!("Removed Runtrace MCP from {}.", agent.name()),
+            Err(error) => println!(
+                "Could not remove Runtrace MCP from {}: {error:#}. Remove `runtrace` from {} yourself.",
+                agent.name(),
+                target.display()
+            ),
+        }
+    }
 }
 
 fn register_agents_in_home(

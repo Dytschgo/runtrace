@@ -332,6 +332,7 @@ def check_device(root, hub, agent, env, port, request):
     run(hub, "device", "remove", "mac", env=env)
     assert "does not accept" in run(installed, "status", env=device)
     run(agent, "disconnect", env=device)
+    assert "runtrace" not in claude_cfg.read_text(encoding="utf-8") and "runtrace" not in codex_cfg.read_text(encoding="utf-8")
     assert not app.exists() and session.exists()
     # An unreachable hub still completes initialize/tools/list locally and returns a clear error on tools/call.
     with socket.socket() as closed_sock:

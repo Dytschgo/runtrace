@@ -26,7 +26,7 @@ It runs while its user is logged in. On a Linux server without a login session, 
 runtrace-agent status       # the hub, the last sync, MCP status and what was found, or why it is retrying
 runtrace-agent connect      # without a code: install this version over the older one
 runtrace-agent mcp install  # register Runtrace MCP in installed coding agents (--agent <name>, --dry-run)
-runtrace-agent disconnect   # stop it and remove the agent with all its files
+runtrace-agent disconnect   # stop it, remove the agent with all its files, and take its MCP entry out of your coding agents
 ```
 
 On the hub: `runtrace device list`, `runtrace device remove <name>` (what was sent stays), `runtrace device allow-mcp <name>`.

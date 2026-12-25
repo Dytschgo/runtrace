@@ -1,7 +1,7 @@
 //! Shared MCP client configuration merging and atomic registration for coding agents.
 //! Used by both `runtrace integrations install` (hub) and `runtrace-agent mcp install` / `connect` (agent).
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     ffi::OsString,
     fs,
@@ -100,6 +100,14 @@ impl Agent {
     pub fn is_toml(self) -> bool {
         matches!(self, Self::Codex | Self::Grok)
     }
+
+    fn json_key(self) -> &'static str {
+        if matches!(self, Self::Muse) {
+            "mcp_servers"
+        } else {
+            "mcpServers"
+        }
+    }
 }
 
 /// Home folder for agent configs. `RUNTRACE_USER_HOME` isolates tests on Windows, where `dirs::home_dir`
@@ -158,6 +166,35 @@ pub fn install(
         )?;
         return Ok(Outcome::Previewed);
     }
+    write(target, old.as_deref(), &new)?;
+    writeln!(out, "Registered Runtrace in {}", target.display())?;
+    Ok(Outcome::Registered)
+}
+
+/// Takes this exact registration out again and leaves everything else. False when it is not there.
+pub fn remove(agent: Agent, target: &Path, command: &str, args: &[&str]) -> Result<bool> {
+    let Some(old) = read(target)? else {
+        return Ok(false);
+    };
+    if merge(agent, Some(&old), command, args)?.is_some() {
+        return Ok(false);
+    }
+    let new = if agent.is_toml() {
+        let mut doc = old.parse::<DocumentMut>()?;
+        doc["mcp_servers"]
+            .as_table_like_mut()
+            .context("mcp_servers must be a TOML table")?
+            .remove("runtrace");
+        doc.to_string()
+    } else {
+        edit_json(&old, agent.json_key(), None)?
+    };
+    write(target, Some(&old), &new)?;
+    Ok(true)
+}
+
+/// Replaces the file in one step, unless another program changed it since `old` was read.
+fn write(target: &Path, old: Option<&str>, new: &str) -> Result<()> {
     let parent = target
         .parent()
         .context("Config must have a parent folder")?;
@@ -166,16 +203,84 @@ pub fn install(
     temp.write_all(new.as_bytes())?;
     temp.as_file().sync_all()?;
     ensure!(
-        read(target)? == old,
-        "Config changed during preview. Rerun the installer."
+        read(target)?.as_deref() == old,
+        "Config changed while editing it. Run this again."
     );
     if old.is_some() {
         replace_config(temp, target)?;
     } else {
         temp.persist_noclobber(target)?;
     }
-    writeln!(out, "Registered Runtrace in {}", target.display())?;
-    Ok(Outcome::Registered)
+    Ok(())
+}
+
+/// The members of a JSON object in file order, each value exactly as it was written.
+struct Members(Vec<(String, Box<RawValue>)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Members;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Members, M::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        from.deserialize_map(Visitor)
+    }
+}
+
+impl Members {
+    fn text(&self, indent: &str) -> Result<String> {
+        if self.0.is_empty() {
+            return Ok("{}".into());
+        }
+        let members = self
+            .0
+            .iter()
+            .map(|(name, value)| {
+                Ok(format!(
+                    "{indent}  {}: {}",
+                    serde_json::to_string(name)?,
+                    value.get()
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(format!("{{\n{}\n{indent}}}", members.join(",\n")))
+    }
+}
+
+/// Sets or removes `runtrace` under `key`. A person's settings keep their order and their exact values.
+fn edit_json(old: &str, key: &str, server: Option<&Value>) -> Result<String> {
+    let mut root: Members = serde_json::from_str(old)?;
+    let at = root.0.iter().position(|(name, _)| name == key);
+    let mut servers: Members = match at {
+        Some(at) => serde_json::from_str(root.0[at].1.get())?,
+        None => Members(Vec::new()),
+    };
+    servers.0.retain(|(name, _)| name != "runtrace");
+    if let Some(server) = server {
+        let text = serde_json::to_string_pretty(server)?.replace('\n', "\n    ");
+        servers
+            .0
+            .push(("runtrace".into(), RawValue::from_string(text)?));
+    }
+    let servers = RawValue::from_string(servers.text("  ")?)?;
+    match at {
+        Some(at) => root.0[at].1 = servers,
+        None => root.0.push((key.into(), servers)),
+    }
+    Ok(format!("{}\n", root.text("")?))
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -251,9 +356,9 @@ pub fn merge(
         patch_servers.set_implicit(true);
         patch_servers.insert("runtrace", Item::Table(server.clone()));
         patch["mcp_servers"] = Item::Table(patch_servers);
-        let servers = doc
-            .entry("mcp_servers")
-            .or_insert(Item::Table(Table::new()));
+        let mut empty = Table::new();
+        empty.set_implicit(true);
+        let servers = doc.entry("mcp_servers").or_insert(Item::Table(empty));
         let inline = servers.is_inline_table();
         let servers = servers
             .as_table_like_mut()
@@ -284,11 +389,7 @@ pub fn merge(
         let source = old.filter(|text| !text.trim().is_empty()).unwrap_or("{}");
         let mut doc: Value = serde_json::from_str(source)
             .map_err(|_| anyhow::anyhow!("Existing configuration is not valid JSON"))?;
-        let key = if matches!(agent, Agent::Muse) {
-            "mcp_servers"
-        } else {
-            "mcpServers"
-        };
+        let key = agent.json_key();
         let mut server = json!({"command": command, "args": args});
         if matches!(agent, Agent::Claude) {
             server["type"] = json!("stdio");
@@ -316,9 +417,8 @@ pub fn merge(
             );
             return Ok(None);
         }
-        servers.insert("runtrace".into(), server.clone());
         Ok(Some((
-            format!("{}\n", serde_json::to_string_pretty(&doc)?),
+            edit_json(source, key, Some(&server))?,
             serde_json::to_string_pretty(&json!({key: {"runtrace": server}}))?,
         )))
     }
@@ -387,6 +487,36 @@ mod tests {
             );
             assert!(install(agent, &target, "different", &args, true, &mut io::sink()).is_err());
             assert_eq!(fs::read_to_string(&target).unwrap(), applied);
+        }
+    }
+
+    #[test]
+    fn registering_and_removing_keep_a_persons_settings_as_written() {
+        let json = "{\n  \"zeta\": 0.10000000000000000555,\n  \"mcpServers\": {\n    \"other\": { \"b\":1, \"a\":[ ] }\n  },\n  \"alpha\": {\"y\": 1, \"x\": 123456789012345678901234567890}\n}\n";
+        let toml = "# mine\nzeta = 1\n\n[mcp_servers.other]\ncommand = 'x'\n\n[alpha]\nkey = 2\n";
+        let home = tempfile::tempdir().unwrap();
+        for agent in Agent::ALL {
+            let target = agent.target(home.path(), |_| None);
+            let original = if agent.is_toml() {
+                toml.into()
+            } else {
+                json.replace("mcpServers", agent.json_key())
+            };
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, &original).unwrap();
+            assert!(!remove(agent, &target, "program", &["mcp"]).unwrap());
+            install(agent, &target, "program", &["mcp"], true, &mut io::sink()).unwrap();
+            let added = fs::read_to_string(&target).unwrap();
+            for line in original.lines().filter(|line| {
+                line.contains("other") || line.contains("alpha") || line.contains("zeta")
+            }) {
+                assert!(added.contains(line.trim_end_matches(',')), "{added}");
+            }
+            // Someone else's registration is not ours to remove.
+            assert!(!remove(agent, &target, "another", &["mcp"]).unwrap_or(false));
+            assert_eq!(fs::read_to_string(&target).unwrap(), added);
+            assert!(remove(agent, &target, "program", &["mcp"]).unwrap());
+            assert_eq!(fs::read_to_string(&target).unwrap(), original);
         }
     }
 
