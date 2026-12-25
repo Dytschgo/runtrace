@@ -155,7 +155,7 @@ The other computers run a small background agent instead of the whole of Runtrac
 
 ## Ask your agents about it (MCP)
 
-Runtrace includes a stdio MCP server with 23 analytics tools, eight analysis prompts and three tools to reserve, report or release spend. Spend tools require the running local service.
+Runtrace includes a stdio MCP server with 24 analytics tools, eight analysis prompts and three tools to reserve, report or release spend. Spend tools require the running local service.
 
 ```json
 { "mcpServers": { "runtrace": { "command": "runtrace", "args": ["mcp", "serve"] } } }

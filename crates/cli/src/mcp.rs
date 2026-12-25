@@ -185,7 +185,7 @@ mod tests {
             t3ui_core::mcp_protocol::schema()["additionalProperties"],
             false
         );
-        assert_eq!(t3ui_core::mcp_protocol::TOOLS.len(), 23);
+        assert_eq!(t3ui_core::mcp_protocol::TOOLS.len(), 24);
         let listed = super::dispatch(
             &super::json!({"method":"tools/list"}),
             &|_, _| unreachable!(),

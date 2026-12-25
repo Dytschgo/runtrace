@@ -22,7 +22,7 @@
 ## API, MCP and dashboard
 
 - The HTTP API has stable, bounded lists and a documented dashboard contract. Published OpenAPI and comprehensive query cancellation, timeout and route/filter coverage remain open. Some aggregates cap distinct groups at 500.
-- MCP exposes 23 analytics tools and three spend tools. Spend reservations depend on agents calling the tools and honoring the result. Full-content requests fail closed. Tree and comparison tools expose observed data with coverage limits.
+- MCP exposes 24 analytics tools and three spend tools. Spend reservations depend on agents calling the tools and honoring the result. Full-content requests fail closed. Tree and comparison tools expose observed data with coverage limits.
 - Agent trees and observed critical paths use recorded links and timings. Causal waits and unrecorded sibling dependencies remain unavailable. Environment and quality filters remain incomplete. Quota, physical storage and collection reports can be installation-wide even when the dashboard applies other filters elsewhere.
 - Tool rankings and latency aggregates query matching calls. Individual charts and content details may use bounded samples and disclose coverage. The browser suite and automated accessibility checks cover the dashboard. A manual screen-reader audit remains open.
 - Cargo audit and cargo-deny ran locally with the CI commands for the climb candidate. Hosted CI and the full 24-hour soak remain unqualified in the recorded climb results. [Round log](history/hill-climb-delusional-log.md)

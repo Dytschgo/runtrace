@@ -23,6 +23,7 @@ pub const TOOLS: &[(&str, &str)] = &[
     ("get_agent_tree", "agents"),
     ("list_tool_calls", "tool-calls"),
     ("search_conversations", "search"),
+    ("compare_runs", "compare/threads"),
     ("compare_models", "models"),
     ("compare_projects", "usage/projects"),
     ("data_quality_report", "data-quality"),
@@ -83,6 +84,14 @@ pub fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,"properties":{"include_content":{"type":"boolean"},"limit":{"type":"integer","minimum":1,"maximum":500},"offset":{"type":"integer","minimum":0,"maximum":1000000},"cursor":{"type":"string","description":"For list tools, pass start or the returned next_cursor. Do not combine with a nonzero offset."},"project":{"type":"string"},"model":{"type":"string"},"provider":{"type":"string","enum":["openai","anthropic","xai","meta","google","qwen","other"]},"harness":{"type":"string","maxLength":64,"description":"Agent program that ran it, as T3 names it: codex, claudeAgent, grok..."},"instance":{"type":"string"},"since":{"type":"string","format":"date-time"},"until":{"type":"string","format":"date-time"},"q":{"type":"string","maxLength":500},"id":{"type":"string"}}})
 }
 
+fn compare_schema() -> Value {
+    let id = json!({"type":"string","minLength":1});
+    let computer = json!({"type":"string","description":"The run's instance_id, needed only when several computers have a run with this id."});
+    json!({"type":"object","additionalProperties":false,"required":["id","other"],"properties":{
+        "id":id,"other":id,"instance":computer,"other_instance":computer
+    }})
+}
+
 pub fn budget_schema(name: &str) -> Value {
     let amount = json!({"type":"object","additionalProperties":false,"minProperties":1,"properties":{
         "tokens":{"type":"integer","minimum":0,"maximum":1000000000000u64},
@@ -141,7 +150,10 @@ pub fn local_reply(request: &Value) -> Option<Result<Value>> {
                     if !supports_cursor(op) {
                         input["properties"].as_object_mut().unwrap().remove("cursor");
                     }
-                    let description = if *name == "thread_cost" {
+                    let description = if *name == "compare_runs" {
+                        input = compare_schema();
+                        "Two runs side by side: uncached and cached input, output, cost, working time, tool calls by name and estimated file reads, with the second run minus the first. A run is one whole conversation; list_threads gives the ids. A null change means a run is not fully recorded."
+                    } else if *name == "thread_cost" {
                         input["required"] = json!(["id"]);
                         "Estimated model token costs for a thread, with model turns, tools and run retries. Supply the thread id."
                     } else {
@@ -211,13 +223,15 @@ mod tests {
     #[test]
     fn strict_schema_and_local_methods() {
         assert_eq!(schema()["additionalProperties"], false);
-        assert_eq!(TOOLS.len(), 23);
+        assert_eq!(TOOLS.len(), 24);
         assert_eq!(BUDGET_TOOLS.len(), 3);
         let listed = local_reply(&json!({"method": "tools/list"}))
             .unwrap()
             .unwrap();
         let tools = listed["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
+        let compare = tools.iter().find(|t| t["name"] == "compare_runs").unwrap();
+        assert_eq!(compare["inputSchema"]["required"], json!(["id", "other"]));
         let thread_cost = tools.iter().find(|t| t["name"] == "thread_cost").unwrap();
         assert_eq!(thread_cost["inputSchema"]["required"], json!(["id"]));
         assert!(local_reply(&json!({"method": "tools/call"})).is_none());

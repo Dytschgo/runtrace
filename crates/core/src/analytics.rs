@@ -1,6 +1,7 @@
 mod pricing;
 mod quota;
 pub(crate) mod usage;
+pub(crate) use pricing::thread_total;
 use pricing::{add_cost_totals, indexed_cost_scope, thread_cost};
 use quota::{current_quota, live_quota, quota_windows};
 pub(crate) use quota::{current_quota_rows, live_quota_rows};
@@ -41,6 +42,9 @@ pub struct Filter {
     pub bucket_minutes: Option<u32>,
     pub bucket_offset_minutes: Option<i32>,
     pub series_metric: Option<String>,
+    /// The second run of a comparison, and its computer when both have a run with that id.
+    pub other: Option<String>,
+    pub other_instance: Option<String>,
 }
 impl Filter {
     pub fn validate(&self) -> Result<()> {
@@ -312,6 +316,9 @@ pub fn api_request(
     if let Err(error) = usage::validate(&name, &f) {
         return Err(invalid_filters(&error.to_string()));
     }
+    if let Err(error) = crate::compare::validate(&name, &f) {
+        return Err(invalid_filters(&error.to_string()));
+    }
     if f.cursor.is_some() && !supports_cursor(&name) {
         return Err(invalid_filters("cursor is only supported on record lists"));
     }
@@ -322,6 +329,12 @@ pub fn api_request(
 pub fn api_error(error: &anyhow::Error) -> (u16, Value) {
     if error.to_string() == "Unknown analytics operation" {
         return (404, json!({"error":{"code":"unknown_endpoint"}}));
+    }
+    if let Some(refused) = error.downcast_ref::<crate::compare::Refused>() {
+        return (
+            refused.status,
+            json!({"error":{"code":refused.code,"message":refused.to_string()}}),
+        );
     }
     let category = crate::importer::error_category(error);
     tracing::warn!(operation = "api_query", error_category = category);
@@ -344,6 +357,10 @@ pub fn query(s: &Store, name: &str, f: &Filter) -> Result<Value> {
         f.cursor.is_none() || supports_cursor(name),
         "cursor is only supported on record lists"
     );
+    crate::compare::validate(name, f)?;
+    if name == crate::compare::OPERATION {
+        return crate::compare::threads(s, f);
+    }
     if name == "cost/prices" {
         return Ok(cost::catalog().clone());
     }

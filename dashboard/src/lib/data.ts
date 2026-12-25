@@ -486,6 +486,18 @@ export function useThreadCost(id: string, f: Pick<Filters, 'instance'>, enabled 
   });
 }
 
+/** Two runs side by side, worked out by the service. */
+export function useCompareRuns(first: import('./compare').RunId, second: import('./compare').RunId | null) {
+  const params = new URLSearchParams({ id: first.id, other: second?.id ?? '' });
+  if (first.instance) params.set('instance', first.instance);
+  if (second?.instance) params.set('other_instance', second.instance);
+  return useQuery({
+    queryKey: ['compare/threads', params.toString()],
+    enabled: !!second,
+    queryFn: ({ signal }) => getJson<import('./compare').Comparison>('compare/threads', params, signal),
+  });
+}
+
 /** True a moment after the page has loaded and gone quiet, so a request that is not needed for the first paint waits for it. */
 export function useAfterLoad(delayMs = 1_500): boolean {
   const [go, setGo] = useState(false);

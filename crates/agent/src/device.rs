@@ -1145,7 +1145,7 @@ mod tests {
         );
         assert_eq!(replies.len(), 7);
         assert_eq!(replies[0]["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 27);
         assert_eq!(replies[2]["result"], json!({}));
         assert_eq!(
             replies[3]["result"]["resources"].as_array().unwrap().len(),
@@ -1182,7 +1182,7 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(replies[0]["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 26);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 27);
         assert_eq!(replies[2]["result"]["isError"], true);
         let tool_err = replies[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(
