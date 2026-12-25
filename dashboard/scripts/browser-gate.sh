@@ -8,7 +8,11 @@ fi
 case "${1:-}" in
   smoke) args=(--project=journeys release-smoke.spec.ts investigation.spec.ts ux-review.spec.ts) ;;
   full) args=() ;;
-  *) echo 'Use smoke or full' >&2; exit 2 ;;
+  # `full` over several machines: `shard 1/4` to `shard 4/4`, and `frames` once. Without --fully-parallel most tests land
+  # on one machine, and without naming the project every machine is given all of them, as frame-rate depends on them.
+  shard) args=(--project=journeys --fully-parallel "--shard=${2:?Use shard <n>/<total>}") ;;
+  frames) args=(--project=frame-rate --no-deps) ;;
+  *) echo 'Use smoke, full, shard <n>/<total> or frames' >&2; exit 2 ;;
 esac
 report=$(mktemp)
 trap 'rm -f "$report"' EXIT
