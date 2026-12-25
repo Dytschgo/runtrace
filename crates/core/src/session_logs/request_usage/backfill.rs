@@ -353,7 +353,7 @@ fn persist_batch(
                     merge_requests(turn, job.provider, previous, &added.requests)?;
                 let reconciled = reconciles(turn, &requests);
                 let result = reconciled
-                    .then(|| price_requests(turn, &requests))
+                    .then(|| price_requests(&turn.model, &requests))
                     .flatten();
                 let units = result
                     .map(|(_, units, _)| serde_json::to_string(&units))

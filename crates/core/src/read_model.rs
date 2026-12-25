@@ -35,20 +35,34 @@ fn stream_version() -> String {
 
 pub(crate) fn initialize(s: &Store) -> Result<()> {
     let tx = s.conn.unchecked_transaction()?;
-    match s.setting(VERSION).as_deref() {
-        Some(version) if version == format!("8:{}", cost::version()) => {
+    let version = s.setting(VERSION).unwrap_or_default();
+    let (layout, prices) = version.split_once(':').unwrap_or_default();
+    let kept = match layout {
+        LAYOUT => true,
+        "8" => {
             analytics::usage::rebuild(&s.conn)?;
+            true
         }
-        Some(version) if version == format!("7:{}", cost::version()) => {
+        "7" => {
             rollups::rebuild_status(&s.conn)?;
             search_index::rebuild(&s.conn)?;
+            true
         }
-        Some(version) if version == format!("6:{}", cost::version()) => {
+        "6" => {
             rollups::rebuild_record_counters(s)?;
             rollups::rebuild_status(&s.conn)?;
             search_index::rebuild(&s.conn)?;
+            true
         }
-        _ => rebuild(s)?,
+        _ => {
+            rebuild(s)?;
+            false
+        }
+    };
+    let requests = crate::session_logs::reprice_requests(&s.conn)
+        .context("Apply the new price list to stored requests")?;
+    if requests > 0 || (kept && prices != cost::version()) {
+        reprice(&s.conn)?;
     }
     discard_import(s)?;
     rollups::clear_import(&s.conn)?;
@@ -348,6 +362,21 @@ pub(crate) fn rebuild(s: &Store) -> Result<()> {
     ))?;
     rollups::rebuild(s)?;
     search_index::rebuild(&s.conn)
+}
+
+/// A new price list changes costs and the summaries that hold them, nothing else. Rebuilding the records and the search
+/// index as well needs more memory than the default limit allows on a large history, and the service then cannot start.
+fn reprice(conn: &Connection) -> Result<()> {
+    conn.execute_batch(&format!(
+        "DROP TABLE IF EXISTS analytics_costs;
+         CREATE TABLE analytics_costs AS {};
+         {};",
+        priced("kind='model_turn'"),
+        index_sql(COST_INDEX),
+    ))
+    .context("Apply the new price list")?;
+    rollups::refresh_costs(conn, "true").context("Summarize the new costs")?;
+    analytics::usage::rebuild(conn).context("Summarize the new costs by hour")
 }
 
 fn priced(predicate: &str) -> String {
@@ -802,6 +831,140 @@ mod tests {
             .unwrap()["data"],
             json!([])
         );
+    }
+
+    #[test]
+    fn a_new_price_list_recalculates_costs_and_leaves_everything_else_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let config: Config = toml::from_str(&crate::config::default_config(temp.path())).unwrap();
+        let tables = [
+            "analytics_costs",
+            "analytics_hours",
+            "analytics_status_hours",
+            "analytics_thread_costs",
+            "analytics_status_thread_costs",
+            "analytics_usage_threads",
+            "analytics_usage_series",
+        ];
+        let digests = |s: &Store| -> Vec<(String, i64, String)> {
+            tables
+                .iter()
+                .map(|table| {
+                    // The order inside a list of durations is not defined, so it is left out of the comparison.
+                    let columns: String = s
+                        .conn
+                        .query_row(
+                            "SELECT string_agg(CASE WHEN data_type LIKE '%[]' THEN 'list_sort('||column_name||')'
+                                 WHEN data_type='DOUBLE' THEN 'round('||column_name||',6)' ELSE column_name END,',' ORDER BY column_index)
+                             FROM duckdb_columns() WHERE table_name=? AND database_name=current_database()",
+                            [table],
+                            |r| r.get(0),
+                        )
+                        .unwrap();
+                    s.conn
+                        .query_row(
+                            &format!("SELECT count(*),coalesce(bit_xor(hash({columns})),0)::VARCHAR FROM {table}"),
+                            [],
+                            |r| Ok((table.to_string(), r.get(0)?, r.get(1)?)),
+                        )
+                        .unwrap()
+                })
+                .collect()
+        };
+        let expected = {
+            let store = Store::open(&config).unwrap();
+            crate::fixture::build(&store, "local", "2026-11-27T12:00:00Z").unwrap();
+            // One turn over the long-context limit made of two requests below it, whose session log is gone.
+            store
+                .put(
+                    "local", "model_turn", "two-requests", "p", "t", "r", "2026-11-20T12:00:00Z",
+                    "2026-11-20T12:00:00Z", "complete", "test",
+                    json!({"provider":"codex","model":"gpt-6.1-sol","usage_status":"complete","input_tokens":400_000,
+                        "cached_input_tokens":0,"output_tokens":2_000,"reasoning_tokens":0}),
+                )
+                .unwrap();
+            let request = |id: &str| {
+                json!({"id":id,"at":"2026-11-20T12:00:00Z","model":"gpt-6.1-sol",
+                "tokens":[200_000,0,0,1_000,0]})
+            };
+            store
+                .conn
+                .execute(
+                    "INSERT INTO request_cost_evidence(turn_id,payload_hash,price_version,file_key,requests_json,reconciled,units,tier,unknown_ttl_units)
+                     SELECT id,payload_hash,'2026-01-01.1','gone',?,true,[1,1,1,1,1],'standard',0 FROM records WHERE source_id='two-requests'",
+                    [json!([request("a"), request("b")]).to_string()],
+                )
+                .unwrap();
+            store.enable_analytics().unwrap();
+            let exact = |s: &Store| -> (String, i64) {
+                s.conn
+                    .query_row(
+                        "SELECT cost_status,units_total::BIGINT FROM analytics_costs JOIN analytics_records USING(id)
+                         WHERE source_id='two-requests'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap()
+            };
+            let (_, one) = cost::request_price(
+                "gpt-6.1-sol",
+                "2026-11-20T12:00:00Z",
+                [200_000, 0, 0, 1_000, 0],
+                0,
+            )
+            .unwrap();
+            assert_eq!(
+                exact(&store),
+                ("priced".into(), 2 * one.iter().sum::<i64>())
+            );
+            let expected = digests(&store);
+            assert!(
+                expected.iter().all(|(_, rows, _)| *rows > 0),
+                "{expected:?}"
+            );
+            // As an older price list left it: other costs everywhere, and a mark on what must not be built again.
+            for table in tables {
+                let priced = if table.starts_with("analytics_usage") {
+                    "true"
+                } else {
+                    "cost_status IS NOT NULL"
+                };
+                store
+                    .conn
+                    .execute(
+                        &format!("UPDATE {table} SET units_total=coalesce(units_total,0)+1 WHERE {priced}"),
+                        [],
+                    )
+                    .unwrap();
+            }
+            store
+                .conn
+                .execute_batch("COMMENT ON TABLE analytics_records IS 'kept'; COMMENT ON TABLE analytics_threads IS 'kept'")
+                .unwrap();
+            store
+                .conn
+                .execute_batch("UPDATE request_cost_evidence SET price_version='2026-01-01.1',units=[1,1,1,1,1],tier='long'")
+                .unwrap();
+            store
+                .set(VERSION, &format!("{LAYOUT}:2026-01-01.1"))
+                .unwrap();
+            assert_ne!(digests(&store), expected);
+            expected
+        };
+        let store = Store::open(&config).unwrap();
+        assert!(!current(&store));
+        store.enable_analytics().unwrap();
+        assert!(current(&store));
+        assert_eq!(digests(&store), expected);
+        let kept: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM duckdb_tables() WHERE comment='kept'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 2, "records and thread counters were built again");
     }
 
     #[test]

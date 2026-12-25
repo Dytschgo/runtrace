@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-25.1",
+  "version": "2026-12-25.2",
   "currency": "USD",
   "billing": {
     "scope": "Global standard API text token rates",
