@@ -78,11 +78,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --locked cargo-deny --version 0.22.2
-      - id: install-audit
-        run: cargo install --locked cargo-audit --version 0.22.2
+      # Ready-made programs of the same versions; compiling them took most of this job.
+      - id: install-tools
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.2,cargo-audit@0.22.2
       - run: cargo deny --locked check
-      - if: ${{ !cancelled() && steps.install-audit.outcome == 'success' }}
+      - if: ${{ !cancelled() && steps.install-tools.outcome == 'success' }}
         run: cargo audit
   dashboard:
     needs: changes
