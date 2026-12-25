@@ -389,6 +389,11 @@ fn run() -> Result<()> {
         );
     }
     let sender = Sender::open(&cache, pair, &c)?;
+    // The folder is private already; so is each file in it, including those an older version created.
+    #[cfg(unix)]
+    for file in [&cache, &path.with_extension("lock")] {
+        fs::set_permissions(file, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    }
     if mode == "--repair" {
         sender.drain()?;
         sender.db.execute("DELETE FROM revisions", [])?;

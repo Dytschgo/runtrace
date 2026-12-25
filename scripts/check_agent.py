@@ -275,6 +275,12 @@ def check_device(root, hub, agent, env, port, request):
     assert not list(app.glob("agent-*.exe")), "replaced copies are removed once nothing uses them"
     if os.name != "nt":
         assert "Up to date" in run(installed, "status", env=device)
+        # Files an older version left readable are made private when the agent starts.
+        for name in ("agent.cache.sqlite", "agent.lock"):
+            (app / name).chmod(0o644)
+        run(agent, "connect", env=device)
+        for name in ("agent.cache.sqlite", "agent.lock"):
+            assert (app / name).stat().st_mode & 0o077 == 0, f"{name} can be read by others"
     # The dashboard does the same, but only when it is open on the hub itself.
     def ask(**extra):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
