@@ -124,12 +124,7 @@ impl Filter {
 
 const NULL_PAGE_TIME: i64 = i64::MIN;
 
-pub fn supports_cursor(name: &str) -> bool {
-    matches!(
-        name,
-        "projects" | "threads" | "tool-calls" | "agents" | "model-turns" | "search" | "timeline"
-    )
-}
+pub use crate::mcp_protocol::supports_cursor;
 /// The agent that ran a record, from its own field or from a provider thread id such as provider-thread:provider:codex:native-thread:abc.
 /// agent_provider is stored from the record's own field or its provider thread id; the thread it ran in is the last resort.
 pub(crate) const DRIVER: &str = "coalesce(agent_provider,nullif(regexp_extract(coalesce(thread_id,''),'(?:^|:)provider:([^:]+)',1),''))";

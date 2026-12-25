@@ -117,11 +117,13 @@ Work from the network up, on that computer:
 
 On the hub, `runtrace integrations install --agent claude` previews the registration, and `--apply` writes it.
 
-On a connected computer, allow it from the hub with `runtrace device allow-mcp <name>`, then register the agent program. For Claude Code:
+On a connected computer, allow it from the hub with `runtrace device allow-mcp <name>` (or `--allow-mcp` when adding the computer), then register the agent in your installed coding agents (Claude Code, Codex, Gemini CLI, Antigravity, Grok and Muse) with:
 
 ```sh
-claude mcp add --scope user runtrace -- "<path of the agent program>" mcp
+"<path of the agent program>" mcp install
 ```
+
+Add `--dry-run` to preview without writing, or `--agent <name>` to write one program's config. If MCP was already allowed when you ran the agent installer (or when you update it), `connect` runs this registration automatically. Restart your coding agents afterwards.
 
 Then ask, for example, "How many tokens did I use per project this week?" More: [MCP](mcp.md).
 

@@ -46,6 +46,12 @@ mod capture;
 #[path = "../../core/src/importer/decode.rs"]
 mod decode;
 mod device;
+#[allow(dead_code)]
+#[path = "../../core/src/integrations.rs"]
+mod integrations;
+#[allow(dead_code)]
+#[path = "../../core/src/mcp_protocol.rs"]
+mod mcp_protocol;
 #[path = "../../core/src/native/mod.rs"]
 mod native;
 #[path = "../../core/src/importer/projection_reader.rs"]
@@ -107,7 +113,34 @@ fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
+        .timeout_resolve(Some(Duration::from_secs(10)))
+        .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(120)))
+        .build()
+        .into()
+}
+
+fn hello_http(timeout: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_resolve(Some(timeout.min(Duration::from_secs(5))))
+        .timeout_connect(Some(timeout.min(Duration::from_secs(5))))
+        .timeout_global(Some(timeout))
+        .build()
+        .into()
+}
+
+fn mcp_http() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_resolve(Some(Duration::from_secs(5)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_send_request(Some(Duration::from_secs(5)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(35)))
         .build()
         .into()
 }
@@ -156,8 +189,7 @@ impl Pair {
         );
         let path = match &self.sqlite_path {
             Some(p) => p.clone(),
-            None => dirs::home_dir()
-                .context("No home directory")?
+            None => integrations::user_home()?
                 .join(".t3/userdata/statev2.sqlite")
                 .to_string_lossy()
                 .into_owned(),
@@ -357,7 +389,10 @@ fn run() -> Result<()> {
         }
         "status" => return device::status(),
         "disconnect" => return device::disconnect(),
-        "mcp" => return device::mcp(),
+        "mcp" => {
+            let rest: Vec<String> = args.map(|arg| arg.to_string_lossy().into_owned()).collect();
+            return device::mcp_command(&rest);
+        }
         "--version" => {
             println!("runtrace-agent {}", env!("CARGO_PKG_VERSION"));
             return Ok(());

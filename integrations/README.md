@@ -44,6 +44,11 @@ it uses the absolute path of the executable running the command. Close the
 agent before applying so it does not save an older copy of its settings.
 To remove the registration, delete just the `runtrace` entry.
 
+On a connected computer that only has `runtrace-agent` installed, run
+`"<path to runtrace-agent>" mcp install` instead to register all detected
+installed agents (pass `--dry-run` to preview or `--agent <name>` for one
+program).
+
 ## Optional per-prompt hooks
 
 1. Keep the [hook script](budget_hook.py) in a stable local directory with Python 3.
