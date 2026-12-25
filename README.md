@@ -185,7 +185,7 @@ Tests: `cargo test --workspace`, and in `dashboard/`: `npm test` (unit) and `npx
 
 ### Publishing a release
 
-Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.5.0 && git push origin v0.5.0`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
+Bump `version` in `Cargo.toml`, commit, then tag and push: `git tag v0.5.1 && git push origin v0.5.1`. The release workflow builds every platform, runs each build once, writes `SHA256SUMS`, and publishes the release that installers and `runtrace update` read. The same workflow replaces the `nightly` pre-release every night the default branch has new commits; run it by hand from Actions > Release > Run workflow.
 
 ## More
 
