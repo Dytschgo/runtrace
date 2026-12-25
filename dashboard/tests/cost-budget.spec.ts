@@ -93,6 +93,7 @@ for (const range of ['all', null]) test(`every page uses the reads index.html ma
     if (name === 'Search') p.set('q', 'the');
     await page.goto(`/?${p}`);
     await page.waitForLoadState('networkidle');
-    expect(await page.evaluate(() => Object.keys((window as unknown as { __rtEarly?: object }).__rtEarly ?? { missing: true })), name).toEqual([]);
+    // Overview takes its comparison read only once its headline is drawn, which on a slow machine is after the network went quiet.
+    await expect.poll(() => page.evaluate(() => Object.keys((window as unknown as { __rtEarly?: object }).__rtEarly ?? { missing: true })), name).toEqual([]);
   }
 });
