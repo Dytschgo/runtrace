@@ -68,12 +68,15 @@ jobs:
         with:
           name: dashboard-dist
           path: dashboard/dist
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          prefix-key: v2-duckdb
+          shared-key: release-${{ matrix.target }}
+          # The nightly build fills these; a tag can read the default branch's caches, but nobody could read a tag's.
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo build --release --locked -p runtrace -p runtrace-agent --target ${{ matrix.target }}
