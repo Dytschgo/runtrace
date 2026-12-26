@@ -16,6 +16,16 @@ import tempfile
 import time
 
 
+PROMPT = 'RedactionProbe PASSWORD=super-secret {"password":"first word, hidden-tail"} apiKey=short-key'
+
+
+def check_redaction(rows):
+    prompts = [r["data"]["content_redacted"] for r in rows if r["kind"] == "prompt"]
+    assert prompts == ["RedactionProbe [REDACTED:secret_assignment] {[REDACTED:secret_assignment]} [REDACTED:secret_assignment]"]
+    stored = json.dumps(rows)
+    assert all(value not in stored for value in ("super-secret", "hidden-tail", "short-key"))
+
+
 def check(root, hub, agent):
     if os.name == "nt":
         # The shell decides whether to allocate a console before Rust main runs.
@@ -72,7 +82,7 @@ checks = false
     def message(mid):
         with sqlite3.connect(source) as db:
             body = dict(id=mid, threadId="t", runId="r", role="user", createdBy="user",
-                        text="Test PASSWORD=super-secret", createdAt=date, updatedAt=date, streaming=False)
+                        text=PROMPT, createdAt=date, updatedAt=date, streaming=False)
             db.execute("INSERT INTO orchestration_v2_projection_messages VALUES(?,?,?,?,?,?)",
                        (json.dumps(body), date, mid, "t", "r", date))
         db.close()
@@ -118,7 +128,7 @@ checks = false
 
     cache = sqlite3.connect(root / "local.cache.sqlite")
     page = cache.execute("SELECT body FROM pending").fetchone()[0].encode()
-    assert b"super-secret" not in page and b"content_redacted" in page
+    check_redaction(json.loads(page)["rows"])
     # A proxy returning HTTP 200 with an unrelated receipt must not advance the cache.
     class WrongReceipt(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -201,7 +211,7 @@ def check_device(root, hub, agent, env, port, request):
     now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
     common = dict(sessionId=session.stem, cwd=str(home / "project"), timestamp=now, version="2")
     session.write_text("".join(json.dumps(common | line, separators=(",", ":")) + "\n" for line in [
-        dict(type="user", uuid="u1", message=dict(role="user", content="Test PASSWORD=super-secret")),
+        dict(type="user", uuid="u1", message=dict(role="user", content=PROMPT)),
         dict(type="assistant", uuid="a1", parentUuid="u1", requestId="r1", message=dict(
             id="m1", role="assistant", model="claude-opus-5-6", stop_reason="end_turn",
             content=[dict(type="text", text="Done")], usage=dict(input_tokens=5, output_tokens=7))),
@@ -251,8 +261,9 @@ def check_device(root, hub, agent, env, port, request):
         assert settings.stat().st_mode & 0o077 == 0 and "claude" in text
     machines = {row["identity"]: row for row in request("/api/v1/usage/machines")[1]["data"]}
     assert machines["mac"]["observed_prompts"] == 1, machines["mac"]
-    found = request("/api/v1/search?instance=mac&q=PASSWORD&include_content=true")[1]
-    assert "super-secret" not in json.dumps(found)
+    status, found = request("/api/v1/search?instance=mac&q=RedactionProbe&include_content=true")
+    assert status == 200
+    check_redaction(found["data"])
     assert "synced" in (app / "agent.status").read_text()
     # MCP permission is off by default, so connect must not register any agent config.
     claude_cfg = home / ".claude.json"

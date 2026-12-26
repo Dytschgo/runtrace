@@ -986,6 +986,36 @@ fn reading_changes_nothing_in_the_home_folder() {
 }
 
 #[test]
+fn native_limits_do_not_leave_partial_secrets() {
+    let home = tempfile::tempdir().unwrap();
+    let mut lines = claude_turn(A, "cli");
+    let prefix = "safe ".repeat((MAX_TEXT - 12) / 5);
+    lines[4]["message"]["content"][0]["text"] =
+        json!(format!("{prefix}sk-shortfragmentabcdefghijklmnop"));
+    lines[3]["message"]["content"][0]["content"] = json!(format!(
+        "{}-----BEGIN PRIVATE KEY-----\nprivatefragment\n{}\n-----END PRIVATE KEY-----",
+        "safe ".repeat((MAX_TEXT - 100) / 5),
+        "a".repeat(100)
+    ));
+    write(
+        home.path(),
+        &format!(".claude/projects/app/{A}.jsonl"),
+        &lines,
+    );
+    let sink = run(home.path());
+    for (kind, fragment) in [("answer", "sk-short"), ("tool", "privatefragment")] {
+        let row = sink
+            .of(kind)
+            .into_iter()
+            .find(|r| r.data["source_truncated"] == true)
+            .unwrap();
+        let content = str_at(&row.data, "content_redacted");
+        assert!(content.contains("safe "));
+        assert!(!content.contains(fragment), "{kind}");
+    }
+}
+
+#[test]
 fn long_text_is_bounded_and_marked() {
     let home = tempfile::tempdir().unwrap();
     let mut lines = claude_turn(A, "cli");

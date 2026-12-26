@@ -787,13 +787,17 @@ fn instance_row(scope: &Scope<'_>) -> Incoming {
     )
 }
 
-fn cut(text: &mut String) -> bool {
-    if text.len() <= MAX_TEXT {
+fn cut(text: &mut String, limit: usize) -> bool {
+    if text.len() <= limit {
         return false;
     }
-    let mut end = MAX_TEXT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let mut end = text.floor_char_boundary(limit);
+    // Splitting an opaque token can leave too little for the redactor to recognize.
+    let token_byte = |b: &u8| b.is_ascii_alphanumeric() || b"_-./+=~".contains(b);
+    if token_byte(&text.as_bytes()[end]) {
+        while end > 0 && token_byte(&text.as_bytes()[end - 1]) {
+            end -= 1;
+        }
     }
     text.truncate(end);
     true
@@ -803,16 +807,8 @@ fn cut(text: &mut String) -> bool {
 fn cut_value(value: &mut Value, left: &mut usize) -> bool {
     match value {
         Value::String(text) => {
-            let mut cut_here = cut(text);
-            if text.len() > *left {
-                let mut end = *left;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                text.truncate(end);
-                cut_here = true;
-            }
-            *left -= text.len();
+            let cut_here = cut(text, *left);
+            *left = if cut_here { 0 } else { *left - text.len() };
             cut_here
         }
         Value::Array(items) => items.iter_mut().fold(false, |c, v| cut_value(v, left) | c),
@@ -1031,7 +1027,7 @@ fn session_rows(
 
         for (kind, texts) in [("prompt", turn.prompts), ("answer", turn.answers)] {
             for mut text in texts {
-                let truncated = cut(&mut text.body);
+                let truncated = cut(&mut text.body, MAX_TEXT);
                 let mut data = protect(text.body, kind, &text.at)?;
                 data["source_message_id"] = json!(text.id);
                 data["model"] = json!(model);
