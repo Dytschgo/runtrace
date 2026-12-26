@@ -10,13 +10,13 @@ pub fn hash(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
 }
 // The first expression contains only necessary literals from the full match.
-// Earlier replacements cannot introduce any of the later guards.
 const PATTERNS: [(&str, &str, &str, &str); 7] = [
     (
         "private_key",
         "[REDACTED:private_key]",
         r"-----BEGIN ",
-        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        // A captured excerpt can end before the closing line.
+        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
     ),
     (
         "provider_key",
@@ -45,8 +45,13 @@ const PATTERNS: [(&str, &str, &str, &str); 7] = [
     (
         "secret_assignment",
         "[REDACTED:secret_assignment]",
-        r"(?i)TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|CREDENTIAL",
-        r"(?im)\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|CREDENTIAL)[A-Z0-9_]*\s*[:=]\s*[^\s,;]+",
+        r"(?i)TOKEN|SECRET|PASSWORD|(?:API|ACCESS|PRIVATE)[_-]?KEY|CREDENTIAL|AUTHORIZATION",
+        // Quoted names must end in the credential name, leaving "input_tokens" alone.
+        r#"(?isx)
+            (?:\\?["'])?\b[A-Z0-9_]*
+            (?:TOKEN|SECRET|PASSWORD|(?:API|ACCESS|PRIVATE)[_-]?KEY|CREDENTIALS?|AUTHORIZATION)
+            (?:\\?["']|[A-Z0-9_]*)
+            (?:\s|\\[rnt])* [:=] (?:\s|\\[rnt])*"#,
     ),
     (
         "path",
@@ -55,6 +60,19 @@ const PATTERNS: [(&str, &str, &str, &str); 7] = [
         r"(?:[A-Za-z]:\\(?:[^\s\x22<>|]+)|/(?:home|Users)/[^\s\x22]+)",
     ),
 ];
+// Scan values separately so a bare query parameter cannot consume the next
+// field's name. An open quote protects the rest of a truncated excerpt.
+static ASSIGNMENT_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?isx)\A(?:
+              \\" (?:\\{3}"|\\[^"]|[^\\])*    (?:\\"|\\?\z)
+            | \\' (?:\\{2,3}'|\\[^']|[^\\])*  (?:\\'|\\?\z)
+            | "   (?:\\.|[^"\\])*             (?:"|\\?\z)
+            | (?:Basic|Bearer)[\x20\t]+[^\s,;]+
+        )"#,
+    )
+    .unwrap()
+});
 static GUARDS: LazyLock<RegexSet> =
     LazyLock::new(|| RegexSet::new(PATTERNS.map(|(_, _, guard, _)| guard)).unwrap());
 static RULES: LazyLock<[Regex; PATTERNS.len()]> =
@@ -135,31 +153,122 @@ fn redact_text(s: &str) -> (Cow<'_, str>, usize, u16) {
     REDACTORS.with(|(guards, rules, atoms)| apply_redactions(s, guards.matches(s), rules, atoms))
 }
 
+fn single_quoted_len(value: &str) -> usize {
+    // In JSON-encoded command text an escaped apostrophe has two backslashes.
+    // Treat it as part of the value unless another field clearly follows it.
+    static NEXT_FIELD: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\A[\s,;]+["']?[\w.-]+["']?\s*[:=]"#).unwrap());
+    let mut slashes = 0;
+    for (i, b) in value.bytes().enumerate().skip(1) {
+        if b == b'\\' {
+            slashes += 1;
+            continue;
+        }
+        if b == b'\''
+            && (slashes % 4 == 0 || (slashes % 4 == 2 && NEXT_FIELD.is_match(&value[i + 1..])))
+        {
+            return i + 1;
+        }
+        slashes = 0;
+    }
+    value.len()
+}
+
+fn usage_counter(field: &str) -> bool {
+    matches!(
+        field,
+        "input_tokens"
+            | "cached_input_tokens"
+            | "output_tokens"
+            | "total_tokens"
+            | "reasoning_tokens"
+            | "cache_write_tokens"
+            | "reasoning_output_tokens"
+            | "cache_write_input_tokens"
+    )
+}
+
+fn assignment_end(s: &str, header: regex::Match<'_>, bare_end: &mut usize) -> Option<usize> {
+    let start = header.end();
+    let tail = &s[start..];
+    if tail.starts_with('\'') {
+        return Some(start + single_quoted_len(tail));
+    }
+    if let Some(value) = ASSIGNMENT_VALUE.find(tail) {
+        return Some(start + value.end());
+    }
+    // Many query parameters can share one unbroken bare value.
+    // Scan to its delimiter only once.
+    if start >= *bare_end {
+        *bare_end = start
+            + tail
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+                .unwrap_or(tail.len());
+    }
+    let field = header.as_str().trim_end_matches(['=', ':', ' ', '\t']);
+    if usage_counter(field) && s[start..*bare_end].bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    (start < *bare_end).then_some(*bare_end)
+}
+
 fn apply_redactions<'a>(
     s: &'a str,
     candidates: impl IntoIterator<Item = usize>,
     rules: &[Regex; PATTERNS.len()],
     atoms: &Regex,
 ) -> (Cow<'a, str>, usize, u16) {
-    let mut out = Cow::Borrowed(s);
+    // Match the original text. A URL can overlap an assignment and replacing
+    // either first can destroy the delimiter the other rule needs. Keep only
+    // the next match per rule, even for large tool outputs.
+    let mut pending = Vec::new();
+    for index in candidates {
+        let mut matches = rules[index].find_iter(s);
+        if let Some(hit) = matches.next() {
+            pending.push((index, hit, matches));
+        }
+    }
     let mut count = 0;
     let mut mask = 0;
-    for index in candidates {
-        let mut matches = rules[index].find_iter(&out).peekable();
-        if matches.peek().is_some() {
-            let (_, replacement, _, _) = PATTERNS[index];
-            let mut replaced = String::with_capacity(out.len());
-            let mut end = 0;
-            for hit in matches {
-                replaced.push_str(&out[end..hit.start()]);
-                replaced.push_str(replacement);
-                end = hit.end();
-                count += 1;
+    let mut out = Cow::Borrowed(s);
+    if !pending.is_empty() {
+        let mut replaced = String::with_capacity(s.len());
+        let mut end = 0;
+        let mut bare_end = 0;
+        while let Some((slot, _)) = pending
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (index, hit, _))| (hit.start(), *index))
+        {
+            let (index, hit, mut matches) = pending.swap_remove(slot);
+            if let Some(next) = matches.next() {
+                pending.push((index, next, matches));
             }
-            replaced.push_str(&out[end..]);
+            let (name, replacement, _, _) = PATTERNS[index];
+            let until = if name == "secret_assignment" {
+                let Some(end) = assignment_end(s, hit, &mut bare_end) else {
+                    continue;
+                };
+                end
+            } else {
+                hit.end()
+            };
+            // Keep nested credential categories (e.g. a bearer token inside a
+            // header). Ignore path-like escapes inside already hidden text.
+            if name == "path" && until <= end {
+                continue;
+            }
             mask |= 1 << index;
-            out = Cow::Owned(replaced);
+            if until <= end {
+                continue;
+            }
+            replaced.push_str(&s[end..hit.start().max(end)]);
+            replaced.push_str(replacement);
+            end = until;
+            count += 1;
         }
+        replaced.push_str(&s[end..]);
+        out = Cow::Owned(replaced);
     }
     // Conservatively remove long high-entropy atoms, including opaque session tokens.
     let mut replaced = None;
@@ -381,12 +490,12 @@ fn sensitive_field(key: &str) -> bool {
     ends_with(b"password")
         || ends_with(b"token")
         || ends_with(b"apikey")
+        || ends_with(b"accesskey")
         || ends_with(b"secret")
         || ends_with(b"privatekey")
-        || normalized
-            .clone()
-            .eq(b"authorization".iter().rev().copied())
-        || normalized.eq(b"credentials".iter().rev().copied())
+        || ends_with(b"authorization")
+        || ends_with(b"credential")
+        || ends_with(b"credentials")
 }
 #[cfg(test)]
 mod tests {
@@ -406,12 +515,167 @@ mod tests {
     }
 
     #[test]
+    fn quoted_assignments_hide_the_whole_value() {
+        for assignment in [
+            r#""password": "two words, three; four""#,
+            r#"'client_secret': 'it\'s private'"#,
+            r#"password='it\\'s private'"#,
+            r#"password='escaped\\' then private'"#,
+            r#"PASSWORD="first \"second\" last""#,
+            r#"\"apiKey\": \"one, two; three\""#,
+            r#"\"apiKey\":\n\"first last\""#,
+            r#"\"apiKey\"\t:\t\"first last\""#,
+            r#"\"password\":\"one \\\"two\\\" three\""#,
+            r#"\'password\': \'first last\'"#,
+            r#"\'password\': \'it\\'s hidden\'"#,
+            r#""Authorization": "Basic abc123""#,
+            r#"\"Authorization\":\"Basic abc123\""#,
+            "Authorization: Basic abc123",
+            "apiKey=short",
+            "api-key=short",
+            "accessKey: short",
+            "PRIVATE_KEY=short",
+            "private-key='two words'",
+        ] {
+            let input = format!("before {assignment} after");
+            let protected = protect(&input, "redacted_only", None).unwrap();
+            assert_eq!(
+                protected.content_redacted.as_deref(),
+                Some("before [REDACTED:secret_assignment] after"),
+                "{assignment}"
+            );
+            assert_eq!(protected.redaction_count, 1);
+            assert_eq!(protected.redaction_categories, ["secret_assignment"]);
+        }
+        assert_eq!(
+            redact("password=\"first line\nsecond line, still private").0,
+            "[REDACTED:secret_assignment]"
+        );
+    }
+
+    #[test]
+    fn connection_redaction_preserves_escaped_delimiters() {
+        for input in [
+            r#"{"password":"redis://example\" secret tail"}"#,
+            r#"{\"password\":\"redis://example\\\" secret tail\"}"#,
+        ] {
+            assert_eq!(redact(input).0, "{[REDACTED:secret_assignment]}");
+        }
+    }
+
+    #[test]
+    fn adjacent_credentials_are_matched_independently() {
+        for input in [
+            "authorization: Basic\npassword: hidden",
+            r#"redis://host?token=abc&password="one hidden""#,
+            r#"{"stdout":"PASSWORD='it\\'s-hidden'"}"#,
+            r#"{"stdout":"PASSWORD='it\\'s-hidden "#,
+            r#"{"stdout":"PASSWORD=\"first hidden"}"#,
+        ] {
+            assert!(!redact(input).0.contains("hidden"), "{input}");
+        }
+        let (text, count, categories) = redact("Authorization: Bearer fixturetoken0123456");
+        assert_eq!(text, "[REDACTED:secret_assignment]");
+        assert_eq!(count, 1);
+        assert_eq!(categories, ["bearer", "secret_assignment"]);
+        assert_eq!(
+            redact(r#"password='ends\\' input_tokens=12"#).0,
+            "[REDACTED:secret_assignment] input_tokens=12"
+        );
+        assert_eq!(
+            redact(r#"password='ends\\' input_tokens=12 status='ok'"#).0,
+            "[REDACTED:secret_assignment] input_tokens=12 status='ok'"
+        );
+    }
+
+    #[test]
+    fn numeric_usage_counts_survive_both_capture_paths() -> Result<()> {
+        for key in [
+            "input_tokens",
+            "cached_input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "reasoning_tokens",
+            "cache_write_tokens",
+            "reasoning_output_tokens",
+            "cache_write_input_tokens",
+        ] {
+            let text = format!("{key}=12");
+            assert_eq!(redact(&text).0, text);
+            let input = serde_json::json!({(key): 12});
+            let saved = protect_json(&input, "redacted_only", None)?;
+            assert_eq!(saved.content_redacted, Some(input.to_string()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_assignments_and_connection_strings_hide_both() {
+        for input in [
+            r#"redis://example;PASSWORD="first last" after"#,
+            "password=redis://user:first,last@example after",
+        ] {
+            let (text, count, categories) = redact(input);
+            assert!(text.ends_with(" after"));
+            assert!(!text.contains("first") && !text.contains("last"));
+            assert_eq!(count, 2);
+            assert_eq!(categories, ["connection_string", "secret_assignment"]);
+        }
+    }
+
+    #[test]
+    fn credential_fields_are_hidden_as_text_and_structured_data() -> Result<()> {
+        for name in [
+            "credential",
+            "credentials",
+            "clientCredential",
+            "proxyAuthorization",
+        ] {
+            let input = serde_json::json!({(name): "short", "input_tokens": 12});
+            let text = redact(&input.to_string()).0;
+            assert!(!text.contains("short"), "{name}");
+            assert!(text.contains(r#""input_tokens":12"#));
+            let saved = protect_json(&input, "redacted_only", None)?;
+            let stored: Value = serde_json::from_str(saved.content_redacted.as_ref().unwrap())?;
+            assert_eq!(stored[name], "[REDACTED:secret_json_field]", "{name}");
+            assert_eq!(stored["input_tokens"], 12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tool_results_redact_embedded_text_and_keep_usage_fields() -> Result<()> {
+        let result = serde_json::json!({
+            "accessKey": "short",
+            "stdout": r#"config {"password":"first last","input_tokens":12} apiKey=short"#,
+            "input_tokens": 12,
+        });
+        let protected = protect_json(&result, "full_encrypted", Some(&[1; 32]))?;
+        let stored: Value = serde_json::from_str(protected.content_redacted.as_ref().unwrap())?;
+        assert_eq!(stored["accessKey"], "[REDACTED:secret_json_field]");
+        assert_eq!(stored["input_tokens"], 12);
+        assert_eq!(
+            stored["stdout"],
+            r#"config {[REDACTED:secret_assignment],"input_tokens":12} [REDACTED:secret_assignment]"#
+        );
+        assert_eq!(protected.redaction_count, 3);
+        assert_eq!(protected.content_hash, hash(&result.to_string()));
+        assert_eq!(
+            decrypt(protected.content_ciphertext.as_ref().unwrap(), &[1; 32])?,
+            result.to_string()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn prefilters_preserve_ordered_redactions() {
         for input in [
             "-----BEGIN PRIVATE KEY-----\nsecret=/home/example/a\n-----END PRIVATE KEY-----",
             "ſECRET=sample ACCEſS_KEY=sample Bearer abcdefghijklmnop",
             "eyJabc.def.ghi sk-ant-abcdefghijklmnopqrstuvwxyz123456",
             "REDIS://user:pass@host/db PASSWORD=sample",
+            r#"\"apiKey\"\t:\n\"first last\""#,
+            "access-key=sample privateKey=sample",
             r#"C:\Users\example\details "[REDACTED:path]" /Users/example/details"#,
             "αabcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890!",
         ] {
