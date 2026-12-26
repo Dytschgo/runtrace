@@ -266,7 +266,7 @@ def check_device(root, hub, agent, env, port, request):
     refused = [json.loads(line) for line in run(installed, "mcp", env=device, input=init_req + list_req + call).splitlines()]
     assert len(refused) == 3
     assert refused[0]["result"]["protocolVersion"] == "2024-11-05"
-    assert len(refused[1]["result"]["tools"]) == 26
+    assert len(refused[1]["result"]["tools"]) == 27
     assert refused[2]["result"]["isError"] is True
     assert "allow-mcp mac" in refused[2]["result"]["content"][0]["text"]
     # Registration preview writes nothing; apply registers installed agents and skips absent ones.
@@ -288,7 +288,7 @@ def check_device(root, hub, agent, env, port, request):
         json.loads(line)
         for line in run(claude_entry["command"], *claude_entry["args"], env=device, input=init_req + list_req + call).splitlines()
     ]
-    assert len(session_out) == 3 and len(session_out[1]["result"]["tools"]) == 26
+    assert len(session_out) == 3 and len(session_out[1]["result"]["tools"]) == 27
     assert session_out[2]["result"]["isError"] is False
     assert "mac" in session_out[2]["result"]["content"][0]["text"]
     assert "last contact" in run(hub, "device", "list", env=env)
@@ -351,7 +351,7 @@ def check_device(root, hub, agent, env, port, request):
     ]
     assert len(offline_replies) == 3
     assert offline_replies[0]["result"]["protocolVersion"] == "2024-11-05"
-    assert len(offline_replies[1]["result"]["tools"]) == 26
+    assert len(offline_replies[1]["result"]["tools"]) == 27
     assert offline_replies[2]["result"]["isError"] is True
     assert "Could not reach the Runtrace hub" in offline_replies[2]["result"]["content"][0]["text"]
 

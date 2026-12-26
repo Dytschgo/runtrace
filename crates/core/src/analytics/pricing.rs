@@ -149,14 +149,8 @@ pub(super) fn indexed_cost_scope(input: &str, placeholders: &str) -> String {
     )
 }
 
-pub(super) fn thread_cost(
-    s: &Store,
-    f: &Filter,
-    filter: &str,
-    args: &[&dyn duckdb::ToSql],
-) -> Result<Value> {
-    let mut args = args.to_vec();
-    args.insert(0, &f.id);
+/// A thread's rows as cost input, and the query prefix that prices them. The first parameter is the thread.
+fn thread_scope(s: &Store, filter: &str) -> (&'static str, String, String) {
     let (source, predicate) = if s.analytics_ready() {
         ("(SELECT * FROM records WHERE thread_id=? OFFSET 0)", "true")
     } else {
@@ -170,6 +164,19 @@ pub(super) fn thread_cost(
         "WITH cost_input AS (SELECT * FROM {source} WHERE {criteria}), {}",
         crate::read_model::cost_ctes(s)
     );
+    (source, criteria, scope)
+}
+
+/// What the whole thread `f.id` cost.
+pub(crate) fn thread_total(
+    s: &Store,
+    f: &Filter,
+    filter: &str,
+    args: &[&dyn duckdb::ToSql],
+) -> Result<Option<Value>> {
+    let (_, _, scope) = thread_scope(s, filter);
+    let mut args = args.to_vec();
+    args.insert(0, &f.id);
     let summary_sql = if s.analytics_ready()
         && f.since.is_none()
         && f.until.is_none()
@@ -186,7 +193,19 @@ pub(super) fn thread_cost(
             cost::totals_json()
         )
     };
-    let summary = s.rows(&summary_sql, &args)?;
+    Ok(s.rows(&summary_sql, &args)?.into_iter().next())
+}
+
+pub(super) fn thread_cost(
+    s: &Store,
+    f: &Filter,
+    filter: &str,
+    args: &[&dyn duckdb::ToSql],
+) -> Result<Value> {
+    let summary = thread_total(s, f, filter, args)?;
+    let mut args = args.to_vec();
+    args.insert(0, &f.id);
+    let (source, criteria, scope) = thread_scope(s, filter);
     let limit = f.limit.unwrap_or(100);
     let offset = f.offset.unwrap_or(0);
     args.extend([&limit as &dyn duckdb::ToSql, &offset]);
@@ -228,7 +247,7 @@ pub(super) fn thread_cost(
         s.rows(&format!("{scope} {projection} ORDER BY runtrace_time_us(occurred_at) DESC NULLS LAST,id LIMIT ? OFFSET ?"), &args)?
     };
     Ok(
-        json!({"data":rows,"summary":summary.into_iter().next(),"limit":limit,"offset":offset,
+        json!({"data":rows,"summary":summary,"limit":limit,"offset":offset,
         "currency":"USD","capture_quality":"partial","tool_cost_status":"unavailable",
         "null_semantics":"null means unavailable, never zero"}),
     )

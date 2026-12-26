@@ -3,7 +3,7 @@ import { ModelName } from '../components/model';
 import { Efficiency } from '../components/Efficiency';
 import { ThreadCost } from '../components/ThreadCost';
 import { useInfiniteQuery } from '@tanstack/react-query';
-import { ArrowLeft, ChevronRight, CornerDownRight, GitBranch, History, Network, Play } from 'lucide-react';
+import { ArrowLeft, ArrowLeftRight, ChevronRight, CornerDownRight, GitBranch, History, Network, Play } from 'lucide-react';
 import { DataTable, type Column } from '../components/DataTable';
 import { AppLink, Async, DisclosurePanel, EmptyState, ErrorState, Tokens, NoRecords, NotLoaded, PageHeader, Panel, plural, QualityBadge, ScanNote, Segmented, ShareStrip, SkeletonRows, Stat, StatRow, StatusBadge, Tag, Unknown, NotYetPage } from '../components/ui';
 import { getJson } from '../lib/api';
@@ -22,11 +22,14 @@ const TOKEN_WHY = 'No complete provider-turn total is recorded for this.';
 
 /** The played-back story of a thread lives at ?page=Threads&id=…&story=1, so it can be linked like any other view. */
 const AgentStory = lazy(() => import('./AgentStory'));
+/** Two runs side by side live at ?page=Threads&id=…&compare=<other id>; an empty choice is compare=pick. */
+const CompareRuns = lazy(() => import('./CompareRuns'));
 
 export default function Threads() {
   const { params } = useUrl();
   const id = params.get('id');
   if (id && params.get('story')) return <Suspense fallback={<SkeletonRows rows={6} label="Loading the story" />}><AgentStory id={id} /></Suspense>;
+  if (id && params.get('compare')) return <Suspense fallback={<SkeletonRows rows={6} label="Loading the comparison" />}><CompareRuns id={id} /></Suspense>;
   return id ? <ThreadDetail id={id} /> : <ThreadList />;
 }
 
@@ -252,6 +255,7 @@ function ThreadDetail({ id }: { id: string }) {
         action={
           <>
             <AppLink className="btn" href={hrefPatch({ story: '1' })}><Play size={14} aria-hidden="true" /> Play the story</AppLink>
+            <AppLink className="btn" href={hrefPatch({ compare: 'pick', instance: thread?.instance_id ?? params.get('instance') })}><ArrowLeftRight size={14} aria-hidden="true" /> Compare</AppLink>
             {thread && (thread.root || children.length > 0) && <AppLink className="btn" href={hrefPage('Agent Trees', { root: thread.root ?? id, node: id })}><Network size={14} aria-hidden="true" /> View in tree</AppLink>}
           </>
         }

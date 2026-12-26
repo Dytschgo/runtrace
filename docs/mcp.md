@@ -8,7 +8,7 @@ A [connected computer](agent.md#query-the-hub-from-a-connected-computer) uses `r
 {"mcpServers":{"runtrace":{"command":"runtrace","args":["mcp","serve"]}}}
 ```
 
-The server registers 23 analytics tools, three spend tools, eight prompts, static resources and project, thread and agent resource templates. Analytics tools accept `since`, `until` (RFC 3339), `project`, `instance`, `model`, `provider`, `harness`, `id`, `q`, `offset`, `cursor` for supported lists and `limit`. Tool schemas advertise a page limit of 500. `include_content=true` is refused. Unknown arguments are rejected. Null means unavailable.
+The server registers 24 analytics tools, three spend tools, eight prompts, static resources and project, thread and agent resource templates. Analytics tools accept `since`, `until` (RFC 3339), `project`, `instance`, `model`, `provider`, `harness`, `id`, `q`, `offset`, `cursor` for supported lists and `limit`. Tool schemas advertise a page limit of 500. `include_content=true` is refused. Unknown arguments are rejected. Null means unavailable.
 
 The [agent integrations](../integrations/README.md) include ready-to-merge MCP
 registrations for Claude Code, Codex CLI, Gemini CLI, Antigravity CLI, Grok Build
@@ -36,6 +36,18 @@ priced, local, estimated-tier, and unpriced turns. Thread and project listings
 and detail tools also include these fields. The
 [dashboard contract](dashboard-contract.md#model-turn-cost) describes how
 the reference rates apply to captured telemetry.
+
+## Compare two runs
+
+`compare_runs` takes the ids of two threads (`id` and `other`, from `list_threads`) and returns both with the second minus the first: uncached and cached input, output, cost, working time, turns, tool calls by name and file reads. A thread is one whole conversation, which for `codex exec` or `claude -p` is one task. Add `instance` or `other_instance` only when several computers have a thread with that id.
+
+- **Null means unknown.** A change is null when either run is not fully recorded, for example when one turn reported no tokens.
+- **Uncached input** is input minus cached input, so it includes cache writes.
+- **File reads are an estimate** for agents such as Codex that open files with shell commands. Runtrace counts the files named to `cat`, `sed`, `head`, `tail`, `nl`, `awk`, `Get-Content` and similar. A loop counts once, and searches such as `rg` do not count.
+- **Sub-agents** with their own thread are counted, but their tokens and cost are not included.
+- **A difference is not a cause.** Runs of the same task vary on their own, so compare several of each.
+
+The dashboard shows the same comparison: open a thread and choose **Compare**. The HTTP route is `GET /api/v1/compare/threads?id=<first>&other=<second>`.
 
 ## Spend tools
 

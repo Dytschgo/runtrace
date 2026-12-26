@@ -1479,3 +1479,13 @@ th { text-transform: none; letter-spacing: 0; }
 .device-list li:first-child { border-block-start: 0; }
 .device-name { display: grid; }
 .device-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.3rem 0.5rem; }
+
+/* Two runs side by side */
+.compare-run > * { display: block; margin-inline-start: auto; max-inline-size: 22rem; overflow-wrap: anywhere; white-space: normal; }
+.compare-table tbody th { font-weight: 500; white-space: nowrap; }
+@media (max-width: 760px) {
+  .compare-run .link { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+  .compare-table tbody th { white-space: normal; }
+  .compare-table .num .fine { display: block; }
+  .compare-table :is(th, td) { padding-inline: 0.3rem; }
+}
